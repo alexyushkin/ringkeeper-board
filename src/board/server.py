@@ -14,7 +14,7 @@ from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, Re
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp_types import ToolAnnotations
+from mcp_types import Icon, ToolAnnotations
 from pydantic import BaseModel, Field
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
@@ -85,6 +85,8 @@ def _run_tool(fn, *args, **kwargs) -> str:
 def build_mcp(store: Store, s: Settings, oauth: BoardOAuth) -> MCPServer:
     mcp = MCPServer(
         name="Ringkeeper Board", instructions=INSTRUCTIONS, website_url=s.public_url,
+        icons=[Icon(src=f"{s.public_url}/static/icon-512.png", mime_type="image/png", sizes=["512x512"]),
+               Icon(src=f"{s.public_url}/static/icon-192.png", mime_type="image/png", sizes=["192x192"])],
         auth_server_provider=oauth,
         auth=AuthSettings(
             issuer_url=s.public_url, resource_server_url=f"{s.public_url}/mcp", validate_token_resource=False,
@@ -330,6 +332,21 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         if cid is not None:
             store.delete_context(cid)
         return RedirectResponse("/contexts", status_code=303)
+
+    static = Path(__file__).parent / "static"
+    images = {"/favicon.ico": ("favicon.ico", "image/x-icon"),
+              "/apple-touch-icon.png": ("apple-touch-icon.png", "image/png"),
+              "/static/icon-512.png": ("icon-512.png", "image/png"),
+              "/static/icon-192.png": ("icon-192.png", "image/png")}
+
+    def _image_route(path: str, file: str, media: str) -> None:
+        async def serve_image(request: Request) -> Response:
+            return Response((static / file).read_bytes(), media_type=media,
+                            headers={"cache-control": "max-age=86400"})
+        mcp.custom_route(path, methods=["GET"])(serve_image)
+
+    for path, (file, media) in images.items():
+        _image_route(path, file, media)
 
     @mcp.custom_route("/static/favicon.svg", methods=["GET"])
     async def favicon(request: Request) -> Response:

@@ -144,6 +144,15 @@ def test_web_page_lists_and_deletes_saved_contexts(board):
     assert c.get(f"{base}/contexts/{saved.id}").status_code == 404
 
 
+def test_icons_are_served_without_signing_in(board):
+    base, _ = board
+    c = httpx2.Client(timeout=10)
+    for path, media in (("/favicon.ico", "image/x-icon"), ("/static/icon-512.png", "image/png"),
+                        ("/apple-touch-icon.png", "image/png")):
+        r = c.get(f"{base}{path}")
+        assert r.status_code == 200 and r.headers["content-type"] == media and len(r.content) > 500
+
+
 def test_web_page_needs_the_password(board):
     base, store = board
     c = httpx2.Client(timeout=10, follow_redirects=False)

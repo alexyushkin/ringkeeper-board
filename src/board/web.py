@@ -38,7 +38,8 @@ if(r.ok){{const el=document.getElementById("live");const t=await r.text();if(el.
 </script>"""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>{html.escape(title)} · Ringkeeper Board</title>
-<link rel="icon" href="/static/favicon.svg"><style>{STYLE}</style></head><body>
+<link rel="icon" href="/static/favicon.svg"><link rel="icon" type="image/png" sizes="192x192" href="/static/icon-192.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png"><style>{STYLE}</style></head><body>
 <header><img src="/static/favicon.svg" width="28" height="28" alt=""><a href="/">Ringkeeper Board</a>
 <span class="sp"></span>{nav}</header><main>{body}</main>{script}</body></html>"""
 
