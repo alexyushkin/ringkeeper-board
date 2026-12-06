@@ -126,6 +126,32 @@ Codex is not installed on the PC. These flags come from docs and source.
 - **Web only.** Custom MCP servers work on the web only, not on mobile.
 - **What this means for the Board.** From ChatGPT on Pro, `get_status`, `get_conclusion` and `list_debates` should work. `open_debate`, `add_comment` and `post_turn` are writes, so they may be blocked. Live mode from ChatGPT would then not work.
 - **How to settle it.** Run a spike with one read tool and one write tool behind OAuth, and try it from ChatGPT Pro on the web.
+- **Settled by the spike (2026-12-06), see below.** On this Pro account the write tool ran with no confirmation prompt.
+
+## 4b. Spike results (`spike/auth-check`, Cloudflare quick tunnel, 2026-12-06)
+
+The server is the MCP Python SDK 2.3.0 `MCPServer`, using `auth_server_provider` as a single-user OAuth server. It has DCR, PKCE S256, a password page, and refresh token rotation. I ran it on the PC behind `cloudflared` quick tunnel.
+
+| | Claude (claude.ai) | ChatGPT Pro (web, Plugins › Add › Add custom MCP server) |
+|---|---|---|
+| Discovery | 401 → protected resource metadata → AS metadata | Same, plus it probes `/.well-known/openid-configuration` (a 404 is fine) |
+| DCR | Registers as `Claude`, `client_secret_post`, redirect `https://claude.ai/api/mcp/auth_callback` | Registers as `ChatGPT`, `client_secret_post`, redirect `https://chatgpt.com/connector/oauth/<id>` |
+| Authorize | Sends `resource`, no scopes | Sends `resource` and the scopes `board offline_access` |
+| Password page → token | Works | Works |
+| Read tool (`readOnlyHint: true`) | Works | Works |
+| Write tool (`readOnlyHint: false`, `destructiveHint: false`) | Works | **Works, no confirmation**. The default permission is "Allow low-risk tools". |
+| Tool call held open 45 s / 100 s | Both returned | Both returned |
+| Tool call held open 250 s | **Cancelled at 229.7 s** (the documented limit is 240 s per call) | **Returned** |
+
+What this changes:
+
+- **ChatGPT developer mode.** No separate Developer mode switch exists any more. You add custom servers from the Plugins directory.
+- **ChatGPT Pro and write tools.** Pro can call write tools, so `open_debate`, `add_comment` and `post_turn` are possible from ChatGPT. Mark them `destructiveHint: false` so they count as low risk.
+- **Tool-call timeouts.** These are far longer than the forum reports.
+  - ChatGPT: a 250 s call returned.
+  - Claude: the call was cut at about 230 s.
+  - The spec's 50 s for `wait_for_turn` is safe on both. A shorter call keeps the chat responsive and survives a flaky network, so I'm keeping 50 s.
+- **OAuth.** The SDK's built-in OAuth server is enough for both hosts. Neither host needed CIMD or RFC 9207.
 
 ## 5. Tool-call timeouts
 

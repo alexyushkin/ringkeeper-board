@@ -1,0 +1,8 @@
+[project]
+name = "auth-check"
+version = "0.1.0"
+requires-python = ">=3.14"
+dependencies = [
+    "mcp>=1.20",
+    "uvicorn>=0.55.0",
+]

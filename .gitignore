@@ -221,3 +221,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# spike secrets and logs
+spike/**/password.txt
+spike/**/spike.log
+spike/**/tunnel.log
+spike/**/server.out
+spike/**/tunnel-attempts.log
