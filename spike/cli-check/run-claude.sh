@@ -9,6 +9,8 @@ cd "$W/claude/debate" || exit 2
 
 unset ANTHROPIC_API_KEY
 export CLAUDE_CONFIG_DIR=/home/app/.claude-debate
+# The first run showed Claude reading its auto-memory file; keep debates stateless.
+export CLAUDE_CODE_DISABLE_AUTO_MEMORY=1
 CLAUDE_CODE_OAUTH_TOKEN="$(tr -d '\r\n ' < /secrets/claude-oauth-token.txt)"
 export CLAUDE_CODE_OAUTH_TOKEN
 

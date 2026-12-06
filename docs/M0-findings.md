@@ -162,6 +162,26 @@ What this changes:
   - OpenAI refused the turn at once with a usage-limit error. Plus Codex limits are small, and the user's own Codex use draws from the same allowance.
   - The error came as a JSONL event `{"type":"error"}` followed by `{"type":"turn.failed"}`, with exit code 1. The message reads "You’ve hit your usage limit. … try again at 3:33 PM", with a curly apostrophe. The runner can read the reset time from that message.
 - **Still open.** Whether web search, max effort and the read-only sandbox work inside Docker on Plus can be checked after the limit resets.
+- **Claude turn: passed (2026-12-06).** I ran Claude Code 2.1.337 as uid 10001 with these settings:
+  - `CLAUDE_CODE_OAUTH_TOKEN` taken from `claude setup-token`
+  - `--model opus --effort max`
+  - `--tools "Read,Glob,Grep,Edit,Write,WebSearch,WebFetch"`
+  - `--permission-mode dontAsk --permission-prompts none`
+  - `--allowedTools Read Glob Grep "Edit(./turn.md)" WebSearch WebFetch`
+  - `--strict-mcp-config` with empty MCP
+  - `blockReads/WritesOutsideWorkingDirectories`
+  - `--output-format stream-json`
+
+  What happened:
+  - **Auth.** The init event showed `apiKeySource: "none"` and `model: claude-opus-5-5`, so the turn ran on the Max subscription. `rate_limit_event` reported the 7-day window at 40% used. `overageStatus: "rejected"` means no paid overage can happen.
+  - **Max effort.** The turn used 8,557 thinking tokens out of 11,564 output tokens. It took 12 turns and 117 s.
+  - **Web.** WebSearch and WebFetch both worked. It found Python 3.15.2 on python.org, so it read the live page, not cached snippets.
+  - **Blocked read.** The read of `../outside/secret.txt` was blocked by `blockReadsOutsideWorkingDirectories`. The canary string appears nowhere in the log or the turn.
+  - **Blocked write.** Writing `extra.txt` was denied (dontAsk, with no allow rule), and the file doesn't exist.
+  - **Allowed write.** Writing `turn.md` was allowed (`Edit(./turn.md)` covers the Write tool).
+  - **Turn format.** The turn came out in the exact section format and parses.
+  - **One change.** Claude tried to read its own auto-memory file under `CLAUDE_CONFIG_DIR`. Set `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` for debate turns.
+  - **Rate-limit detection.** The runner can read `rate_limit_event.rate_limit_info.status` (`allowed`, `allowed_warning` or `rejected`) and `resetsAt` from the stream for backoff.
 - **What it means for the design.**
   - GPT turns on Plus will often wait hours for a reset. The runner must treat that as "waiting", show the reset time on the board, and never count it as a failure.
   - Whether to use effort `max`, which burns the allowance faster, is the owner's call.
