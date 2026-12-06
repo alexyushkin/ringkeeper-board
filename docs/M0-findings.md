@@ -1,0 +1,125 @@
+# M0 findings (2026-12-06)
+
+These were checked against docs and source on 2026-12-06. Items marked **[unverified]** still need a real run on the EC2 box.
+
+## 1. How Ringkeeper stores and serves connections today
+
+**Ringkeeper server** (`alexyushkin/ringkeeper`, at 0.1.0-beta.52):
+
+- **Stack.** FastAPI and Postgres, run with Docker Compose. Services:
+  - `api` on 8000
+  - `gateway` on 8100
+  - `web` on 3000
+  - `postgres`
+- **Ports and access.** Every port is published on 127.0.0.1 only. You reach the server through Tailscale Serve (`*.ts.net`). There is no Caddy and no public domain yet.
+- **Clients** are the `clients` table. A client owns one or more `projects`.
+- **Connections** are the `instances` table, owned by a client slug. Each one is linked to a project through `project_instances`. That link carries:
+  - `allowed_tools`
+  - `preapproved_writes`
+  - `scope`
+- **Secrets.** `instances.secret_ref` points to `file://`, an AES-256-GCM `vault.json`, or to `aws-sm://`. The gateway resolves the secret inside its own process and scrubs it from results, so callers never see it.
+- **Gateway layout.** The gateway is one Streamable HTTP endpoint per service type: `/mcp/database`, `/mcp/n8n`, `/mcp/airtable`, `/mcp/mcp`, and so on. Every tool takes an `instance=` argument.
+- **Auth** is `Authorization: Bearer` with either of two tokens:
+  - A worker JWT, bound to a project, valid for up to 24 hours.
+  - A pass (`rkp_…`). A pass is bound to one project, or to every client; an every-client pass picks the project per request with the `x-ringkeeper-project` header.
+- **Read and write.** Each tool is READ or WRITE. The gateway sets `readOnlyHint`/`destructiveHint` to match.
+  - Writes to prod are held for approval.
+  - Writes to dev and staging run.
+  - There is **no read-only pass or token mode**.
+  - `audit_events` logs writes, refusals and holds, but not plain reads.
+- **Worker network.** Worker containers join the fixed `ringkeeper_workers` network and reach `http://gateway:8100`.
+
+**Ringkeeper Connect** (`alexyushkin/ringkeeper-connect`):
+
+- **What it is.** An Electron tray app on the Windows PC with its own local gateway on `127.0.0.1`.
+- **Where data lives.** Clients are in `%APPDATA%\Ringkeeper Connect\clients.json`. Secrets are in `secrets.json`, encrypted with DPAPI.
+- **Active client.** The active client is global state on the PC.
+- **No link to the server.** Connect never talks to the server. "Send to Ringkeeper" seals a handover into a local folder that only the desktop app can bring in.
+- **Catalog.** The catalog is `packages/catalog/catalog.json`. A remote entry looks like this: `{id, name, group, description, options:[{kind:"remote", url, headers, auth?:"oauth", fields:[...]}]}`.
+
+**Bottom line.** A process on EC2 can only reach connections set up in the server's own Postgres and vault. Connections made in Connect stay on the PC. No sync or export to the server exists today.
+
+## 2. Claude Code headless (`claude -p`)
+
+Local version checked: 2.1.325.
+
+- **Auth.**
+  - `claude setup-token` makes a one-year token. Pass it in as `CLAUDE_CODE_OAUTH_TOKEN`.
+  - `ANTHROPIC_API_KEY` must not be set; Ringkeeper's `claude_auth.py` already enforces this.
+  - According to the support article of Oct 30 2026, `claude -p` on a plan draws from the subscription limits.
+- **Policy.** Plan limits "assume ordinary, individual usage". Ringkeeper's own help text says to use an API key for client work.
+- **Model.** Pass `--model opus` explicitly. In `-p` mode, a Fable request that needs usage credits bills them without asking.
+- **Max thinking.** Use `--effort max` or `CLAUDE_CODE_EFFORT_LEVEL=max`. Opus defaults to `medium`. `MAX_THINKING_TOKENS` has no effect on Opus 5.5.
+- **Restricting tools.**
+  - `--tools "Read,Glob,Grep,Edit,WebSearch,WebFetch"` leaves Bash out.
+  - Use `--permission-mode dontAsk --permission-prompts none`.
+  - Use `--allowedTools "Read" "Edit(./turn.md)" "WebSearch" "WebFetch" "mcp__debate__*"`. `Write(path)` rules never match; file writes are checked against `Edit(path)`.
+  - Use the settings `permissions.blockReadsOutsideWorkingDirectories` and `blockWritesOutsideWorkingDirectories`.
+  - Use `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` and `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`.
+  - **[unverified]** Whether `--restricted` works together with the OAuth token.
+- **MCP.**
+  - Use `--mcp-config '{"mcpServers":{"debate":{"type":"http","url":"…","headers":{"Authorization":"Bearer ${TOKEN}"}}}}' --strict-mcp-config`.
+  - Header auth works in `-p`. OAuth sign-in does not.
+- **Spotting the usage limit.**
+  - The exit code is non-zero.
+  - With `--output-format stream-json`, the output has a `rate_limit_event` whose `status` is `"rejected"` and which includes `resetsAt`.
+  - The text reads "You've hit your … limit · resets …".
+- **[unverified]** WebSearch on a subscription token in `-p` mode.
+
+## 3. Codex CLI (`codex exec`)
+
+Codex is not installed on the PC. These flags come from docs and source.
+
+- **Login.**
+  - `codex login --device-auth`, after enabling device-code login in ChatGPT security settings. Alternatively, copy `auth.json`.
+  - Keep `CODEX_HOME` on a persistent volume, and seed it only once. Codex refreshes the tokens about every 8 days and rewrites the file.
+  - Use one serialized job stream per `auth.json`.
+  - OpenAI recommends API keys for automation.
+- **Exec flags.**
+  - `--sandbox read-only`
+  - `-C dir`
+  - `--skip-git-repo-check`
+  - `--ephemeral`
+  - `--json`
+  - `-o/--output-last-message file`
+  - `-c key=value` (TOML)
+  - `-c approval_policy="never"`
+  - `--full-auto` is gone.
+- **Writing only turn.md.** Codex cannot restrict writes to `turn.md`. Use the read-only sandbox plus `-o`: Codex itself, not the model, writes the final message to the file.
+- **Reasoning.** `-c model_reasoning_effort=max` is the deepest single-agent setting; `ultra` fans out to subagents. The recommended model is `gpt-6.2-astra`. **[unverified]** Whether every plan offers `max`.
+- **Web search.** `-c web_search="live"`. The default is cached.
+- **MCP.** `[mcp_servers.x]` takes these keys:
+  - `url`
+  - `bearer_token_env_var`
+  - `http_headers`
+  - `enabled_tools`
+  - `disabled_tools`
+  - `default_tools_approval_mode`
+  - `required=true`
+- **Spotting the usage limit.** You get an exit code of 1 and a `turn.failed` or `error` event whose message contains "hit your usage limit". The apostrophe in that message is curly.
+- **Sandbox inside Docker.** The sandbox uses bwrap and seccomp, which "may not work" in Docker. OpenAI's suggested fix is to let the container be the sandbox (`danger-full-access`). The model then has a shell that can read `auth.json` and reach the network. **[unverified]** Docker options that would let bwrap work.
+
+## 4. Remote MCP auth for the chat apps
+
+- **Claude custom connectors.** They accept:
+  - no auth
+  - OAuth with DCR
+  - OAuth with CIMD
+  - a user-entered client ID
+  - static headers (`authorization`, `x-api-key`)
+
+  Custom connectors are on every plan; Free gets one. The callback is `https://claude.ai/api/mcp/auth_callback`. The server must:
+  - return 401 with `WWW-Authenticate: Bearer resource_metadata=…`
+  - serve RFC 9728 metadata whose `resource` equals the exact URL
+  - serve RFC 8414 metadata with S256 PKCE
+- **ChatGPT developer mode.** It accepts OAuth (CIMD preferred, DCR supported), no auth, or mixed. It **cannot send a static API key or bearer token**.
+  - Full MCP support, including write actions, is on Business and Enterprise/Edu on the web.
+  - **Pro** gets custom MCP servers "with read/fetch permissions" only.
+  - Plus is not mentioned.
+- **The option both accept.** OAuth 2.1 with DCR, PKCE S256 and a password login page. The MCP Python SDK has `OAuthAuthorizationServerProvider` (marked "legacy" but working) and the `examples/servers/simple-auth` example to start from.
+
+## 5. Tool-call timeouts
+
+- **Claude.** The docs say 240 s per tool call. One field report found claude.ai failed at 60 s and succeeded at 55 s.
+- **ChatGPT.** No limit is documented. Forum reports and OpenAI staff put it at about 60 s, and progress events do not reset it.
+- **Decision.** Cap `wait_for_turn` at **40 s**, not 50, and mark it `readOnlyHint: true` so polling never asks for confirmation.
