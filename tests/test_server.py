@@ -94,7 +94,8 @@ def test_chat_app_can_open_and_follow_a_debate(board):
     tools, res = asyncio.run(call(base, token, "Claude-User", "open_debate",
                                   {"title": "After-hours calls", "brief": GOOD_BRIEF}))
     assert set(tools) == {"open_debate", "follow_debate", "get_status", "get_conclusion", "add_comment",
-                          "list_debates"}
+                          "list_debates", "save_context", "list_contexts", "read_context"}
+    assert tools["read_context"].annotations.read_only_hint is True
     assert tools["follow_debate"].annotations.read_only_hint is True
     assert tools["open_debate"].annotations.destructive_hint is False
     assert not res.is_error, text(res)
@@ -104,6 +105,43 @@ def test_chat_app_can_open_and_follow_a_debate(board):
     assert "Still in progress" in text(res)
     _, res = asyncio.run(call(base, token, "Claude-User", "open_debate", {"title": "x", "brief": {"goal": "y"}}))
     assert res.is_error and "summary is missing" in text(res)
+
+
+SUMMARY = ("Spring pricing for Brightline Cleaning: a flat monthly fee of $149 with a 10% discount for annual "
+           "prepay, because churn is highest in month two.")
+
+
+def test_one_app_saves_and_the_other_reads_and_debates_with_it(board):
+    base, store = board
+    claude, chatgpt = sign_in(base, "Claude-User"), sign_in(base, "openai-mcp/1.0.0")
+    _, res = asyncio.run(call(base, claude, "Claude-User", "save_context",
+                              {"name": "Business: spring pricing", "summary": SUMMARY, "project": "Business"}))
+    assert not res.is_error, text(res)
+    _, res = asyncio.run(call(base, chatgpt, "openai-mcp/1.0.0", "list_contexts", {"search": "business"}))
+    assert "from Claude, project Business" in text(res)
+    _, res = asyncio.run(call(base, chatgpt, "openai-mcp/1.0.0", "read_context",
+                              {"name": "Business: spring pricing"}))
+    assert "$149" in text(res)
+    _, res = asyncio.run(call(base, chatgpt, "openai-mcp/1.0.0", "open_debate",
+                              {"title": "Pricing", "brief": GOOD_BRIEF,
+                               "saved_contexts": ["Business: spring pricing"]}))
+    assert not res.is_error, text(res)
+    d = store.list_debates()[0]
+    assert d.origin == "gpt" and store.documents(d.id)[0].kind == "context"
+
+
+def test_web_page_lists_and_deletes_saved_contexts(board):
+    base, store = board
+    from board.models import SavedContext
+    saved, _ = store.save_context(SavedContext(name="Hiring plan", app="gpt", summary=SUMMARY))
+    c = httpx2.Client(timeout=10, follow_redirects=False)
+    assert c.get(f"{base}/contexts").status_code == 303
+    c.post(f"{base}/login", data={"password": PASSWORD})
+    assert "Hiring plan" in c.get(f"{base}/contexts").text
+    assert "$149" in c.get(f"{base}/contexts/{saved.id}").text
+    assert c.post(f"{base}/contexts/{saved.id}/delete").status_code == 303
+    assert store.list_contexts() == []
+    assert c.get(f"{base}/contexts/{saved.id}").status_code == 404
 
 
 def test_web_page_needs_the_password(board):

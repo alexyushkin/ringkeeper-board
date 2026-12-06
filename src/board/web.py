@@ -4,6 +4,7 @@ comment, pause, resume, stop and finalize controls. Plain server-rendered HTML."
 from __future__ import annotations
 
 import html
+from datetime import datetime
 
 import markdown as md
 
@@ -27,7 +28,8 @@ textarea{width:100%;min-height:4.5rem}.row{display:flex;gap:.5rem;flex-wrap:wrap
 
 
 def page(title: str, body: str, *, signed_in: bool = True, refresh_url: str | None = None) -> str:
-    nav = '<a href="/">Debates</a><a class="muted" href="/logout">Sign out</a>' if signed_in else ""
+    nav = ('<a href="/">Debates</a><a href="/contexts">Saved contexts</a>'
+           '<a class="muted" href="/logout">Sign out</a>') if signed_in else ""
     script = ""
     if refresh_url:
         script = f"""<script>
@@ -62,6 +64,31 @@ def list_page(debates) -> str:
             f'<span class="pill">{STATUS_WORDS.get(d.status, d.status)}</span> '
             f'<span class="muted">{html.escape(summary_line(d))}</span></div>' for d in debates)
     return page("Debates", f"<h1>Debates</h1>{rows}")
+
+
+def contexts_page(items) -> str:
+    from board.contexts import where
+
+    intro = ('<p class="muted">What your Claude and ChatGPT chats saved for each other. In a chat, say '
+             '"save this chat to Ringkeeper Board"; in the other app, ask it to read that saved context or to '
+             'start a debate with it as background.</p>')
+    if not items:
+        return page("Saved contexts", f"<h1>Saved contexts</h1>{intro}<p>Nothing has been saved yet.</p>")
+    rows = "".join(
+        f'<div class="card"><a href="/contexts/{c.id}"><strong>{html.escape(c.name)}</strong></a><br>'
+        f'<span class="muted">From {html.escape(where(c))}, saved {datetime.fromtimestamp(c.updated_at):%b %d %H:%M}'
+        f'</span><p>{html.escape(c.summary[:300])}{"…" if len(c.summary) > 300 else ""}</p></div>' for c in items)
+    return page("Saved contexts", f"<h1>Saved contexts</h1>{intro}{rows}")
+
+
+def context_page(c) -> str:
+    from board.contexts import to_markdown
+
+    body = md.markdown(to_markdown(c, "#"), extensions=["tables", "fenced_code"])
+    delete = (f'<form method="post" action="/contexts/{c.id}/delete" '
+              f'onsubmit="return confirm(\'Delete this saved context for good? Debates that already used it '
+              f'keep their copy.\')"><button class="secondary">Delete</button></form>')
+    return page(c.name, f'<div class="card thread">{body}</div>{delete}')
 
 
 def thread_fragment(transcript_md: str, status_line: str) -> str:

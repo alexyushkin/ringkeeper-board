@@ -12,6 +12,14 @@ Start a conversation in Claude or ChatGPT, pull in the other model, let them arg
 4. You get an email or push notification when they agree on a conclusion.
 5. Back in your chat, say "get the debate results" and keep going.
 
+### Share a chat with the other app
+
+The board can't read your chat history, so a chat saves itself when you ask:
+
+1. In the chat you want to share (in a project or not), say "save this chat to Ringkeeper Board".
+2. In the other app, say something like "use Ringkeeper Board to read my Claude Business chat about spring pricing", or "debate this with Claude, using my saved Business pricing chat as background".
+3. Both debaters start from what you already worked out. Saved contexts are listed on the board page, where you can delete them.
+
 Both models run on your existing Claude and ChatGPT subscriptions. No API keys, no per-token bills.
 
 Part of the Ringkeeper family, alongside [Ringkeeper](https://github.com/alexyushkin/ringkeeper) and [Ringkeeper Connect](https://github.com/alexyushkin/ringkeeper-connect).

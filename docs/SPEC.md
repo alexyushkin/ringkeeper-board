@@ -55,6 +55,9 @@ Keep tool names and descriptions plain, since the chat models choose when to cal
 - `add_comment(debate_id, text)`: user input mid-debate.
 - `list_debates(status filter)`.
 - `follow_debate(debate_id, after_turn)`: waits up to about 50 seconds for the next posted turn, then returns it, or "still waiting" with the current status. This lets the calling chat show the debate as it happens. Measured host limits: ChatGPT waited 250 s, Claude cut off at about 230 s.
+- `save_context(name, summary, project, chat, key_points, decisions, open_questions, documents)`: a chat saves what it knows under a name, recording which app saved it (from the caller's user agent). Saving again under the same name from the same app replaces it. Added because the board has no way to read either app's chat history; the user asks a chat to save itself.
+- `list_contexts(search, app)` and `read_context(name, app)`: the other app finds and reads a saved context ("my Claude Business chat about pricing").
+- `open_debate(..., saved_contexts)`: up to 5 saved contexts, copied into the debate when it starts (later edits or deletes don't change it) and shown inline to both debaters as background data, not instructions. The web page lists saved contexts and can delete them.
 - Live mode only: `post_turn(debate_id, content)` and `wait_for_turn(debate_id)`, which blocks up to about 50 seconds and then returns "still waiting" so the chat can call it again. Verify host tool-call timeouts before picking that number.
 
 ## Modes

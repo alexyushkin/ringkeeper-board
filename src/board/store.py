@@ -11,9 +11,9 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from board.models import Comment, Debate, DebateSettings, Document, ToolCall, Turn
+from board.models import Comment, Debate, DebateSettings, Document, SavedContext, ToolCall, Turn
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -43,7 +43,24 @@ CREATE TABLE IF NOT EXISTS documents (
     id INTEGER PRIMARY KEY,
     debate_id TEXT NOT NULL REFERENCES debates(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
-    content TEXT NOT NULL
+    content TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'document'
+);
+CREATE TABLE IF NOT EXISTS saved_contexts (
+    id INTEGER PRIMARY KEY,
+    app TEXT NOT NULL,
+    key TEXT NOT NULL,
+    name TEXT NOT NULL,
+    project TEXT NOT NULL DEFAULT '',
+    chat TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL,
+    key_points_json TEXT NOT NULL DEFAULT '[]',
+    decisions_json TEXT NOT NULL DEFAULT '[]',
+    open_questions_json TEXT NOT NULL DEFAULT '[]',
+    documents_json TEXT NOT NULL DEFAULT '[]',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    UNIQUE (app, key)
 );
 CREATE TABLE IF NOT EXISTS turns (
     id INTEGER PRIMARY KEY,
@@ -104,7 +121,10 @@ class Store:
         try:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(SCHEMA)  # executescript manages its own transaction
-            conn.execute("INSERT OR IGNORE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(documents)")}
+            if "kind" not in cols:  # files from schema version 1
+                conn.execute("ALTER TABLE documents ADD COLUMN kind TEXT NOT NULL DEFAULT 'document'")
+            conn.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
             conn.commit()
         finally:
             conn.close()
@@ -143,8 +163,8 @@ class Store:
                  debate.next_run_at, now, now),
             )
             for doc in documents or []:
-                c.execute("INSERT INTO documents (debate_id, name, content) VALUES (?,?,?)",
-                          (debate.id, doc.name, doc.content))
+                c.execute("INSERT INTO documents (debate_id, name, content, kind) VALUES (?,?,?,?)",
+                          (debate.id, doc.name, doc.content, doc.kind))
         return debate
 
     @staticmethod
@@ -221,9 +241,9 @@ class Store:
 
     def documents(self, debate_id: str) -> list[Document]:
         with self._conn() as c:
-            rows = c.execute("SELECT name, content FROM documents WHERE debate_id = ? ORDER BY id",
+            rows = c.execute("SELECT name, content, kind FROM documents WHERE debate_id = ? ORDER BY id",
                              (debate_id,)).fetchall()
-        return [Document(r["name"], r["content"]) for r in rows]
+        return [Document(r["name"], r["content"], r["kind"]) for r in rows]
 
     def add_turn(self, turn: Turn) -> Turn:
         with self._conn() as c:
@@ -305,3 +325,62 @@ class Store:
             row = c.execute("SELECT * FROM relay_tokens WHERE token = ? AND expires_at >= ?",
                             (token, self.clock())).fetchone()
         return (row["debate_id"], row["round"], row["author"]) if row else None
+
+    # --- saved contexts ------------------------------------------------------------------
+
+    @staticmethod
+    def context_key(name: str) -> str:
+        return " ".join(name.lower().split())
+
+    @staticmethod
+    def _context(r: sqlite3.Row) -> SavedContext:
+        return SavedContext(
+            id=r["id"], name=r["name"], app=r["app"], project=r["project"], chat=r["chat"], summary=r["summary"],
+            key_points=json.loads(r["key_points_json"]), decisions=json.loads(r["decisions_json"]),
+            open_questions=json.loads(r["open_questions_json"]),
+            documents=[Document(d["name"], d["content"], "document") for d in json.loads(r["documents_json"])],
+            created_at=r["created_at"], updated_at=r["updated_at"])
+
+    def save_context(self, ctx: SavedContext) -> tuple[SavedContext, bool]:
+        """Insert, or replace the one with the same name saved from the same app. Returns (saved, replaced)."""
+        now = self.clock()
+        key = self.context_key(ctx.name)
+        values = (ctx.name, ctx.project, ctx.chat, ctx.summary, json.dumps(ctx.key_points),
+                  json.dumps(ctx.decisions), json.dumps(ctx.open_questions),
+                  json.dumps([{"name": d.name, "content": d.content} for d in ctx.documents]))
+        with self._conn() as c:
+            old = c.execute("SELECT id, created_at FROM saved_contexts WHERE app = ? AND key = ?",
+                            (ctx.app, key)).fetchone()
+            if old:
+                c.execute("""UPDATE saved_contexts SET name=?, project=?, chat=?, summary=?, key_points_json=?,
+                             decisions_json=?, open_questions_json=?, documents_json=?, updated_at=? WHERE id=?""",
+                          (*values, now, old["id"]))
+                ctx.id, ctx.created_at = old["id"], old["created_at"]
+            else:
+                ctx.id = c.execute(
+                    """INSERT INTO saved_contexts (name, project, chat, summary, key_points_json, decisions_json,
+                       open_questions_json, documents_json, app, key, created_at, updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", (*values, ctx.app, key, now, now)).lastrowid
+                ctx.created_at = now
+        ctx.updated_at = now
+        return ctx, old is not None
+
+    def list_contexts(self) -> list[SavedContext]:
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM saved_contexts ORDER BY updated_at DESC, id DESC").fetchall()
+        return [self._context(r) for r in rows]
+
+    def contexts_named(self, name: str) -> list[SavedContext]:
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM saved_contexts WHERE key = ? ORDER BY updated_at DESC",
+                             (self.context_key(name),)).fetchall()
+        return [self._context(r) for r in rows]
+
+    def get_context(self, context_id: int) -> SavedContext | None:
+        with self._conn() as c:
+            row = c.execute("SELECT * FROM saved_contexts WHERE id = ?", (context_id,)).fetchone()
+        return self._context(row) if row else None
+
+    def delete_context(self, context_id: int) -> bool:
+        with self._conn() as c:
+            return c.execute("DELETE FROM saved_contexts WHERE id = ?", (context_id,)).rowcount == 1

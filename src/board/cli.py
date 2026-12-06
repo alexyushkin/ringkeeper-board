@@ -9,7 +9,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from board import debates
+from board import contexts, debates
 from board.agents import ClaudeAgent, CodexAgent
 from board.brief import Brief, BriefError
 from board.config import Settings
@@ -52,6 +52,11 @@ def _title_from(path: str) -> str:
 def cmd_start(args, s: Settings) -> int:
     store = _store(s)
     docs = [Document(Path(p).name, Path(p).read_text(encoding="utf-8")) for p in args.doc or []]
+    try:
+        docs = contexts.for_debate(store, args.context) + docs
+    except contexts.ContextError as e:
+        print(e, file=sys.stderr)
+        return 2
     try:
         d = debates.start_debate(
             store, s, title=args.title or _title_from(args.brief), brief=_read_brief(args.brief),
@@ -161,6 +166,7 @@ def main(argv: list[str] | None = None) -> int:
     st.add_argument("--client", help="Ringkeeper client whose data the models may read")
     st.add_argument("--focus")
     st.add_argument("--doc", action="append", help="attach a text document (repeatable)")
+    st.add_argument("--context", action="append", help="name of a saved context both sides read (repeatable)")
     st.add_argument("--max-rounds", type=int)
     st.add_argument("--interval", type=int, help="seconds between turns")
     st.add_argument("--timeout", type=int, help="seconds one turn may take")

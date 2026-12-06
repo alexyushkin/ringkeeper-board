@@ -38,6 +38,28 @@ class DebateSettings:
 class Document:
     name: str
     content: str
+    kind: str = "document"  # document: a file in docs/ | context: a saved chat context, shown inline
+
+
+APP_LABELS = {"claude": "Claude", "gpt": "ChatGPT", "other": "another app"}
+
+
+@dataclass
+class SavedContext:
+    """What a Claude or ChatGPT chat saved about itself, so a debate or the other app can use it."""
+
+    name: str
+    app: str  # claude | gpt | other: the app that saved it
+    summary: str
+    project: str = ""
+    chat: str = ""
+    key_points: list[str] = field(default_factory=list)
+    decisions: list[str] = field(default_factory=list)
+    open_questions: list[str] = field(default_factory=list)
+    documents: list[Document] = field(default_factory=list)
+    created_at: float = 0.0
+    updated_at: float = 0.0
+    id: int | None = None
 
 
 @dataclass
