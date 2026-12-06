@@ -71,6 +71,11 @@ class Settings:
     vault_dir: Path | None = None  # the vault's root folder; None turns this off
     vault_folder: str = "Ringkeeper Board"  # the only folder the board writes to, inside the vault
 
+    # Phone notifications through ntfy (free, no account). The topic works like a password.
+    ntfy_server: str = "https://ntfy.sh"
+    ntfy_topic: str | None = None
+    ntfy_token: str | None = None  # only for a self-hosted ntfy that requires sign-in
+
     @property
     def db_path(self) -> Path:
         return self.data_dir / "board.db"
@@ -118,4 +123,7 @@ class Settings:
             runner_workers=_int("BOARD_RUNNER_WORKERS", 2),
             vault_dir=Path(os.environ["BOARD_VAULT_DIR"]) if os.environ.get("BOARD_VAULT_DIR") else None,
             vault_folder=os.environ.get("BOARD_VAULT_FOLDER", "Ringkeeper Board").strip() or "Ringkeeper Board",
+            ntfy_server=os.environ.get("BOARD_NTFY_SERVER", "https://ntfy.sh").strip() or "https://ntfy.sh",
+            ntfy_topic=os.environ.get("BOARD_NTFY_TOPIC", "").strip() or None,
+            ntfy_token=os.environ.get("BOARD_NTFY_TOKEN", "").strip() or None,
         )

@@ -227,7 +227,8 @@ class Runner:
             self.store.update_debate(d.id, status="paused", failures=failures, last_error=error,
                                      wait_reason=reason)
             self.notifier.send(f"Debate paused: {d.title}",
-                               f"{reason}\n\nFix the problem, then resume the debate.\n{self._link(d.id)}")
+                               f"{reason}\n\nFix the problem, then resume the debate on the board page.",
+                               link=self._link(d.id), urgent=True)
             return StepOutcome("paused", reason)
         at = now + self.s.failure_retry_delay
         reason = f"{name}'s last try failed ({error}). Trying again at {_clock(at)}."
@@ -237,7 +238,7 @@ class Runner:
     # --- notifications -----------------------------------------------------------------
 
     def _link(self, debate_id: str) -> str:
-        return f"Full transcript: {self.transcript_path(debate_id).resolve()}"
+        return f"{self.s.public_url}/d/{debate_id}"
 
     def _notify_done(self, debate_id: str) -> None:
         d = self.store.get_debate(debate_id)
@@ -252,4 +253,5 @@ class Runner:
             verdict = (f"{DISPLAY[signoff.author]} signed off on it." if v == "sign-off"
                        else f"{DISPLAY[signoff.author]} dissented: "
                             + " ".join(signoff.sections.get('Notes', '').split())[:400])
-        self.notifier.send(f"Debate done: {d.title}", f"{summary}\n\n{verdict}\n\n{self._link(debate_id)}")
+        self.notifier.send(f"Debate done: {d.title}", f"{summary}\n\n{verdict}".strip(),
+                           link=self._link(debate_id))

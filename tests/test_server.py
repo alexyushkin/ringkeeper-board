@@ -161,3 +161,13 @@ def test_web_page_needs_the_password(board):
     r = c.post(f"{base}/login", data={"password": PASSWORD})
     assert r.status_code == 303
     assert "No debates yet" in c.get(f"{base}/").text
+
+
+def test_phone_card_shows_the_topic_only_after_signing_in(board, env):
+    base, _ = board
+    env.settings.ntfy_topic = "rb-private-topic"
+    c = httpx2.Client(timeout=10, follow_redirects=False)
+    assert "rb-private-topic" not in c.get(f"{base}/login").text
+    c.post(f"{base}/login", data={"password": PASSWORD})
+    home = c.get(f"{base}/").text
+    assert "ntfy://ntfy.sh/rb-private-topic" in home and "Send a test" in home

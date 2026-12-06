@@ -15,6 +15,7 @@ from board.brief import Brief, BriefError
 from board.config import Settings
 from board.engine import next_step
 from board.models import DISPLAY, Document
+from board import notify
 from board.notify import LogNotifier
 from board.relay import Relay
 from board.runner import Runner
@@ -32,7 +33,7 @@ def build_runner(s: Settings, store: Store) -> Runner:
         relay = Relay(store, s)
         relay.start_in_thread()
     agents = {"claude": ClaudeAgent(s), "gpt": CodexAgent(s)}
-    return Runner(store, s, agents, LogNotifier(s.data_dir / "notifications.log"), relay=relay)
+    return Runner(store, s, agents, notify.build(s), relay=relay)
 
 
 def _read_brief(path: str) -> Brief:
@@ -146,6 +147,23 @@ def cmd_run(args, s: Settings) -> int:
     return 0
 
 
+def cmd_notify_test(args, s: Settings) -> int:
+    if not s.ntfy_topic:
+        print("Phone notifications are off. Set BOARD_NTFY_TOPIC (see .env.example), then try again.",
+              file=sys.stderr)
+        return 2
+    try:
+        notify.NtfyNotifier(s.ntfy_server, s.ntfy_topic, s.ntfy_token).send(
+            "Ringkeeper Board is connected",
+            "You'll get a message here when a debate finishes or needs you.", link=s.public_url)
+    except Exception as e:
+        print(f"The test notification did not go through: {e}. Check BOARD_NTFY_SERVER and that this PC is "
+              "online.", file=sys.stderr)
+        return 1
+    print("Sent. It should be on your phone now.")
+    return 0
+
+
 def cmd_serve(args, s: Settings) -> int:
     from board.server import serve
 
@@ -202,6 +220,9 @@ def main(argv: list[str] | None = None) -> int:
 
     sv = sub.add_parser("serve", help="run the board: web page, chat app tools and the runner")
     sv.set_defaults(fn=cmd_serve)
+
+    nt = sub.add_parser("notify-test", help="send a test notification to your phone")
+    nt.set_defaults(fn=cmd_notify_test)
 
     args = p.parse_args(argv)
     return args.fn(args, Settings.from_env())

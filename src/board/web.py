@@ -55,7 +55,23 @@ def login_page(action: str, message: str, hidden: dict[str, str] | None = None, 
 <p><button>Continue</button></p></form></div>""", signed_in=False)
 
 
-def list_page(debates) -> str:
+def phone_card(server: str, topic: str | None, sent: str = "") -> str:
+    if not topic:
+        return ""
+    host = server.split("://", 1)[-1].rstrip("/")
+    web_link = f"{server.rstrip('/')}/{topic}"
+    note = f'<p class="pill">{html.escape(sent)}</p>' if sent else ""
+    return f"""<details class="card"><summary><strong>Phone notifications</strong>
+<span class="muted">: a message when a debate finishes or needs you</span></summary>{note}
+<ol><li>Install the free <strong>ntfy</strong> app on your phone (App Store or Google Play).</li>
+<li>Open this page on your phone and tap <a href="ntfy://{html.escape(host)}/{html.escape(topic)}">Subscribe in ntfy</a>.
+If that doesn't open the app, add the topic <code>{html.escape(topic)}</code> by hand, or open
+<a href="{html.escape(web_link)}">{html.escape(web_link)}</a> in a browser.</li>
+<li>Keep the topic name private: anyone who has it can read these messages.</li></ol>
+<form method="post" action="/notify-test"><button class="secondary">Send a test</button></form></details>"""
+
+
+def list_page(debates, phone: str = "") -> str:
     if not debates:
         rows = ('<p class="muted">No debates yet. Start one from a Claude or ChatGPT chat: ask it to bring in '
                 'the other model.</p>')
@@ -64,7 +80,7 @@ def list_page(debates) -> str:
             f'<div class="card"><a href="/d/{d.id}"><strong>{html.escape(d.title)}</strong></a><br>'
             f'<span class="pill">{STATUS_WORDS.get(d.status, d.status)}</span> '
             f'<span class="muted">{html.escape(summary_line(d))}</span></div>' for d in debates)
-    return page("Debates", f"<h1>Debates</h1>{rows}")
+    return page("Debates", f"<h1>Debates</h1>{phone}{rows}")
 
 
 def contexts_page(items) -> str:

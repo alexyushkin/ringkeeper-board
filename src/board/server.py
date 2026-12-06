@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 
-from board import debates, tools, vault, web
+from board import debates, notify, tools, vault, web
 from board.auth import BoardOAuth, Sessions, check_password
 from board.config import Settings
 from board.runner import Runner
@@ -295,7 +295,25 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
     async def home(request: Request) -> Response:
         if not signed_in(request):
             return RedirectResponse("/login", status_code=303)
-        return HTMLResponse(web.list_page(store.list_debates()))
+        sent = {"ok": "Test sent. Check your phone.", "failed": "The test did not go through. Check the board's log."}
+        phone = web.phone_card(s.ntfy_server, s.ntfy_topic, sent.get(request.query_params.get("test", ""), ""))
+        return HTMLResponse(web.list_page(store.list_debates(), phone))
+
+    @mcp.custom_route("/notify-test", methods=["POST"])
+    async def notify_test(request: Request) -> Response:
+        if not signed_in(request):
+            return RedirectResponse("/login", status_code=303)
+        if not s.ntfy_topic:
+            return RedirectResponse("/", status_code=303)
+        try:
+            notify.NtfyNotifier(s.ntfy_server, s.ntfy_topic, s.ntfy_token).send(
+                "Ringkeeper Board is connected",
+                "You'll get a message here when a debate finishes or needs you.", link=s.public_url)
+            result = "ok"
+        except Exception as e:
+            print(f"Test notification failed: {e!r}", flush=True)
+            result = "failed"
+        return RedirectResponse(f"/?test={result}", status_code=303)
 
     def _thread(debate_id: str):
         d = store.get_debate(debate_id)

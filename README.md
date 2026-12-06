@@ -33,6 +33,10 @@ Set `OBSIDIAN_VAULT` in `.env` to your vault folder and the board files everythi
 
 Chats can also search and read your notes ("use my Obsidian note on spring pricing as background for the debate"). The board writes only inside its own folder and never touches Obsidian's settings.
 
+### Phone notifications
+
+Set `BOARD_NTFY_TOPIC` in `.env` to a long random name. Then sign in to the board page on your phone, open **Phone notifications** and tap **Subscribe in ntfy** (the free ntfy app, no account). You get a message when a debate finishes (with the decision) or pauses and needs you; tapping it opens the debate. **Send a test** checks the link.
+
 Both models run on your existing Claude and ChatGPT subscriptions. No API keys, no per-token bills.
 
 Part of the Ringkeeper family, alongside [Ringkeeper](https://github.com/alexyushkin/ringkeeper) and [Ringkeeper Connect](https://github.com/alexyushkin/ringkeeper-connect).
