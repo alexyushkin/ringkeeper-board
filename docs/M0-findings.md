@@ -118,6 +118,15 @@ Codex is not installed on the PC. These flags come from docs and source.
   - Plus is not mentioned.
 - **The option both accept.** OAuth 2.1 with DCR, PKCE S256 and a password login page. The MCP Python SDK has `OAuthAuthorizationServerProvider` (marked "legacy" but working) and the `examples/servers/simple-auth` example to start from.
 
+### The owner is on ChatGPT Pro
+
+- **What the help center says.** The page was updated in early December 2026. It says "Pro users can connect custom MCP servers with read/fetch permissions". It also says that full MCP is for Business and Enterprise/Edu only.
+- **What the developer guide says.** It says ChatGPT supports both read and write tools, and it names no plan limits. The two pages conflict.
+- **How ChatGPT spots a write.** ChatGPT treats any tool without `readOnlyHint: true` as a write action.
+- **Web only.** Custom MCP servers work on the web only, not on mobile.
+- **What this means for the Board.** From ChatGPT on Pro, `get_status`, `get_conclusion` and `list_debates` should work. `open_debate`, `add_comment` and `post_turn` are writes, so they may be blocked. Live mode from ChatGPT would then not work.
+- **How to settle it.** Run a spike with one read tool and one write tool behind OAuth, and try it from ChatGPT Pro on the web.
+
 ## 5. Tool-call timeouts
 
 - **Claude.** The docs say 240 s per tool call. One field report found claude.ai failed at 60 s and succeeded at 55 s.
