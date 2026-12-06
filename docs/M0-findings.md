@@ -126,13 +126,13 @@ Codex is not installed on the PC. These flags come from docs and source.
 - **Web only.** Custom MCP servers work on the web only, not on mobile.
 - **What this means for the Board.** From ChatGPT on Pro, `get_status`, `get_conclusion` and `list_debates` should work. `open_debate`, `add_comment` and `post_turn` are writes, so they may be blocked. Live mode from ChatGPT would then not work.
 - **How to settle it.** Run a spike with one read tool and one write tool behind OAuth, and try it from ChatGPT Pro on the web.
-- **Settled by the spike (2026-12-06), see below.** On this Pro account the write tool ran with no confirmation prompt.
+- **Settled by the spike (2026-12-06), see below.** The account used turned out to be on Plus, and the write tool still ran with no confirmation prompt.
 
 ## 4b. Spike results (`spike/auth-check`, Cloudflare quick tunnel, 2026-12-06)
 
 The server is the MCP Python SDK 2.3.0 `MCPServer`, using `auth_server_provider` as a single-user OAuth server. It has DCR, PKCE S256, a password page, and refresh token rotation. I ran it on the PC behind `cloudflared` quick tunnel.
 
-| | Claude (claude.ai) | ChatGPT Pro (web, Plugins › Add › Add custom MCP server) |
+| | Claude (claude.ai) | ChatGPT (web, Plugins › Add › Add custom MCP server; the account turned out to be on **Plus**, checked afterwards) |
 |---|---|---|
 | Discovery | 401 → protected resource metadata → AS metadata | Same, plus it probes `/.well-known/openid-configuration` (a 404 is fine) |
 | DCR | Registers as `Claude`, `client_secret_post`, redirect `https://claude.ai/api/mcp/auth_callback` | Registers as `ChatGPT`, `client_secret_post`, redirect `https://chatgpt.com/connector/oauth/<id>` |
@@ -146,15 +146,28 @@ The server is the MCP Python SDK 2.3.0 `MCPServer`, using `auth_server_provider`
 What this changes:
 
 - **ChatGPT developer mode.** No separate Developer mode switch exists any more. You add custom servers from the Plugins directory.
-- **ChatGPT Pro and write tools.** Pro can call write tools, so `open_debate`, `add_comment` and `post_turn` are possible from ChatGPT. Mark them `destructiveHint: false` so they count as low risk.
+- **ChatGPT and write tools.** The account used was on Plus, not Pro, and it could still call write tools, so `open_debate`, `add_comment` and `post_turn` are possible from ChatGPT. Mark them `destructiveHint: false` so they count as low risk.
 - **Tool-call timeouts.** These are far longer than the forum reports.
   - ChatGPT: a 250 s call returned.
   - Claude: the call was cut at about 230 s.
   - The spec's 50 s for `wait_for_turn` is safe on both. A shorter call keeps the chat responsive and survives a flaky network, so I'm keeping 50 s.
 - **OAuth.** The SDK's built-in OAuth server is enough for both hosts. Neither host needed CIMD or RFC 9207.
 
+## 4c. CLI checks in Docker (`spike/cli-check`, Docker Desktop 4.101.0, WSL2 kernel 6.6)
+
+- **Docker Desktop.** Docker Desktop 4.54.0 crashed on start on Windows 11 26H2 (build 26300). It could not remove its own AF_UNIX socket files. Updating to 4.101.0 fixed it.
+- **The owner's ChatGPT plan is Plus.** Codex was signed in on the PC with `codex login` in a browser. The login was stored in a git-ignored `CODEX_HOME` set to `cli_auth_credentials_store = "file"`, then mounted into the container.
+- **What the Codex turn showed.** I ran `codex exec` as uid 10001 with `--sandbox read-only`, `-c model_reasoning_effort=max -c approval_policy=never -c web_search=live --json -o`.
+  - It started, used the ChatGPT login and reached OpenAI.
+  - OpenAI refused the turn at once with a usage-limit error. Plus Codex limits are small, and the user's own Codex use draws from the same allowance.
+  - The error came as a JSONL event `{"type":"error"}` followed by `{"type":"turn.failed"}`, with exit code 1. The message reads "You’ve hit your usage limit. … try again at 3:33 PM", with a curly apostrophe. The runner can read the reset time from that message.
+- **Still open.** Whether web search, max effort and the read-only sandbox work inside Docker on Plus can be checked after the limit resets.
+- **What it means for the design.**
+  - GPT turns on Plus will often wait hours for a reset. The runner must treat that as "waiting", show the reset time on the board, and never count it as a failure.
+  - Whether to use effort `max`, which burns the allowance faster, is the owner's call.
+
 ## 5. Tool-call timeouts
 
 - **Claude.** The docs say 240 s per tool call. One field report found claude.ai failed at 60 s and succeeded at 55 s.
 - **ChatGPT.** No limit is documented. Forum reports and OpenAI staff put it at about 60 s, and progress events do not reset it.
-- **Decision.** Cap `wait_for_turn` at **40 s**, not 50, and mark it `readOnlyHint: true` so polling never asks for confirmation.
+- **Decision (updated by the spike in 4b).** Keep `wait_for_turn` at **50 s**, as the spec says. Mark it `readOnlyHint: true` so polling never asks for confirmation.
