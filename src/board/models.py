@@ -1,0 +1,102 @@
+"""Plain data records. The store turns them into rows and back."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Literal
+
+Author = Literal["claude", "gpt"]
+Status = Literal["open", "running", "paused", "finalizing", "done", "failed"]
+TurnKind = Literal["turn", "conclusion", "signoff"]
+
+AUTHORS: tuple[Author, Author] = ("claude", "gpt")
+DISPLAY = {"claude": "Claude", "gpt": "ChatGPT"}
+
+
+def other(author: str) -> Author:
+    return "gpt" if author == "claude" else "claude"
+
+
+@dataclass
+class DebateSettings:
+    max_rounds: int = 6
+    turn_interval: int = 15 * 60
+    turn_timeout: int = 20 * 60
+    claude_effort: str | None = None  # None = use the service default
+    codex_effort: str | None = None
+
+    def to_dict(self) -> dict:
+        return {k: v for k, v in self.__dict__.items() if v is not None}
+
+    @classmethod
+    def from_dict(cls, d: dict | None) -> DebateSettings:
+        d = d or {}
+        return cls(**{k: d[k] for k in cls.__dataclass_fields__ if k in d})
+
+
+@dataclass
+class Document:
+    name: str
+    content: str
+
+
+@dataclass
+class Turn:
+    debate_id: str
+    round: int
+    author: Author
+    role: str  # proposer | critic | writer | reviewer
+    kind: TurnKind
+    content: str
+    agree: bool | None = None
+    open_issues: list[str] = field(default_factory=list)
+    sections: dict[str, str] = field(default_factory=dict)
+    tool_log: list[dict] = field(default_factory=list)
+    log_path: str | None = None
+    started_at: float = 0.0
+    finished_at: float = 0.0
+    id: int | None = None
+
+
+@dataclass
+class Comment:
+    debate_id: str
+    text: str
+    created_at: float
+    used_in_turn: int | None = None
+    id: int | None = None
+
+
+@dataclass
+class ToolCall:
+    debate_id: str
+    round: int
+    author: str
+    client: str
+    tool: str
+    args_summary: str
+    result_summary: str
+    allowed: bool
+    created_at: float
+    id: int | None = None
+
+
+@dataclass
+class Debate:
+    id: str
+    title: str
+    status: Status
+    origin: Author
+    mode: str  # handoff | live
+    brief: dict
+    focus: str = ""
+    client: str | None = None
+    settings: DebateSettings = field(default_factory=DebateSettings)
+    allow_writes: bool = False
+    next_run_at: float = 0.0
+    wait_reason: str = ""
+    failures: int = 0
+    limit_waits: int = 0
+    last_error: str = ""
+    created_at: float = 0.0
+    updated_at: float = 0.0

@@ -1,0 +1,102 @@
+"""Settings, read once from the environment. Every value has a safe default for local use."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+def _int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    return int(raw) if raw else default
+
+
+def _list(name: str) -> list[str]:
+    return [x.strip() for x in os.environ.get(name, "").split(",") if x.strip()]
+
+
+def _map(name: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for pair in _list(name):
+        if "=" in pair:
+            k, v = pair.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+@dataclass
+class Settings:
+    data_dir: Path = field(default_factory=lambda: Path("data"))
+
+    # Debate defaults (each debate can override).
+    max_rounds: int = 6
+    turn_interval: int = 15 * 60  # seconds between turns
+    turn_timeout: int = 20 * 60  # seconds a single CLI run may take
+    failure_retry_delay: int = 5 * 60
+    max_failures: int = 3
+    live_wait_window: int = 2 * 60 * 60
+
+    # Claude Code headless.
+    claude_bin: str | list[str] = "claude"
+    claude_model: str = "opus"
+    claude_effort: str = "max"
+    claude_token_file: Path | None = None  # file holding the `claude setup-token` token
+    claude_max_turns: int = 40
+
+    # Codex CLI.
+    codex_bin: str | list[str] = "codex"
+    codex_model: str | None = None
+    codex_effort: str = "max"
+    codex_sandbox: str = "read-only"
+    codex_home: Path | None = None
+
+    # Ringkeeper gateway (read-only client tools during debates).
+    gateway_url: str | None = None  # e.g. http://gateway:8100
+    gateway_pass: str | None = None  # an `rkp_...` pass; never shown to the models
+    gateway_services: list[str] = field(default_factory=list)  # e.g. ["airtable", "n8n"]
+    client_projects: dict[str, str] = field(default_factory=dict)  # client slug -> Ringkeeper project
+    relay_host: str = "127.0.0.1"
+    relay_port: int = 8799
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "board.db"
+
+    @property
+    def debates_dir(self) -> Path:
+        return self.data_dir / "debates"
+
+    @property
+    def claude_config_dir(self) -> Path:
+        return self.data_dir / "claude-config"
+
+    @property
+    def tools_enabled(self) -> bool:
+        return bool(self.gateway_url and self.gateway_pass and self.gateway_services)
+
+    @classmethod
+    def from_env(cls) -> Settings:
+        token_file = os.environ.get("BOARD_CLAUDE_TOKEN_FILE")
+        codex_home = os.environ.get("CODEX_HOME")
+        return cls(
+            data_dir=Path(os.environ.get("BOARD_DATA_DIR", "data")),
+            max_rounds=_int("BOARD_MAX_ROUNDS", 6),
+            turn_interval=_int("BOARD_TURN_INTERVAL", 15 * 60),
+            turn_timeout=_int("BOARD_TURN_TIMEOUT", 20 * 60),
+            claude_bin=os.environ.get("BOARD_CLAUDE_BIN", "claude"),
+            claude_model=os.environ.get("BOARD_CLAUDE_MODEL", "opus"),
+            claude_effort=os.environ.get("BOARD_CLAUDE_EFFORT", "max"),
+            claude_token_file=Path(token_file) if token_file else None,
+            codex_bin=os.environ.get("BOARD_CODEX_BIN", "codex"),
+            codex_model=os.environ.get("BOARD_CODEX_MODEL") or None,
+            codex_effort=os.environ.get("BOARD_CODEX_EFFORT", "max"),
+            codex_sandbox=os.environ.get("BOARD_CODEX_SANDBOX", "read-only"),
+            codex_home=Path(codex_home) if codex_home else None,
+            gateway_url=os.environ.get("RINGKEEPER_GATEWAY_URL") or None,
+            gateway_pass=os.environ.get("RINGKEEPER_PASS") or None,
+            gateway_services=_list("RINGKEEPER_SERVICES"),
+            client_projects=_map("BOARD_CLIENT_PROJECTS"),
+            relay_host=os.environ.get("BOARD_RELAY_HOST", "127.0.0.1"),
+            relay_port=_int("BOARD_RELAY_PORT", 8799),
+        )

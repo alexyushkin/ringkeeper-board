@@ -1,0 +1,69 @@
+"""Render a debate as one readable markdown file: brief, every turn with its tool calls, user notes,
+and the conclusion with the other side's sign-off or dissent."""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+from board.brief import Brief
+from board.models import DISPLAY, Comment, Debate, ToolCall, Turn
+
+STATUS_WORDS = {
+    "open": "Waiting to start",
+    "running": "Debating",
+    "paused": "Paused",
+    "finalizing": "Writing the conclusion",
+    "done": "Done",
+    "failed": "Stopped",
+}
+
+
+def _when(ts: float) -> str:
+    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else ""
+
+
+def summary_line(debate: Debate) -> str:
+    line = STATUS_WORDS.get(debate.status, debate.status)
+    if debate.wait_reason and debate.status in ("open", "running", "finalizing", "paused"):
+        line += f". {debate.wait_reason}"
+    return line
+
+
+def render(debate: Debate, turns: list[Turn], comments: list[Comment], calls: list[ToolCall]) -> str:
+    brief = Brief.from_dict(debate.brief)
+    out = [f"# {debate.title}\n",
+           f"- Status: {summary_line(debate)}",
+           f"- Started from: {DISPLAY.get(debate.origin, debate.origin)}",
+           f"- Client: {debate.client or 'none'}",
+           f"- Rounds: up to {debate.settings.max_rounds}",
+           f"- Created: {_when(debate.created_at)}\n"]
+    if debate.focus:
+        out.append(f"**Focus:** {debate.focus}\n")
+    out.append("## Brief\n\n" + brief.to_markdown())
+
+    events: list[tuple[float, str]] = []
+    for t in turns:
+        if t.kind == "turn":
+            head = f"## Round {t.round}: {DISPLAY[t.author]} ({t.role})"
+        elif t.kind == "conclusion":
+            head = f"## Conclusion, written by {DISPLAY[t.author]}"
+        else:
+            head = f"## {DISPLAY[t.author]}'s sign-off"
+        body = [head, f"_{_when(t.finished_at)}_\n", t.content.strip()]
+        mine = [c for c in calls if c.round == t.round and c.author == t.author
+                and t.started_at <= c.created_at <= t.finished_at + 1]
+        uses = [u for u in t.tool_log if not str(u.get("tool", "")).startswith("mcp__")]
+        if mine or uses:
+            body.append("\n<details><summary>Tools used</summary>\n")
+            for c in mine:
+                flag = "" if c.allowed else " (blocked)"
+                body.append(f"- {c.client} / {c.tool}{flag}: {c.args_summary} → {c.result_summary}")
+            for u in uses:
+                body.append(f"- {u.get('tool')}: {u.get('input', '')}")
+            body.append("\n</details>")
+        events.append((t.finished_at, "\n".join(body) + "\n"))
+    for c in comments:
+        events.append((c.created_at, f"> **Note from you** ({_when(c.created_at)}): {c.text}\n"))
+    for _, text in sorted(events, key=lambda e: e[0]):
+        out.append(text)
+    return "\n".join(out)

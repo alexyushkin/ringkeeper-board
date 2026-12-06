@@ -1,0 +1,10 @@
+.git
+.venv
+.secrets
+data
+data-*
+spike
+tests
+**/__pycache__
+**/*.pyc
+.pytest_cache
