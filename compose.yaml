@@ -10,12 +10,19 @@ services:
     environment:
       BOARD_DATA_DIR: /data
       BOARD_PORT: "8780"
+      BOARD_VAULT_DIR: /vault
     ports:
       - "127.0.0.1:8780:8780"   # only this PC; the public address comes from the tunnel
     volumes:
       - ./data:/data
       - ./.secrets/codex-home:/home/app/.codex
       - ./.secrets/claude-oauth-token.txt:/run/secrets/claude-oauth-token:ro
+      # Your Obsidian vault (OBSIDIAN_VAULT in .env). The board writes only to its own folder in it.
+      - type: bind
+        source: ${OBSIDIAN_VAULT:-./data/vault}
+        target: /vault
+        bind:
+          create_host_path: true
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8780/healthz')"]
       interval: 60s

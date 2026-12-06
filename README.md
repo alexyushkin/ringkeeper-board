@@ -20,6 +20,19 @@ The board can't read your chat history, so a chat saves itself when you ask:
 2. In the other app, say something like "use Ringkeeper Board to read my Claude Business chat about spring pricing", or "debate this with Claude, using my saved Business pricing chat as background".
 3. Both debaters start from what you already worked out. Saved contexts are listed on the board page, where you can delete them.
 
+Chats also save themselves on their own: whenever a chat opens a debate, it saves its context first.
+
+### Obsidian
+
+Set `OBSIDIAN_VAULT` in `.env` to your vault folder and the board files everything there by itself, in a `Ringkeeper Board` folder:
+
+- **Debates/**: one note per debate, updated after every turn, with the decision on top when it's done.
+- **Saved contexts/**: one note per saved chat, removed when you delete it on the board page.
+- **Notes/**: anything you ask a chat to "put in Obsidian".
+- **Ringkeeper Board.md**: an index linking all of them.
+
+Chats can also search and read your notes ("use my Obsidian note on spring pricing as background for the debate"). The board writes only inside its own folder and never touches Obsidian's settings.
+
 Both models run on your existing Claude and ChatGPT subscriptions. No API keys, no per-token bills.
 
 Part of the Ringkeeper family, alongside [Ringkeeper](https://github.com/alexyushkin/ringkeeper) and [Ringkeeper Connect](https://github.com/alexyushkin/ringkeeper-connect).

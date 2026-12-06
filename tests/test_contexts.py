@@ -93,7 +93,7 @@ def open_with(env, names):
 def test_debate_takes_a_snapshot_of_saved_contexts(env):
     save(env)
     text = open_with(env, ["Business: spring pricing"])
-    assert 'saved contexts as background: "Business: spring pricing (Claude)"' in text
+    assert 'background: "Business: spring pricing (Claude)"' in text
     d = env.store.list_debates()[0]
     (doc,) = env.store.documents(d.id)
     assert doc.kind == "context" and SUMMARY in doc.content

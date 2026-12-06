@@ -67,6 +67,10 @@ class Settings:
     runner_workers: int = 2
     follow_wait: int = 50  # seconds follow_debate waits before answering "still waiting"
 
+    # Obsidian: the board files every debate and saved context as notes here, and chats can read the vault.
+    vault_dir: Path | None = None  # the vault's root folder; None turns this off
+    vault_folder: str = "Ringkeeper Board"  # the only folder the board writes to, inside the vault
+
     @property
     def db_path(self) -> Path:
         return self.data_dir / "board.db"
@@ -112,4 +116,6 @@ class Settings:
             host=os.environ.get("BOARD_HOST", "0.0.0.0"),
             port=_int("BOARD_PORT", 8780),
             runner_workers=_int("BOARD_RUNNER_WORKERS", 2),
+            vault_dir=Path(os.environ["BOARD_VAULT_DIR"]) if os.environ.get("BOARD_VAULT_DIR") else None,
+            vault_folder=os.environ.get("BOARD_VAULT_FOLDER", "Ringkeeper Board").strip() or "Ringkeeper Board",
         )

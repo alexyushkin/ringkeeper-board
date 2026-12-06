@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from board import transcript
+from board import transcript, vault
 from board.agents import Agent, AgentResult, McpSpec
 from board.config import Settings
 from board.context import build_context, prepare_workdir
@@ -71,6 +71,7 @@ class Runner:
         path = self.transcript_path(debate_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
+        vault.sync_debate(self.store, self.s, debate_id)
         return path
 
     # --- the loop ----------------------------------------------------------------------
