@@ -59,6 +59,14 @@ class Settings:
     relay_host: str = "127.0.0.1"
     relay_port: int = 8799
 
+    # The board's own web page and MCP endpoint.
+    public_url: str = "http://localhost:8780"  # what Claude and ChatGPT connect to (the HTTPS tunnel URL)
+    password: str = ""  # one password for the web page and for connecting the chat apps
+    host: str = "0.0.0.0"
+    port: int = 8780
+    runner_workers: int = 2
+    follow_wait: int = 50  # seconds follow_debate waits before answering "still waiting"
+
     @property
     def db_path(self) -> Path:
         return self.data_dir / "board.db"
@@ -99,4 +107,9 @@ class Settings:
             client_projects=_map("BOARD_CLIENT_PROJECTS"),
             relay_host=os.environ.get("BOARD_RELAY_HOST", "127.0.0.1"),
             relay_port=_int("BOARD_RELAY_PORT", 8799),
+            public_url=os.environ.get("BOARD_PUBLIC_URL", "http://localhost:8780").rstrip("/"),
+            password=os.environ.get("BOARD_PASSWORD", ""),
+            host=os.environ.get("BOARD_HOST", "0.0.0.0"),
+            port=_int("BOARD_PORT", 8780),
+            runner_workers=_int("BOARD_RUNNER_WORKERS", 2),
         )

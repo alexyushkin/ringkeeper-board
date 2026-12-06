@@ -1,0 +1,23 @@
+# Ringkeeper Board on this PC. Start with:  docker compose up -d --build
+# Settings come from .env (copy .env.example). Logins stay in .secrets/, mounted read-only where possible.
+services:
+  board:
+    build: .
+    image: ringkeeper-board:local
+    restart: unless-stopped
+    command: ["board", "serve"]
+    env_file: .env
+    environment:
+      BOARD_DATA_DIR: /data
+      BOARD_PORT: "8780"
+    ports:
+      - "127.0.0.1:8780:8780"   # only this PC; the public address comes from the tunnel
+    volumes:
+      - ./data:/data
+      - ./.secrets/codex-home:/home/app/.codex
+      - ./.secrets/claude-oauth-token.txt:/run/secrets/claude-oauth-token:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8780/healthz')"]
+      interval: 60s
+      timeout: 5s
+      retries: 3

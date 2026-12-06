@@ -1,0 +1,116 @@
+"""The real HTTP app: sign-in the way Claude and ChatGPT do it, then the tools over MCP."""
+
+import asyncio
+import base64
+import hashlib
+import re
+import secrets
+import socket
+import threading
+import time
+
+import httpx2
+import pytest
+import uvicorn
+from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
+from mcp.shared._httpx_utils import create_mcp_http_client
+
+from board.server import build_app
+from board.store import Store
+from conftest import GOOD_BRIEF
+
+PASSWORD = "correct horse battery"
+
+
+@pytest.fixture
+def board(env):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    env.settings.port = port
+    env.settings.public_url = f"http://127.0.0.1:{port}"
+    env.settings.password = PASSWORD
+    env.settings.follow_wait = 1
+    store = Store(env.settings.db_path)  # real clock for the server
+    app = build_app(store, env.settings, env.runner)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    threading.Thread(target=server.run, daemon=True).start()
+    for _ in range(200):
+        if server.started:
+            break
+        time.sleep(0.02)
+    yield env.settings.public_url, store
+    server.should_exit = True
+
+
+def sign_in(base: str, user_agent: str, password: str = PASSWORD) -> str:
+    """Walk discovery, registration, the password page and the token exchange like a chat app."""
+    c = httpx2.Client(timeout=10, follow_redirects=False)
+    r = c.post(f"{base}/mcp", json={})
+    assert r.status_code == 401 and "resource_metadata=" in r.headers["www-authenticate"]
+    meta = c.get(f"{base}/.well-known/oauth-protected-resource/mcp").json()
+    assert meta["resource"] == f"{base}/mcp"
+    redirect = "https://claude.ai/api/mcp/auth_callback"
+    reg = c.post(f"{base}/register", json={"client_name": "Claude", "redirect_uris": [redirect],
+                                           "grant_types": ["authorization_code", "refresh_token"],
+                                           "response_types": ["code"], "token_endpoint_auth_method": "none"}).json()
+    verifier = secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    r = c.get(f"{base}/authorize", params={"response_type": "code", "client_id": reg["client_id"],
+                                           "redirect_uri": redirect, "code_challenge": challenge,
+                                           "code_challenge_method": "S256", "state": "s1"})
+    req = re.search(r"req=([^&]+)", r.headers["location"]).group(1)
+    page = c.get(f"{base}/oauth/login?req={req}")
+    assert "Claude wants to use your board" in page.text
+    r = c.post(f"{base}/oauth/login", data={"req": req, "password": password})
+    if r.status_code != 302:
+        return ""
+    code = re.search(r"code=([^&]+)", r.headers["location"]).group(1)
+    tok = c.post(f"{base}/token", data={"grant_type": "authorization_code", "code": code, "redirect_uri": redirect,
+                                        "code_verifier": verifier, "client_id": reg["client_id"]}).json()
+    return tok["access_token"]
+
+
+async def call(base: str, token: str, user_agent: str, name: str, args: dict):
+    http = create_mcp_http_client(headers={"Authorization": f"Bearer {token}", "User-Agent": user_agent})
+    async with Client(streamable_http_client(f"{base}/mcp", http_client=http)) as c:
+        tools = {t.name: t for t in (await c.list_tools()).tools}
+        return tools, await c.call_tool(name, args)
+
+
+def text(result) -> str:
+    return " ".join(b.text for b in result.content if getattr(b, "text", None))
+
+
+def test_wrong_password_gets_no_token(board):
+    base, _ = board
+    assert sign_in(base, "Claude-User", password="nope nope nope") == ""
+
+
+def test_chat_app_can_open_and_follow_a_debate(board):
+    base, store = board
+    token = sign_in(base, "Claude-User")
+    tools, res = asyncio.run(call(base, token, "Claude-User", "open_debate",
+                                  {"title": "After-hours calls", "brief": GOOD_BRIEF}))
+    assert set(tools) == {"open_debate", "follow_debate", "get_status", "get_conclusion", "add_comment",
+                          "list_debates"}
+    assert tools["follow_debate"].annotations.read_only_hint is True
+    assert tools["open_debate"].annotations.destructive_hint is False
+    assert not res.is_error, text(res)
+    d = store.list_debates()[0]
+    assert d.origin == "claude"  # it came from Claude, so ChatGPT is the one brought in
+    _, res = asyncio.run(call(base, token, "Claude-User", "follow_debate", {"debate_id": d.id}))
+    assert "Still in progress" in text(res)
+    _, res = asyncio.run(call(base, token, "Claude-User", "open_debate", {"title": "x", "brief": {"goal": "y"}}))
+    assert res.is_error and "summary is missing" in text(res)
+
+
+def test_web_page_needs_the_password(board):
+    base, store = board
+    c = httpx2.Client(timeout=10, follow_redirects=False)
+    assert c.get(f"{base}/").status_code == 303
+    assert c.post(f"{base}/login", data={"password": "wrong"}).status_code == 401
+    r = c.post(f"{base}/login", data={"password": PASSWORD})
+    assert r.status_code == 303
+    assert "No debates yet" in c.get(f"{base}/").text

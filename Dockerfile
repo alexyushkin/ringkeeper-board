@@ -9,7 +9,7 @@ COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && ln -s /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
  && apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates bubblewrap \
+ && apt-get install -y --no-install-recommends ca-certificates tzdata \
  && rm -rf /var/lib/apt/lists/*
 
 ARG CLAUDE_CODE_VERSION=2.1.337
@@ -30,4 +30,5 @@ ENV PATH=/app/.venv/bin:$PATH \
     CODEX_HOME=/home/app/.codex \
     BOARD_CLAUDE_TOKEN_FILE=/run/secrets/claude-oauth-token
 VOLUME ["/data"]
-CMD ["board", "run"]
+CMD ["board", "serve"]
+EXPOSE 8780

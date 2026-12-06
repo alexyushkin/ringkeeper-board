@@ -6,7 +6,7 @@ The full spec is in [docs/SPEC.md](docs/SPEC.md). Read it before starting any mi
 
 - No API keys and no per-token spend. Claude runs as `claude -p` on the user's Claude Max login; GPT runs as `codex exec` on the user's ChatGPT Plus login, whose Codex limits are small and shared with the user's own Codex use, so the runner must wait out usage limits instead of failing. Never add an Anthropic or OpenAI API client.
 - No paid third-party services. Free official tools only.
-- Runs on the user's EC2 box (Linux, Docker Compose) next to the Ringkeeper server. The MCP endpoint is public HTTPS.
+- Runs on the owner's always-on Windows PC in Docker Desktop (Compose). The MCP endpoint is public HTTPS through a Tailscale Funnel. EC2 is optional later.
 - The board never stores its own copy of client connections or secrets. Debating models reach client tools only through the Ringkeeper gateway, scoped to the debate's client, read-only unless the user turns writes on for that debate and approves each write on the web page.
 - CLI credentials live in a mounted volume, never in the image, the repo, logs or error messages.
 
@@ -16,7 +16,7 @@ The full spec is in [docs/SPEC.md](docs/SPEC.md). Read it before starting any mi
 - Official MCP Python SDK, Streamable HTTP
 - FastAPI, server-rendered HTML with HTMX (no SPA)
 - SQLite, one file, WAL mode
-- Docker Compose + Caddy (Let's Encrypt)
+- Docker Compose; public HTTPS through Tailscale Funnel
 - Notifications: SMTP email, optional ntfy
 
 ## Plain language

@@ -1,0 +1,323 @@
+"""`board serve`: one process with the MCP endpoint for Claude and ChatGPT (/mcp), the sign-in
+pages, the web page, the background runner and the read-only tool relay."""
+
+from __future__ import annotations
+
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Annotated, Literal
+from urllib.parse import urlparse
+
+from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp_types import ToolAnnotations
+from pydantic import BaseModel, Field
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
+
+from board import debates, tools, web
+from board.auth import BoardOAuth, Sessions, check_password
+from board.config import Settings
+from board.runner import Runner
+from board.store import Store
+from board.transcript import render, summary_line
+
+COOKIE = "board_session"
+
+INSTRUCTIONS = (
+    "Ringkeeper Board lets Claude and ChatGPT debate a problem and agree on one conclusion. When the user asks "
+    "to bring in the other model, get a second opinion from it, or have the two models argue something out, "
+    "call open_debate with a thorough brief from this conversation. Then use follow_debate to show the debate "
+    "as it happens, and get_conclusion for the result."
+)
+
+
+class BriefIn(BaseModel):
+    """All five parts are needed; a missing or thin part comes back as a plain list of fixes."""
+
+    summary: str = Field(default="", description="The problem and what has happened so far in this chat, in a few sentences. "
+                                     "The other model sees only this brief, so include the key facts and numbers.")
+    goal: str = Field(default="", description="What the debate should decide or produce.")
+    decisions_so_far: list[str] = Field(default_factory=list, description="What is already settled and should not be re-argued. "
+                                                    "Use [\"none yet\"] if nothing is.")
+    open_questions: list[str] = Field(default_factory=list, description="The questions the debate must answer. At least one.")
+    constraints: list[str] = Field(default_factory=list, description="Limits the answer must respect: budget, deadline, tools, "
+                                               "policies. Use [\"none\"] if there are none.")
+
+
+class DocumentIn(BaseModel):
+    name: str = Field(description="A short file name, e.g. pricing.md")
+    content: str = Field(description="The full text the debaters should read.")
+
+
+READ = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
+
+
+def _caller_app(ctx: Context | None) -> str | None:
+    try:
+        req = ctx.request_context.request
+        return tools.app_from_user_agent(req.headers.get("user-agent", "")) if req is not None else None
+    except Exception:
+        return None
+
+
+def _run_tool(fn, *args, **kwargs) -> str:
+    try:
+        return fn(*args, **kwargs)
+    except debates.DebateError as e:
+        raise ToolError(str(e)) from e
+
+
+def build_mcp(store: Store, s: Settings, oauth: BoardOAuth) -> MCPServer:
+    mcp = MCPServer(
+        name="Ringkeeper Board", instructions=INSTRUCTIONS, website_url=s.public_url,
+        auth_server_provider=oauth,
+        auth=AuthSettings(
+            issuer_url=s.public_url, resource_server_url=f"{s.public_url}/mcp", validate_token_resource=False,
+            client_registration_options=ClientRegistrationOptions(enabled=True, default_scopes=["board"]),
+            revocation_options=RevocationOptions(enabled=True)),
+    )
+
+    @mcp.tool(annotations=WRITE)
+    def open_debate(
+        title: Annotated[str, Field(description="A short title for the debate.")],
+        brief: BriefIn,
+        documents: Annotated[list[DocumentIn] | None, Field(
+            description="Files or notes from this chat the debaters should read, as full text.")] = None,
+        invite: Annotated[Literal["chatgpt", "claude"] | None, Field(
+            description="The model to bring in. Leave empty to bring in the other one.")] = None,
+        focus: Annotated[str, Field(description="Optional: what to concentrate on.")] = "",
+        max_rounds: Annotated[int, Field(ge=1, le=10, description="Most rounds before a conclusion. Default 6.")] = 6,
+        mode: Annotated[Literal["handoff"], Field(
+            description="handoff: a fresh copy of each model debates from the brief.")] = "handoff",
+        client: Annotated[str | None, Field(
+            description="Optional Ringkeeper client whose data the debaters may read (read-only).")] = None,
+        ctx: Context | None = None,
+    ) -> str:
+        """Start a debate between Claude and ChatGPT about the problem in this chat, so the other model can
+        challenge the answer and the two agree on one conclusion. Write a thorough brief: the other model sees
+        only the brief and documents. The debate runs in the background for minutes to hours."""
+        return _run_tool(tools.open_debate, store, s, title=title, brief=brief.model_dump(),
+                         documents=[d.model_dump() for d in documents or []], invite=invite, focus=focus,
+                         max_rounds=max_rounds, mode=mode, client=client, caller_app=_caller_app(ctx))
+
+    @mcp.tool(annotations=READ)
+    async def follow_debate(
+        debate_id: Annotated[str, Field(description="The id open_debate returned, e.g. d1a2b3c4.")],
+        after_turn: Annotated[int, Field(ge=0, description="How many turns you have already shown; 0 at first.")] = 0,
+    ) -> str:
+        """Watch a debate as it happens. Waits up to about 50 seconds for the next turn and returns any new
+        turns in full. Show them to the user, then call again with the after_turn number it gives you."""
+        try:
+            return await tools.follow_debate(store, s, debate_id, after_turn)
+        except debates.DebateError as e:
+            raise ToolError(str(e)) from e
+
+    @mcp.tool(annotations=READ)
+    def get_status(debate_id: Annotated[str, Field(description="The debate id.")]) -> str:
+        """Where a debate stands: round, who is writing now, the latest position and open issues."""
+        return _run_tool(tools.get_status, store, s, debate_id)
+
+    @mcp.tool(annotations=READ)
+    def get_conclusion(debate_id: Annotated[str, Field(description="The debate id.")]) -> str:
+        """The debate's final conclusion with the other model's sign-off or dissent, once it is done.
+        If it is not done yet, says so and gives the status."""
+        return _run_tool(tools.get_conclusion, store, s, debate_id)
+
+    @mcp.tool(annotations=WRITE)
+    def add_comment(debate_id: Annotated[str, Field(description="The debate id.")],
+                    text: Annotated[str, Field(description="The user's note, in their words.")]) -> str:
+        """Add the user's note to a running debate. The next turn reads it."""
+        return _run_tool(tools.add_comment, store, s, debate_id, text)
+
+    @mcp.tool(annotations=READ)
+    def list_debates(status: Annotated[str | None, Field(
+            description="Optional filter: open, running, paused, finalizing, done or failed.")] = None) -> str:
+        """List debates, newest first, with their ids and status."""
+        return _run_tool(tools.list_debates, store, s, status)
+
+    return mcp
+
+
+def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth, sessions: Sessions,
+                   runner: Runner) -> None:
+    def signed_in(request: Request) -> bool:
+        return sessions.valid(request.cookies.get(COOKIE))
+
+    def with_session(resp: Response) -> Response:
+        resp.set_cookie(COOKIE, sessions.make(), max_age=30 * 24 * 3600, httponly=True, samesite="lax",
+                        secure=s.public_url.startswith("https://"))
+        return resp
+
+    @mcp.custom_route("/oauth/login", methods=["GET", "POST"])
+    async def oauth_login(request: Request) -> Response:
+        if request.method == "GET":
+            req = request.query_params.get("req", "")
+            name = oauth.pending_client_name(req)
+            if name is None:
+                return HTMLResponse(web.page("Sign in", "<p>This sign-in link has expired. Start again from the app."
+                                                         "</p>", signed_in=False), status_code=400)
+            return HTMLResponse(web.login_page("/oauth/login", f"{name} wants to use your board. Enter your "
+                                                               "board password to allow it.", {"req": req}))
+        form = await request.form()
+        req = str(form.get("req", ""))
+        if not check_password(str(form.get("password", "")), s.password):
+            name = oauth.pending_client_name(req) or "An app"
+            return HTMLResponse(web.login_page("/oauth/login", f"{name} wants to use your board.", {"req": req},
+                                               error="That password is not right. Try again."), status_code=401)
+        target = oauth.approve(req)
+        if target is None:
+            return HTMLResponse(web.page("Sign in", "<p>This sign-in link has expired. Start again from the app.</p>",
+                                         signed_in=False), status_code=400)
+        return with_session(RedirectResponse(target, status_code=302))
+
+    @mcp.custom_route("/login", methods=["GET", "POST"])
+    async def login(request: Request) -> Response:
+        if request.method == "GET":
+            return HTMLResponse(web.login_page("/login", "Enter your board password."))
+        form = await request.form()
+        if not check_password(str(form.get("password", "")), s.password):
+            return HTMLResponse(web.login_page("/login", "Enter your board password.",
+                                               error="That password is not right. Try again."), status_code=401)
+        return with_session(RedirectResponse(str(form.get("next") or "/"), status_code=303))
+
+    @mcp.custom_route("/logout", methods=["GET"])
+    async def logout(request: Request) -> Response:
+        resp = RedirectResponse("/login", status_code=303)
+        resp.delete_cookie(COOKIE)
+        return resp
+
+    @mcp.custom_route("/", methods=["GET"])
+    async def home(request: Request) -> Response:
+        if not signed_in(request):
+            return RedirectResponse("/login", status_code=303)
+        return HTMLResponse(web.list_page(store.list_debates()))
+
+    def _thread(debate_id: str):
+        d = store.get_debate(debate_id)
+        if d is None:
+            return None, None, None
+        text = render(d, store.turns(d.id), store.comments(d.id), store.tool_calls(d.id))
+        status = tools.now_line(store, d, store.turns(d.id), time.time())
+        return d, text, status
+
+    @mcp.custom_route("/d/{debate_id}", methods=["GET"])
+    async def thread(request: Request) -> Response:
+        if not signed_in(request):
+            return RedirectResponse("/login", status_code=303)
+        d, text, status = _thread(request.path_params["debate_id"])
+        if d is None:
+            return HTMLResponse(web.page("Not found", "<p>There is no such debate.</p>"), status_code=404)
+        return HTMLResponse(web.thread_page(d, text, status))
+
+    @mcp.custom_route("/d/{debate_id}/live", methods=["GET"])
+    async def live(request: Request) -> Response:
+        if not signed_in(request):
+            return PlainTextResponse("signed out", status_code=401)
+        d, text, status = _thread(request.path_params["debate_id"])
+        if d is None:
+            return PlainTextResponse("not found", status_code=404)
+        return HTMLResponse(web.thread_fragment(text, status))
+
+    actions = {"pause": debates.pause, "resume": debates.resume, "stop": debates.stop,
+               "finalize": debates.finalize_now}
+
+    @mcp.custom_route("/d/{debate_id}/{action}", methods=["POST"])
+    async def act(request: Request) -> Response:
+        if not signed_in(request):
+            return RedirectResponse("/login", status_code=303)
+        debate_id, action = request.path_params["debate_id"], request.path_params["action"]
+        try:
+            if action == "comment":
+                form = await request.form()
+                debates.add_comment(store, debate_id, str(form.get("text", "")))
+            elif action in actions:
+                actions[action](store, debate_id)
+            else:
+                return PlainTextResponse("unknown action", status_code=404)
+        except debates.DebateError as e:
+            return HTMLResponse(web.page("Can't do that", f"<p>{e}</p><p><a href='/d/{debate_id}'>Back</a></p>"),
+                                status_code=400)
+        runner.write_transcript(debate_id)
+        return RedirectResponse(f"/d/{debate_id}", status_code=303)
+
+    @mcp.custom_route("/static/favicon.svg", methods=["GET"])
+    async def favicon(request: Request) -> Response:
+        logo = Path(__file__).parent / "static" / "favicon.svg"
+        body = logo.read_text() if logo.exists() else web.FAVICON
+        return Response(body, media_type="image/svg+xml", headers={"cache-control": "max-age=86400"})
+
+    @mcp.custom_route("/healthz", methods=["GET"])
+    async def healthz(request: Request) -> Response:
+        return PlainTextResponse("ok")
+
+
+def build_app(store: Store, s: Settings, runner: Runner):
+    if not s.password or len(s.password) < 10:
+        raise SystemExit("Set BOARD_PASSWORD to a password of at least 10 characters before starting the board.")
+    oauth = BoardOAuth(s.db_path, s.public_url)
+    sessions = Sessions(s.data_dir / "session.key")
+    mcp = build_mcp(store, s, oauth)
+    add_web_routes(mcp, store, s, oauth, sessions, runner)
+    host = urlparse(s.public_url).netloc
+    allowed_hosts = sorted({host, f"localhost:{s.port}", f"127.0.0.1:{s.port}", "localhost", "127.0.0.1"})
+    return mcp.streamable_http_app(transport_security=TransportSecuritySettings(
+        allowed_hosts=allowed_hosts,
+        allowed_origins=[s.public_url, "https://claude.ai", "https://chatgpt.com"]))
+
+
+class RunnerLoop:
+    """Checks for due debates every few seconds and runs their steps on a small thread pool, so a long
+    turn in one debate does not hold up the others. The per-debate lease keeps each debate to one step."""
+
+    def __init__(self, runner: Runner, store: Store, workers: int, poll: float = 5.0):
+        self.runner, self.store, self.poll = runner, store, poll
+        self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="debate")
+        self.active: set[str] = set()
+        self.lock = threading.Lock()
+
+    def _run(self, debate_id: str) -> None:
+        try:
+            out = self.runner.step(debate_id)
+            if out.message:
+                print(f"[{time.strftime('%H:%M')}] {debate_id}: {out.message}", flush=True)
+        except Exception as e:  # keep the loop alive; the debate retries on the next tick
+            print(f"[{time.strftime('%H:%M')}] {debate_id}: runner error: {e!r}", flush=True)
+        finally:
+            with self.lock:
+                self.active.discard(debate_id)
+
+    def loop(self) -> None:
+        while True:
+            try:
+                for debate_id in self.store.due_debates(time.time()):
+                    with self.lock:
+                        if debate_id in self.active:
+                            continue
+                        self.active.add(debate_id)
+                    self.pool.submit(self._run, debate_id)
+            except Exception as e:
+                print(f"runner loop error: {e!r}", flush=True)
+            time.sleep(self.poll)
+
+    def start(self) -> None:
+        threading.Thread(target=self.loop, daemon=True, name="runner-loop").start()
+
+
+def serve(s: Settings) -> None:
+    import uvicorn
+
+    from board.cli import build_runner
+
+    store = Store(s.db_path)
+    runner = build_runner(s, store)
+    app = build_app(store, s, runner)
+    RunnerLoop(runner, store, s.runner_workers).start()
+    print(f"Ringkeeper Board is running. Local: http://localhost:{s.port}  Public: {s.public_url}  "
+          f"Connector URL: {s.public_url}/mcp", flush=True)
+    uvicorn.run(app, host=s.host, port=s.port, log_level="warning", proxy_headers=True, forwarded_allow_ips="*")

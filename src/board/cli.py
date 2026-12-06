@@ -141,6 +141,13 @@ def cmd_run(args, s: Settings) -> int:
     return 0
 
 
+def cmd_serve(args, s: Settings) -> int:
+    from board.server import serve
+
+    serve(s)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="board", description="Ringkeeper Board")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -183,9 +190,12 @@ def main(argv: list[str] | None = None) -> int:
     rs.add_argument("--wait", action="store_true", help="drive it here until it ends")
     rs.set_defaults(fn=cmd_resume)
 
-    run = sub.add_parser("run", help="run the background runner")
+    run = sub.add_parser("run", help="run the background runner only (no web page or chat tools)")
     run.add_argument("--poll", type=int, default=30)
     run.set_defaults(fn=cmd_run)
+
+    sv = sub.add_parser("serve", help="run the board: web page, chat app tools and the runner")
+    sv.set_defaults(fn=cmd_serve)
 
     args = p.parse_args(argv)
     return args.fn(args, Settings.from_env())

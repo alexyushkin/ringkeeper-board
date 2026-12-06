@@ -1,0 +1,199 @@
+"""What the chat apps' tools say. Plain functions over the store that return text, so the wording
+can be tested without a server. The chat models read these answers to the user, so they are
+written to be read aloud, with the next step spelled out."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from datetime import datetime
+
+from board import debates
+from board.brief import BriefError
+from board.config import Settings
+from board.engine import next_step
+from board.models import DISPLAY, Debate, Document, Turn, other
+from board.store import Store
+from board.transcript import summary_line
+
+APP_NAMES = {"claude": "claude", "anthropic": "claude", "chatgpt": "gpt", "gpt": "gpt", "openai": "gpt",
+             "codex": "gpt"}
+
+
+def app_from_user_agent(user_agent: str) -> str | None:
+    ua = (user_agent or "").lower()
+    if "claude" in ua or "anthropic" in ua:
+        return "claude"
+    if "openai" in ua or "chatgpt" in ua:
+        return "gpt"
+    return None
+
+
+def pick_origin(invite: str | None, caller: str | None) -> str:
+    """Who plays the calling chat's side. The invited model is the other one."""
+    invited = APP_NAMES.get((invite or "").strip().lower())
+    if invited:
+        return other(invited)
+    return caller or "claude"
+
+
+def board_link(s: Settings, debate_id: str) -> str:
+    return f"{s.public_url}/d/{debate_id}"
+
+
+def _ago(ts: float, now: float) -> str:
+    mins = int((now - ts) // 60)
+    return "just now" if mins < 1 else f"{mins} min ago" if mins < 90 else f"{mins // 60} h ago"
+
+
+def _clock(ts: float) -> str:
+    return datetime.fromtimestamp(ts).strftime("%H:%M")
+
+
+def _get(store: Store, debate_id: str) -> Debate:
+    d = store.get_debate((debate_id or "").strip())
+    if d is None:
+        raise debates.DebateError(f"There is no debate with id '{debate_id}'. Call list_debates to see the ids.")
+    return d
+
+
+def now_line(store: Store, d: Debate, turns: list[Turn], now: float) -> str:
+    """One sentence on what is happening right now."""
+    if d.status in ("done", "failed", "paused"):
+        return summary_line(d) + "."
+    st = next_step(d, turns)
+    if st is None:
+        return summary_line(d) + "."
+    job = {"turn": f"the round {st.round} {st.role} turn", "conclusion": "the conclusion",
+           "signoff": "the sign-off"}[st.kind]
+    if d.next_run_at > now:
+        return f"Next: {DISPLAY[st.author]} writes {job} at {_clock(d.next_run_at)}. {d.wait_reason}".strip()
+    return f"{DISPLAY[st.author]} is writing {job} now (this usually takes 5 to 20 minutes)."
+
+
+def format_turn(n: int, t: Turn, limit: int = 6000) -> str:
+    if t.kind == "turn":
+        head = f"Turn {n}: round {t.round}, {DISPLAY[t.author]} as {t.role}, agrees: {'yes' if t.agree else 'no'}"
+    elif t.kind == "conclusion":
+        head = f"Turn {n}: the conclusion, written by {DISPLAY[t.author]}"
+    else:
+        head = f"Turn {n}: {DISPLAY[t.author]}'s sign-off ({t.sections.get('Verdict', '')})"
+    body = t.content.strip()
+    if len(body) > limit:
+        body = body[:limit].rstrip() + "\n\n[cut here; the full turn is on the board page]"
+    return f"### {head}\n\n{body}"
+
+
+# --- tools ------------------------------------------------------------------------------------
+
+
+def open_debate(store: Store, s: Settings, *, title: str, brief: dict, documents: list[dict] | None,
+                invite: str | None, focus: str, max_rounds: int | None, mode: str, client: str | None,
+                caller_app: str | None) -> str:
+    if mode and mode != "handoff":
+        return ("Only handoff mode is available for now: a fresh copy of each model debates from your brief. "
+                "Call open_debate again with mode 'handoff'.")
+    docs = [Document(str(x.get("name") or f"document-{i + 1}.txt"), str(x.get("content") or ""))
+            for i, x in enumerate(documents or []) if str(x.get("content") or "").strip()]
+    origin = pick_origin(invite, caller_app)
+    try:
+        d = debates.start_debate(store, s, title=title, brief=brief, origin=origin, mode="handoff",
+                                 client=client or None, focus=focus or "", documents=docs, max_rounds=max_rounds)
+    except BriefError as e:
+        raise debates.DebateError(str(e)) from e
+    me, them = DISPLAY[d.origin], DISPLAY[other(d.origin)]
+    return (
+        f"Debate {d.id} started: {d.title}.\n\n"
+        f"{me} (a fresh copy working from your brief) proposes first, then {them} criticizes; roles swap each "
+        f"round, for up to {d.settings.max_rounds} rounds, then one side writes the conclusion and the other "
+        f"signs off or dissents. Each turn takes about 5 to 20 minutes, and a model may wait for its usage "
+        f"limit to reset, so the whole debate can take a few hours.\n\n"
+        f"To watch it here, call follow_debate with debate_id \"{d.id}\"; each call waits up to "
+        f"{s.follow_wait} seconds for the next turn. For the result, call get_conclusion with debate_id "
+        f"\"{d.id}\". Board page: {board_link(s, d.id)}"
+    )
+
+
+def get_status(store: Store, s: Settings, debate_id: str, now: float | None = None) -> str:
+    now = now or time.time()
+    d = _get(store, debate_id)
+    turns = store.turns(d.id)
+    ts = [t for t in turns if t.kind == "turn"]
+    lines = [f"Debate {d.id}: {d.title}", f"Status: {summary_line(d)}",
+             f"Turns posted: {len(turns)} (debate turns {len(ts)} of at most {2 * d.settings.max_rounds})",
+             now_line(store, d, turns, now)]
+    if ts:
+        last = ts[-1]
+        pos = " ".join(last.sections.get("Position", last.content).split())
+        lines.append(f"Latest: round {last.round}, {DISPLAY[last.author]} as {last.role}, agrees: "
+                     f"{'yes' if last.agree else 'no'}. Position: {pos[:700]}{'…' if len(pos) > 700 else ''}")
+        lines.append("Open issues: " + ("; ".join(last.open_issues) if last.open_issues else "none"))
+    calls = store.tool_calls(d.id)
+    if calls:
+        lines.append(f"Client tool calls so far: {len(calls)}")
+    lines.append(f"Board page: {board_link(s, d.id)}")
+    if d.status == "done":
+        lines.append(f"It is finished: call get_conclusion with debate_id \"{d.id}\".")
+    return "\n".join(lines)
+
+
+async def follow_debate(store: Store, s: Settings, debate_id: str, after_turn: int = 0,
+                        wait: float | None = None, poll: float = 2.0) -> str:
+    wait = s.follow_wait if wait is None else wait
+    d = _get(store, debate_id)
+    deadline = time.time() + wait
+    after = max(int(after_turn or 0), 0)
+    while True:
+        turns = store.turns(d.id)
+        d = store.get_debate(d.id)
+        if len(turns) > after or d.status in ("done", "failed", "paused") or time.time() >= deadline:
+            break
+        await asyncio.sleep(poll)
+    new = turns[after:]
+    parts = [format_turn(after + i + 1, t) for i, t in enumerate(new)]
+    last = len(turns)
+    if d.status == "done":
+        parts.append(f"The debate is done. Call get_conclusion with debate_id \"{d.id}\" for the final answer.")
+    elif d.status in ("failed", "paused"):
+        parts.append(f"{summary_line(d)}. Board page: {board_link(s, d.id)}")
+    else:
+        if not new:
+            parts.append(f"Still in progress. {now_line(store, d, turns, time.time())}")
+        parts.append(f"To keep watching, call follow_debate again with debate_id \"{d.id}\" and after_turn {last}.")
+    return "\n\n".join(parts)
+
+
+def get_conclusion(store: Store, s: Settings, debate_id: str) -> str:
+    d = _get(store, debate_id)
+    turns = store.turns(d.id)
+    conclusion = next((t for t in turns if t.kind == "conclusion"), None)
+    signoff = next((t for t in turns if t.kind == "signoff"), None)
+    if d.status != "done" or not conclusion:
+        return ("The debate is not finished yet, so there is no conclusion.\n\n"
+                + get_status(store, s, debate_id))
+    out = [f"# Conclusion: {d.title}", f"Written by {DISPLAY[conclusion.author]}.", conclusion.content.strip()]
+    if signoff:
+        verdict = signoff.sections.get("Verdict")
+        word = "signed off on it" if verdict == "sign-off" else "dissented"
+        notes = signoff.sections.get("Notes", "").strip()
+        out.append(f"## {DISPLAY[signoff.author]} {word}\n\n{notes}")
+    rounds = max((t.round for t in turns if t.kind == "turn"), default=0)
+    out.append(f"The debate took {rounds} round(s). Full transcript: {board_link(s, d.id)}")
+    return "\n\n".join(out)
+
+
+def add_comment(store: Store, s: Settings, debate_id: str, text: str) -> str:
+    d = _get(store, debate_id)
+    debates.add_comment(store, d.id, text)
+    return f"Added. The next turn in debate {d.id} will read your note."
+
+
+def list_debates(store: Store, s: Settings, status: str | None = None) -> str:
+    allowed = {"open", "running", "paused", "finalizing", "done", "failed"}
+    if status and status not in allowed:
+        return "status must be one of: " + ", ".join(sorted(allowed)) + ", or left empty for all."
+    ds = store.list_debates(status or None)
+    if not ds:
+        return "No debates yet." if not status else f"No debates with status '{status}'."
+    return "\n".join(f"- {d.id}: {d.title} ({summary_line(d)}; started "
+                     f"{datetime.fromtimestamp(d.created_at):%b %d %H:%M})" for d in ds[:30])

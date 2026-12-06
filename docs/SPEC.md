@@ -17,7 +17,7 @@ It is one part of the Ringkeeper ecosystem, with its own repo but sharing the sa
 ## Tool access through Ringkeeper
 
 - Before designing this, read alexyushkin/ringkeeper and alexyushkin/ringkeeper-connect and report how connections, clients and secrets are stored and served today. Reuse that gateway; don't duplicate it.
-- The board runs in the same Docker Compose stack as the Ringkeeper server on EC2 and reaches its gateway over the internal network. If connections currently live only in Connect on the user's PC, propose how they get to the server (sync, export, or setting them up on the server) and wait for a decision.
+- **Decided 2026-12-06:** the board runs on the owner's always-on PC (see Hard constraints), next to Ringkeeper Connect. Client tools come from a Ringkeeper gateway, either Connect's local gateway on the same PC or the Ringkeeper server's. Connect pins one active client for the whole PC today, so per-debate client scoping needs a small, generic per-connection client pin in Connect. Until that exists, debates run without client tools unless a gateway is configured.
 - Every debate has a client field (set in `open_debate`, defaulting to the client active in the calling chat if Ringkeeper knows it). Each headless turn gets the Ringkeeper gateway as an MCP server, scoped to that client only.
 - Read-only by default: only tools that read data are allowed during a debate. Write tools (publishing, sending, editing records, running workflows) stay blocked unless the user turns them on for that debate on the web page, and even then each write needs approval from the web page before it runs.
 - Every tool call made during a debate is logged in the transcript with the client, tool and a short result summary.
@@ -26,7 +26,7 @@ It is one part of the Ringkeeper ecosystem, with its own repo but sharing the sa
 
 - No API keys and no per-token spend. Both models run on the user's existing subscriptions through their CLIs: Claude Code headless (`claude -p`) on a Claude Max plan, and Codex CLI (`codex exec`) on a ChatGPT plan.
 - No paid third-party services. Free official tools only.
-- Runs on the user's AWS EC2 instance (Linux), so it works when the user's PC is off.
+- **Runs on the owner's Windows PC** in Docker Desktop. That PC is on all the time, so the board works whenever it is on. Debates pause while it is off and resume afterwards. EC2 stays an option later, using the same Compose file. *(Changed 2026-12-06; the original plan was EC2.)*
 - The MCP endpoint must be remote (public HTTPS), because the ChatGPT app only connects to remote MCP servers.
 
 ## Stack (proposed, push back if something is wrong)
@@ -35,7 +35,7 @@ It is one part of the Ringkeeper ecosystem, with its own repo but sharing the sa
 - Official MCP Python SDK, Streamable HTTP transport
 - FastAPI for the web page and the MCP mount, server-rendered HTML with HTMX (no SPA)
 - SQLite for storage, one file, WAL mode
-- Docker Compose plus Caddy for HTTPS with Let's Encrypt
+- Docker Compose. Public HTTPS comes from a free tunnel to this PC: Tailscale Funnel, which gives a stable `*.ts.net` address. Caddy and Let's Encrypt are only needed on a server.
 - Notifications: email over SMTP, plus optional ntfy push (self-hostable, free)
 
 ## Data model
@@ -54,6 +54,7 @@ Keep tool names and descriptions plain, since the chat models choose when to cal
 - `get_conclusion(debate_id)`: final conclusion, sign-off or dissent, link to the full transcript. If not done yet, say so and give the status.
 - `add_comment(debate_id, text)`: user input mid-debate.
 - `list_debates(status filter)`.
+- `follow_debate(debate_id, after_turn)`: waits up to about 50 seconds for the next posted turn, then returns it, or "still waiting" with the current status. This lets the calling chat show the debate as it happens. Measured host limits: ChatGPT waited 250 s, Claude cut off at about 230 s.
 - Live mode only: `post_turn(debate_id, content)` and `wait_for_turn(debate_id)`, which blocks up to about 50 seconds and then returns "still waiting" so the chat can call it again. Verify host tool-call timeouts before picking that number.
 
 ## Modes
@@ -103,7 +104,7 @@ Send on: debate done, debate paused after failures, live mode waiting on the ori
 
 ## Install
 
-- `docker compose up` on EC2 with a `.env` (domain, password, SMTP settings, optional ntfy topic).
+- `docker compose up -d` on the owner's PC with a `.env` holding the public URL, password, optional SMTP and optional ntfy topic. Then add a Tailscale Funnel to the board's local port.
 - One-time login for each CLI inside the container, documented step by step: Claude Code's long-lived subscription token and Codex's device login. Verify the current commands. Persist credentials in a mounted volume, never in the image.
 - README leads with the idea: "Start a conversation in Claude or ChatGPT, pull in the other model, let them argue it out, get one conclusion back." Then install, then how to add the board in Claude, ChatGPT and Ringkeeper Connect, then screenshots. Setup help contact: yushkin.us and Alexey's LinkedIn.
 
@@ -116,6 +117,6 @@ Send on: debate done, debate paused after failures, live mode waiting on the ori
 4. **M2**: remote MCP server with the handoff-mode tools. Test `open_debate`, `get_status` and `get_conclusion` from Claude and from ChatGPT.
 5. **M3**: web page, comments, controls, notifications.
 6. **M4**: live mode.
-7. **M5**: Docker Compose and Caddy deploy, README, and a catalog entry for Ringkeeper Connect (separate small PR in alexyushkin/ringkeeper-connect).
+7. **M5**: Docker Compose deploy on the owner's PC with a Tailscale Funnel (an EC2 and Caddy variant is optional), README, and a catalog entry for Ringkeeper Connect (separate small PR in alexyushkin/ringkeeper-connect).
 
 Write tests for the runner state machine, stop rules, brief validation and rate-limit backoff, using fake CLI scripts that return canned turns, so tests never spend subscription usage.

@@ -9,6 +9,7 @@ requires-python = ">=3.12"
 dependencies = [
     "mcp>=2.3,<3",
     "uvicorn>=0.30",
+    "markdown>=3.6",
 ]
 
 [project.scripts]

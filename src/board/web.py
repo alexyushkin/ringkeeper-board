@@ -1,0 +1,96 @@
+"""The board's web page: sign-in, the debate list, and a thread view that refreshes itself, with
+comment, pause, resume, stop and finalize controls. Plain server-rendered HTML."""
+
+from __future__ import annotations
+
+import html
+
+import markdown as md
+
+from board.transcript import STATUS_WORDS, summary_line
+
+STYLE = """
+:root{--bg:#0b1020;--card:#141a2e;--text:#e8ecf7;--muted:#9aa4bf;--accent:#7c5cff;--cyan:#22d3ee;--line:#26304d}
+@media (prefers-color-scheme: light){:root{--bg:#f6f7fb;--card:#fff;--text:#141a2e;--muted:#5b647d;--line:#e3e6ef}}
+*{box-sizing:border-box}body{margin:0;font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif;background:var(--bg);color:var(--text)}
+header{display:flex;align-items:center;gap:.75rem;padding:1rem 1.5rem;border-bottom:1px solid var(--line)}
+header a{color:var(--text);text-decoration:none;font-weight:600}header .sp{flex:1}
+main{max-width:56rem;margin:0 auto;padding:1.5rem}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:1rem 1.25rem;margin:0 0 1rem}
+.muted{color:var(--muted)}.pill{display:inline-block;padding:.1rem .6rem;border-radius:99px;background:var(--line);font-size:.85rem}
+a{color:var(--cyan)}table{border-collapse:collapse}td,th{border:1px solid var(--line);padding:.3rem .5rem}
+input,textarea,button{font:inherit;border-radius:8px;border:1px solid var(--line);padding:.5rem .7rem;background:var(--bg);color:var(--text)}
+button{background:var(--accent);border:0;color:#fff;cursor:pointer}button.secondary{background:var(--line);color:var(--text)}
+textarea{width:100%;min-height:4.5rem}.row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}
+.thread h2{border-top:1px solid var(--line);padding-top:1rem;margin-top:1.5rem}details{margin:.5rem 0}
+"""
+
+
+def page(title: str, body: str, *, signed_in: bool = True, refresh_url: str | None = None) -> str:
+    nav = '<a href="/">Debates</a><a class="muted" href="/logout">Sign out</a>' if signed_in else ""
+    script = ""
+    if refresh_url:
+        script = f"""<script>
+setInterval(async()=>{{try{{const r=await fetch("{refresh_url}",{{credentials:"same-origin"}});
+if(r.ok){{const el=document.getElementById("live");const t=await r.text();if(el.innerHTML!==t)el.innerHTML=t;}}}}catch(e){{}}}},15000);
+</script>"""
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>{html.escape(title)} · Ringkeeper Board</title>
+<link rel="icon" href="/static/favicon.svg"><style>{STYLE}</style></head><body>
+<header><img src="/static/favicon.svg" width="28" height="28" alt=""><a href="/">Ringkeeper Board</a>
+<span class="sp"></span>{nav}</header><main>{body}</main>{script}</body></html>"""
+
+
+def login_page(action: str, message: str, hidden: dict[str, str] | None = None, error: str = "") -> str:
+    fields = "".join(f'<input type="hidden" name="{html.escape(k)}" value="{html.escape(v)}">'
+                     for k, v in (hidden or {}).items())
+    err = f'<p style="color:#f87171">{html.escape(error)}</p>' if error else ""
+    return page("Sign in", f"""<div class="card" style="max-width:26rem;margin:3rem auto">
+<h1 style="font-size:1.3rem;margin-top:0">Ringkeeper Board</h1><p>{html.escape(message)}</p>{err}
+<form method="post" action="{html.escape(action)}">{fields}
+<label>Password<br><input type="password" name="password" autofocus required style="width:100%"></label>
+<p><button>Continue</button></p></form></div>""", signed_in=False)
+
+
+def list_page(debates) -> str:
+    if not debates:
+        rows = ('<p class="muted">No debates yet. Start one from a Claude or ChatGPT chat: ask it to bring in '
+                'the other model.</p>')
+    else:
+        rows = "".join(
+            f'<div class="card"><a href="/d/{d.id}"><strong>{html.escape(d.title)}</strong></a><br>'
+            f'<span class="pill">{STATUS_WORDS.get(d.status, d.status)}</span> '
+            f'<span class="muted">{html.escape(summary_line(d))}</span></div>' for d in debates)
+    return page("Debates", f"<h1>Debates</h1>{rows}")
+
+
+def thread_fragment(transcript_md: str, status_line: str) -> str:
+    body = md.markdown(transcript_md, extensions=["tables", "fenced_code", "md_in_html"])
+    return f'<p class="pill">{html.escape(status_line)}</p><div class="thread">{body}</div>'
+
+
+def thread_page(d, transcript_md: str, status_line: str) -> str:
+    ended = d.status in ("done", "failed")
+    controls = ""
+    if not ended:
+        buttons = []
+        if d.status == "paused":
+            buttons.append(("resume", "Resume", ""))
+        else:
+            buttons.append(("pause", "Pause", "secondary"))
+        buttons += [("finalize", "Finalize now", "secondary"), ("stop", "Stop", "secondary")]
+        btns = "".join(f'<form method="post" action="/d/{d.id}/{a}"><button class="{c}">{label}</button></form>'
+                       for a, label, c in buttons)
+        controls = f"""<div class="card"><div class="row">{btns}</div>
+<form method="post" action="/d/{d.id}/comment" style="margin-top:.75rem">
+<label>Add a note for the next turn<textarea name="text" required></textarea></label>
+<p><button>Add note</button></p></form></div>"""
+    live = thread_fragment(transcript_md, status_line)
+    return page(d.title, f'{controls}<div id="live">{live}</div>',
+                refresh_url=None if ended else f"/d/{d.id}/live")
+
+
+FAVICON = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" x2="1">
+<stop offset="0" stop-color="#22d3ee"/><stop offset="1" stop-color="#a855f7"/></linearGradient></defs>
+<rect width="64" height="64" rx="14" fill="#0b1a4a"/><circle cx="32" cy="32" r="21" fill="none" stroke="url(#g)" stroke-width="6"/>
+<rect x="17" y="20" width="18" height="12" rx="4" fill="#fff"/><rect x="29" y="27" width="18" height="12" rx="4" fill="#a855f7"/></svg>"""
