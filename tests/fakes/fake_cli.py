@@ -61,6 +61,7 @@ def main() -> int:
     agent, args = sys.argv[1], sys.argv[2:]
     cwd = Path.cwd()
     context = (cwd / "CONTEXT.md").read_text(encoding="utf-8") if (cwd / "CONTEXT.md").exists() else ""
+    stdin_text = sys.stdin.read() if agent == "codex" else ""
     action = pop_action(agent)
     calls = os.environ.get("FAKE_CALLS")
     if calls:
@@ -68,7 +69,7 @@ def main() -> int:
             f.write(json.dumps({"agent": agent, "action": action, "args": args, "cwd": str(cwd),
                                 "context": context,
                                 "env_has_api_key": any(k in os.environ for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY")),
-                                "relay_token": os.environ.get("BOARD_RELAY_TOKEN")}) + "\n")
+                                "relay_token": os.environ.get("BOARD_RELAY_TOKEN"), "stdin": stdin_text}) + "\n")
     do = action.get("do", "turn")
     if do == "hang":
         time.sleep(action.get("seconds", 5))

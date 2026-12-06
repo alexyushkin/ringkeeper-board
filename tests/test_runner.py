@@ -175,3 +175,16 @@ def test_claude_command_is_locked_down(env):
     assert "Bash" not in joined
     assert cmd[cmd.index("--effort") + 1] == "max"
     assert "Edit(./turn.md)" in cmd
+
+
+def test_codex_runs_without_shell_or_personal_apps_and_gets_context_inline(env):
+    env.script(claude=[DISAGREE], codex=[DISAGREE])
+    d = start(env)
+    env.runner.step(d.id)
+    env.runner.step(d.id)
+    call = env.calls()[-1]
+    assert call["agent"] == "codex"
+    args = " ".join(call["args"])
+    for flag in ("features.shell_tool=false", "features.apps=false", "--sandbox read-only"):
+        assert flag in args
+    assert "=== CONTEXT.md ===" in call["stdin"] and "Debate rules" in call["stdin"]
