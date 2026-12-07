@@ -11,7 +11,7 @@ from datetime import datetime
 from board import contexts, debates, vault
 from board.brief import BriefError
 from board.config import Settings
-from board.engine import next_step
+from board.engine import latest, next_step
 from board.models import APP_LABELS, DISPLAY, Debate, Document, Turn, other
 from board.store import Store
 from board.transcript import summary_line
@@ -185,8 +185,8 @@ async def follow_debate(store: Store, s: Settings, debate_id: str, after_turn: i
 def get_conclusion(store: Store, s: Settings, debate_id: str) -> str:
     d = _get(store, debate_id)
     turns = store.turns(d.id)
-    conclusion = next((t for t in turns if t.kind == "conclusion"), None)
-    signoff = next((t for t in turns if t.kind == "signoff"), None)
+    conclusion = latest(turns, "conclusion")
+    signoff = latest(turns, "signoff")
     if d.status != "done" or not conclusion:
         return ("The debate is not finished yet, so there is no conclusion.\n\n"
                 + get_status(store, s, debate_id))
@@ -198,7 +198,34 @@ def get_conclusion(store: Store, s: Settings, debate_id: str) -> str:
         out.append(f"## {DISPLAY[signoff.author]} {word}\n\n{notes}")
     rounds = max((t.round for t in turns if t.kind == "turn"), default=0)
     out.append(f"The debate took {rounds} round(s). Full transcript: {board_link(s, d.id)}")
+    if not agreed(conclusion, signoff):
+        out.append(f"They did not fully agree. If the user wants them to keep going, call extend_debate with "
+                   f"debate_id \"{d.id}\" and 1 to {s.rounds_cap} more rounds, optionally with a note on what to "
+                   f"settle; they pick up from this conclusion and write a new one.")
     return "\n\n".join(out)
+
+
+def agreed(conclusion: Turn | None, signoff: Turn | None) -> bool:
+    """Signed off, and the conclusion lists no unresolved disagreements."""
+    if not conclusion or not signoff or signoff.sections.get("Verdict") != "sign-off":
+        return False
+    left = " ".join(conclusion.sections.get("Unresolved disagreements", "").split()).strip(" .-").lower()
+    return left in ("", "none", "none yet", "no", "nothing")
+
+
+def extend_debate(store: Store, s: Settings, debate_id: str, rounds: int = 1, note: str = "") -> str:
+    d = _get(store, debate_id)
+    was_done = d.status == "done"
+    d = debates.extend(store, s, d.id, rounds, note)
+    vault.sync_debate(store, s, d.id)
+    if was_done:
+        head = (f"Debate {d.id} continues for {rounds} more round(s), up to round {d.settings.max_rounds}. Both "
+                f"sides read the earlier conclusion and any dissent, debate what is still open, then write a "
+                f"new conclusion.")
+    else:
+        head = f"Debate {d.id} now runs up to {d.settings.max_rounds} round(s)."
+    return (f"{head}\n\nTo watch it, call follow_debate with debate_id \"{d.id}\" and after_turn "
+            f"{len(store.turns(d.id))}. Board page: {board_link(s, d.id)}")
 
 
 def add_comment(store: Store, s: Settings, debate_id: str, text: str) -> str:

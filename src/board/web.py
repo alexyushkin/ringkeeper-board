@@ -20,7 +20,7 @@ main{max-width:56rem;margin:0 auto;padding:1.5rem}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:1rem 1.25rem;margin:0 0 1rem}
 .muted{color:var(--muted)}.pill{display:inline-block;padding:.1rem .6rem;border-radius:99px;background:var(--line);font-size:.85rem}
 a{color:var(--cyan)}table{border-collapse:collapse}td,th{border:1px solid var(--line);padding:.3rem .5rem}
-input,textarea,button{font:inherit;border-radius:8px;border:1px solid var(--line);padding:.5rem .7rem;background:var(--bg);color:var(--text)}
+input,select,textarea,button{font:inherit;border-radius:8px;border:1px solid var(--line);padding:.5rem .7rem;background:var(--bg);color:var(--text)}
 button{background:var(--accent);border:0;color:#fff;cursor:pointer}button.secondary{background:var(--line);color:var(--text)}
 textarea{width:100%;min-height:4.5rem}.row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}
 .thread h2{border-top:1px solid var(--line);padding-top:1rem;margin-top:1.5rem}details{margin:.5rem 0}
@@ -113,9 +113,17 @@ def thread_fragment(transcript_md: str, status_line: str) -> str:
     return f'<p class="pill">{html.escape(status_line)}</p><div class="thread">{body}</div>'
 
 
-def thread_page(d, transcript_md: str, status_line: str) -> str:
+def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4) -> str:
     ended = d.status in ("done", "failed")
     controls = ""
+    if d.status == "done":
+        options = "".join(f'<option value="{n}">{n} more round{"s" if n > 1 else ""}</option>'
+                          for n in range(1, rounds_cap + 1))
+        controls = f"""<div class="card"><strong>Continue the debate</strong>
+<p class="muted">Both sides read the conclusion and any dissent, debate what is still open, then write a new
+conclusion.</p><form method="post" action="/d/{d.id}/extend"><div class="row">
+<select name="rounds">{options}</select><button>Continue</button></div>
+<label>What should they settle? (optional)<textarea name="text"></textarea></label></form></div>"""
     if not ended:
         buttons = []
         if d.status == "paused":

@@ -94,7 +94,7 @@ def test_chat_app_can_open_and_follow_a_debate(board):
     tools, res = asyncio.run(call(base, token, "Claude-User", "open_debate",
                                   {"title": "After-hours calls", "brief": GOOD_BRIEF}))
     assert set(tools) == {"open_debate", "follow_debate", "get_status", "get_conclusion", "add_comment",
-                          "list_debates", "save_context", "list_contexts", "read_context"}
+                          "list_debates", "save_context", "list_contexts", "read_context", "extend_debate"}
     assert tools["read_context"].annotations.read_only_hint is True
     assert tools["follow_debate"].annotations.read_only_hint is True
     assert tools["open_debate"].annotations.destructive_hint is False

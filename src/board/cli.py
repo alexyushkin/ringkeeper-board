@@ -147,6 +147,16 @@ def cmd_run(args, s: Settings) -> int:
     return 0
 
 
+def cmd_extend(args, s: Settings) -> int:
+    try:
+        d = debates.extend(_store(s), s, args.id, args.rounds, args.note)
+    except debates.DebateError as e:
+        print(e, file=sys.stderr)
+        return 2
+    print(f"Debate {d.id} now runs up to round {d.settings.max_rounds}. The background runner picks it up.")
+    return 0
+
+
 def cmd_notify_test(args, s: Settings) -> int:
     if not s.ntfy_topic:
         print("Phone notifications are off. Set BOARD_NTFY_TOPIC (see .env.example), then try again.",
@@ -209,6 +219,11 @@ def main(argv: list[str] | None = None) -> int:
         x = dp.add_parser(name)
         x.add_argument("id")
         x.set_defaults(fn=_control(fn, msg))
+    ex = dp.add_parser("extend", help="give a debate more rounds; a finished one continues after its conclusion")
+    ex.add_argument("id")
+    ex.add_argument("--rounds", type=int, default=1)
+    ex.add_argument("--note", default="", help="what the extra rounds should settle")
+    ex.set_defaults(fn=cmd_extend)
     rs = dp.add_parser("resume")
     rs.add_argument("id")
     rs.add_argument("--wait", action="store_true", help="drive it here until it ends")

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from board.brief import Brief, validate
 from board.config import Settings
-from board.engine import debate_turns, finished_debating
+from board.engine import current, debate_turns, finished_debating, latest
 from board.models import AUTHORS, Debate, DebateSettings, Document
 from board.store import Store, new_id
 
@@ -70,7 +70,7 @@ def resume(store: Store, debate_id: str) -> None:
     if d.status != "paused":
         raise DebateError("Only a paused debate can be resumed.")
     turns = store.turns(debate_id)
-    if any(t.kind == "conclusion" for t in turns) or finished_debating(d, turns):
+    if latest(current(d, turns), "conclusion") or finished_debating(d, turns, store.clock()):
         status = "finalizing"
     else:
         status = "running" if debate_turns(turns) else "open"
@@ -90,3 +90,38 @@ def finalize_now(store: Store, debate_id: str) -> None:
     if d.status in ("done", "failed"):
         raise DebateError("This debate has already ended.")
     store.update_debate(debate_id, status="finalizing", wait_reason="", next_run_at=store.clock())
+
+
+def extend(store: Store, settings: Settings, debate_id: str, rounds: int = 1, note: str = "") -> Debate:
+    """Give a debate more rounds. A finished debate picks up again after its conclusion: both sides see the
+    earlier conclusion and any dissent, debate the extra rounds, and write a new conclusion. A debate that is
+    still going just gets a higher round limit."""
+    d = _get(store, debate_id)
+    if d.status == "failed":
+        raise DebateError("This debate was stopped, so it can't be continued. Start a new one instead.")
+    if not 1 <= rounds <= settings.rounds_cap:
+        raise DebateError(f"Add between 1 and {settings.rounds_cap} rounds at a time.")
+    turns = store.turns(debate_id)
+    now_turns = current(d, turns)
+    s = d.settings
+    done_rounds = (len(debate_turns(turns)) + 1) // 2
+    if d.status == "done":
+        s.max_rounds = done_rounds + rounds
+        s.restart_at_turn = len(turns)
+        s.restarted_at = store.clock()
+        status = "running"
+        default_note = (f"The user extended this debate by {rounds} round(s) after the conclusion above, "
+                        "to settle what is still open. Debate the unresolved points and any dissent; "
+                        "a new conclusion follows.")
+    elif latest(now_turns, "conclusion"):
+        raise DebateError("The conclusion is being signed off right now. Wait until the debate is done "
+                          "(a few minutes), then extend it.")
+    else:
+        s.max_rounds = max(s.max_rounds, done_rounds) + rounds
+        status = "running" if d.status == "finalizing" else d.status
+        default_note = f"The user added {rounds} round(s) to this debate."
+    store.update_debate(debate_id, settings=s, status=status, failures=0, last_error="",
+                        wait_reason="" if status != "paused" else d.wait_reason,
+                        next_run_at=store.clock())
+    store.add_comment(debate_id, note.strip() or default_note)
+    return store.get_debate(debate_id)

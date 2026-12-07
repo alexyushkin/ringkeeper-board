@@ -38,18 +38,30 @@ def converged(turns: list[Turn]) -> bool:
     return a.author != b.author and all(t.agree and not t.open_issues for t in (a, b))
 
 
+def current(debate: Debate, turns: list[Turn]) -> list[Turn]:
+    """The turns since the debate was last extended. An extended debate keeps its earlier conclusion in the
+    transcript, but only what comes after the extension decides what happens next."""
+    return turns[debate.settings.restart_at_turn:]
+
+
+def latest(turns: list[Turn], kind: str) -> Turn | None:
+    return next((t for t in reversed(turns) if t.kind == kind), None)
+
+
 def out_of_time(debate: Debate, now: float | None) -> bool:
     hours = debate.settings.time_limit_hours
-    return bool(hours and now is not None and now >= debate.created_at + hours * 3600)
+    start = debate.settings.restarted_at or debate.created_at
+    return bool(hours and now is not None and now >= start + hours * 3600)
 
 
 def finished_debating(debate: Debate, turns: list[Turn], now: float | None = None) -> bool:
-    return (converged(turns) or len(debate_turns(turns)) >= 2 * debate.settings.max_rounds
-            or (bool(debate_turns(turns)) and out_of_time(debate, now)))
+    fresh = debate_turns(current(debate, turns))
+    return (converged(current(debate, turns)) or len(debate_turns(turns)) >= 2 * debate.settings.max_rounds
+            or (bool(fresh) and out_of_time(debate, now)))
 
 
 def stop_reason(debate: Debate, turns: list[Turn], now: float | None = None) -> str:
-    if converged(turns):
+    if converged(current(debate, turns)):
         return "both sides agreed with no open issues"
     if len(debate_turns(turns)) < 2 * debate.settings.max_rounds and out_of_time(debate, now):
         return f"the {debate.settings.time_limit_hours:g}-hour time limit was reached"
@@ -61,8 +73,8 @@ def next_step(debate: Debate, turns: list[Turn], force_finalize: bool = False,
     if debate.status in ("done", "failed", "paused"):
         return None
     ts = debate_turns(turns)
-    conclusion = next((t for t in turns if t.kind == "conclusion"), None)
-    signoff = next((t for t in turns if t.kind == "signoff"), None)
+    conclusion = latest(current(debate, turns), "conclusion")
+    signoff = latest(current(debate, turns), "signoff")
 
     if conclusion and signoff:
         return None

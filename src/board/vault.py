@@ -18,6 +18,7 @@ from datetime import datetime
 from pathlib import Path
 
 from board.config import Settings
+from board.engine import latest
 from board.models import APP_LABELS, DISPLAY, Debate, Document, SavedContext
 from board.store import Store
 from board.transcript import STATUS_WORDS, render
@@ -109,8 +110,8 @@ class Vault:
         d = store.get_debate(debate_id)
         turns = store.turns(debate_id)
         body = render(d, turns, store.comments(debate_id), store.tool_calls(debate_id))
-        conclusion = next((t for t in turns if t.kind == "conclusion"), None)
-        signoff = next((t for t in turns if t.kind == "signoff"), None)
+        conclusion = latest(turns, "conclusion")
+        signoff = latest(turns, "signoff")
         top = ""
         if conclusion and d.status == "done":
             decision = conclusion.sections.get("Decision", "").strip() or conclusion.content.strip()[:2000]

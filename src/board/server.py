@@ -178,6 +178,18 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth) -> MCPServer:
         """Add the user's note to a running debate. The next turn reads it."""
         return _run_tool(tools.add_comment, store, s, debate_id, text)
 
+    @mcp.tool(annotations=WRITE)
+    def extend_debate(
+        debate_id: Annotated[str, Field(description="The debate id.")],
+        rounds: Annotated[int, Field(ge=1, le=10, description="How many more rounds, usually 1 or 2.")] = 1,
+        note: Annotated[str, Field(description="Optional: what the extra rounds should settle, in the user's "
+                                               "words.")] = "",
+    ) -> str:
+        """Give a debate more rounds. Use when it ended without full agreement (a dissent or unresolved points)
+        and the user wants the two models to keep going, or when a running debate needs more room. A finished
+        debate picks up after its conclusion and ends with a new one."""
+        return _run_tool(tools.extend_debate, store, s, debate_id, rounds, note)
+
     @mcp.tool(annotations=READ)
     def list_debates(status: Annotated[str | None, Field(
             description="Optional filter: open, running, paused, finalizing, done or failed.")] = None) -> str:
@@ -343,7 +355,7 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         d, text, status = _thread(request.path_params["debate_id"])
         if d is None:
             return HTMLResponse(web.page("Not found", "<p>There is no such debate.</p>"), status_code=404)
-        return HTMLResponse(web.thread_page(d, text, status))
+        return HTMLResponse(web.thread_page(d, text, status, s.rounds_cap))
 
     @mcp.custom_route("/d/{debate_id}/live", methods=["GET"])
     async def live(request: Request) -> Response:
@@ -366,6 +378,10 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
             if action == "comment":
                 form = await request.form()
                 debates.add_comment(store, debate_id, str(form.get("text", "")))
+            elif action == "extend":
+                form = await request.form()
+                raw = str(form.get("rounds", "1"))
+                debates.extend(store, s, debate_id, int(raw) if raw.isdigit() else 1, str(form.get("text", "")))
             elif action in actions:
                 actions[action](store, debate_id)
             else:

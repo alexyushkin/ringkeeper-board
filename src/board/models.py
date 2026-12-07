@@ -21,6 +21,8 @@ def other(author: str) -> Author:
 class DebateSettings:
     max_rounds: int = 3
     time_limit_hours: float | None = None  # None = no time limit
+    restart_at_turn: int = 0  # set when the debate is extended: only later turns decide what happens next
+    restarted_at: float | None = None  # when it was extended; the time limit counts from here
     turn_interval: int = 15 * 60
     turn_timeout: int = 20 * 60
     claude_effort: str | None = None  # None = use the service default

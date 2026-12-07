@@ -15,7 +15,7 @@ from board import transcript, vault
 from board.agents import Agent, AgentResult, McpSpec
 from board.config import Settings
 from board.context import build_context, prepare_workdir
-from board.engine import Step, finished_debating, next_step, stop_reason
+from board.engine import Step, finished_debating, latest, next_step, stop_reason
 from board.models import DISPLAY, Debate, Turn
 from board.notify import Notifier
 from board.store import Store
@@ -243,8 +243,8 @@ class Runner:
     def _notify_done(self, debate_id: str) -> None:
         d = self.store.get_debate(debate_id)
         turns = self.store.turns(debate_id)
-        conclusion = next((t for t in turns if t.kind == "conclusion"), None)
-        signoff = next((t for t in turns if t.kind == "signoff"), None)
+        conclusion = latest(turns, "conclusion")
+        signoff = latest(turns, "signoff")
         decision = (conclusion.sections.get("Decision", "") if conclusion else "").strip()
         summary = " ".join(decision.split())[:700]
         verdict = ""
@@ -253,5 +253,10 @@ class Runner:
             verdict = (f"{DISPLAY[signoff.author]} signed off on it." if v == "sign-off"
                        else f"{DISPLAY[signoff.author]} dissented: "
                             + " ".join(signoff.sections.get('Notes', '').split())[:400])
-        self.notifier.send(f"Debate done: {d.title}", f"{summary}\n\n{verdict}".strip(),
+        from board.tools import agreed
+
+        more = ("" if agreed(conclusion, signoff) else
+                "\n\nThey did not fully agree. To let them keep going, tap Continue on the board page or ask "
+                "your chat to extend the debate.")
+        self.notifier.send(f"Debate done: {d.title}", f"{summary}\n\n{verdict}".strip() + more,
                            link=self._link(debate_id))
