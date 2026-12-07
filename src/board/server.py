@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 
-from board import debates, live, notify, tools, vault, web
+from board import debates, live, notify, tasks, tools, vault, web
 from board.auth import BoardOAuth, Sessions, check_password
 from board.config import Settings
 from board.runner import Runner
@@ -38,7 +38,11 @@ INSTRUCTIONS = (
     "debate\" there; that chat calls join_debate. Both chats then loop on their own: call wait_for_turn, write "
     "your answer when it is your turn, call post_turn, and call wait_for_turn again, without asking the user, "
     "until the board says the debate is over; then tell the user the outcome exactly as the board states it. If "
-    "the user says \"continue the board debate\", call wait_for_turn again. Use mode \"handoff\" only when the user "
+    "the user says \"continue the board debate\", call wait_for_turn again. When the user wants this chat to give "
+    "the other app's chat work to do rather than debate (\"have Claude do X and check the result\"), use mode "
+    "\"tasks\": this chat leads, writing each task, reviewing each result and assigning the next, while the other "
+    "chat does the work; anything that spends money, contacts anyone outside or changes production systems waits "
+    "for the user's approval on the board page. Use mode \"handoff\" only when the user "
     "wants fresh copies to debate in the background; then use follow_debate to watch and get_conclusion for the "
     "result.\n\n"
     "Chats can share context across the two apps. When the user asks to save this chat, project or discussion "
@@ -119,7 +123,10 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
         "challenge the answer and the two agree on one conclusion.\n\n"
         "mode \"live\" (default): this chat holds one side and the user brings in one of their own chats in the "
         "other app; put which project and chat in other_chat if the user said. Afterwards call wait_for_turn and "
-        "keep the loop going. mode \"handoff\": fresh copies of both models debate in the background.\n\n"
+        "keep the loop going. mode \"tasks\": use when the user wants this chat to give the other app's chat "
+        "work to do (not a debate): this chat leads (writes tasks, reviews results, assigns the next task) and "
+        "the other chat does the work with its own access; max_rounds then counts tasks (default 5, at most 10). "
+        "mode \"handoff\": fresh copies of both models debate in the background.\n\n"
         "Write a thorough brief: the other side sees the brief, documents, saved contexts and notes (a live "
         "chat also has its own context).\n\n"
         "Choose max_rounds by how much there is to settle (each round is one proposal and one critique): 1 for a "
@@ -142,9 +149,10 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
         max_rounds: Annotated[int | None, Field(ge=1, le=10, description=(
             "Most rounds before the conclusion; see the tool description for how to choose. Leave empty for "
             "the board's default."))] = None,
-        mode: Annotated[Literal["live", "handoff"], Field(
-            description="live: this chat and one of the user's chats in the other app take the turns. handoff: "
-                        "fresh copies debate in the background.")] = "live",
+        mode: Annotated[Literal["live", "tasks", "handoff"], Field(
+            description="live: this chat and one of the user's chats in the other app debate. tasks: this chat "
+                        "assigns work to one of the user's chats in the other app and reviews the results. "
+                        "handoff: fresh copies debate in the background.")] = "live",
         other_chat: Annotated[str, Field(
             description="Live mode: which chat in the other app should join, in the user's words, e.g. "
                         "\"Business project, chat Contractor Growth Lab 30-day strategy\".")] = "",
@@ -410,7 +418,7 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         d, text, status = _thread(request.path_params["debate_id"])
         if d is None:
             return HTMLResponse(web.page("Not found", "<p>There is no such debate.</p>"), status_code=404)
-        return HTMLResponse(web.thread_page(d, text, status, s.rounds_cap))
+        return HTMLResponse(web.thread_page(d, text, status, s.rounds_cap, store.turns(d.id)))
 
     @mcp.custom_route("/d/{debate_id}/live", methods=["GET"])
     async def live(request: Request) -> Response:
@@ -433,6 +441,9 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
             if action == "comment":
                 form = await request.form()
                 debates.add_comment(store, debate_id, str(form.get("text", "")))
+            elif action in ("approve", "decline"):
+                form = await request.form()
+                tasks.decide(store, debate_id, action == "approve", str(form.get("text", "")))
             elif action == "extend":
                 form = await request.form()
                 raw = str(form.get("rounds", "1"))

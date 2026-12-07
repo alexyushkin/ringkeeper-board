@@ -79,8 +79,14 @@ def format_turn(n: int, t: Turn, limit: int = 6000) -> str:
         head = f"Turn {n}: round {t.round}, {DISPLAY[t.author]} as {t.role}, agrees: {'yes' if t.agree else 'no'}"
     elif t.kind == "conclusion":
         head = f"Turn {n}: the conclusion, written by {DISPLAY[t.author]}"
-    else:
+    elif t.kind == "signoff":
         head = f"Turn {n}: {DISPLAY[t.author]}'s sign-off ({t.sections.get('Verdict', '')})"
+    elif t.kind == "task":
+        head = f"Turn {n}: task {t.round}, from {DISPLAY[t.author]}"
+    elif t.kind == "result":
+        head = f"Turn {n}: {DISPLAY[t.author]}'s result for task {t.round}"
+    else:
+        head = f"Turn {n}: {DISPLAY[t.author]}'s review of task {t.round} ({t.sections.get('Verdict', '')})"
     body = t.content.strip()
     if len(body) > limit:
         body = body[:limit].rstrip() + "\n\n[cut here; the full turn is on the board page]"
@@ -96,10 +102,11 @@ def open_debate(store: Store, s: Settings, *, title: str, brief: dict, documents
                 notes: list[str] | None = None, other_chat: str = "", other_chat_link: str = "",
                 notifier=None) -> str:
     mode = mode or "handoff"
-    if mode not in ("live", "handoff"):
-        raise debates.DebateError("mode must be 'live' (this chat and one of your chats in the other app take "
-                                  "the turns) or 'handoff' (fresh copies debate in the background).")
-    if mode == "live" and caller_app not in ("claude", "gpt"):
+    if mode not in ("live", "tasks", "handoff"):
+        raise debates.DebateError("mode must be 'live' (this chat and one of your chats in the other app debate), "
+                                  "'tasks' (this chat assigns work to one of your chats in the other app and "
+                                  "reviews it) or 'handoff' (fresh copies debate in the background).")
+    if mode in ("live", "tasks") and caller_app not in ("claude", "gpt"):
         raise debates.DebateError("Live debates work from Claude and ChatGPT for now. Use mode 'handoff'.")
     docs = [Document(str(x.get("name") or f"document-{i + 1}.txt"), str(x.get("content") or ""))
             for i, x in enumerate(documents or []) if str(x.get("content") or "").strip()]
@@ -110,21 +117,23 @@ def open_debate(store: Store, s: Settings, *, title: str, brief: dict, documents
     except (contexts.ContextError, vault.VaultError) as e:
         raise debates.DebateError(str(e)) from e
     docs = background + docs
-    origin = caller_app if mode == "live" else pick_origin(invite, caller_app)
+    origin = caller_app if mode in ("live", "tasks") else pick_origin(invite, caller_app)
     try:
         d = debates.start_debate(store, s, title=title, brief=brief, origin=origin, mode=mode,
                                  client=client or None, focus=focus or "", documents=docs, max_rounds=max_rounds,
-                                 turn_interval=0 if mode == "live" else None)
+                                 turn_interval=0 if mode in ("live", "tasks") else None)
     except BriefError as e:
         raise debates.DebateError(str(e)) from e
-    if mode == "live":
+    if mode in ("live", "tasks"):
         seats = live.open_seats(store, s, d, other_chat, other_chat_link, notifier)
         vault.sync_debate(store, s, d.id)
         extra = ""
         if docs:
             extra += "Both sides can also read: " + "; ".join(f'"{x.name}"' for x in docs) + ".\n\n"
-        return (f"Live debate {d.id} started: {d.title}. Up to {d.settings.max_rounds} round(s); it stops sooner "
-                f"if both sides agree.\n\n{extra}{seats}\n\nBoard page: {board_link(s, d.id)}")
+        size = (f"Up to {d.settings.max_rounds} task(s)." if mode == "tasks" else
+                f"Up to {d.settings.max_rounds} round(s); it stops sooner if both sides agree.")
+        kind = "Task session" if mode == "tasks" else "Live debate"
+        return f"{kind} {d.id} started: {d.title}. {size}\n\n{extra}{seats}\n\nBoard page: {board_link(s, d.id)}"
     vault.sync_debate(store, s, d.id)
     me, them = DISPLAY[d.origin], DISPLAY[other(d.origin)]
     capped = (f" (you asked for {max_rounds}; this board allows at most {s.rounds_cap})"
@@ -202,6 +211,14 @@ async def follow_debate(store: Store, s: Settings, debate_id: str, after_turn: i
 def get_conclusion(store: Store, s: Settings, debate_id: str) -> str:
     d = _get(store, debate_id)
     turns = store.turns(d.id)
+    if d.mode == "tasks":
+        from board import tasks
+
+        if d.status != "done":
+            return "The task session is still going.\n\n" + get_status(store, s, debate_id)
+        last = next((t for t in reversed(turns) if t.kind == "result"), None)
+        return (f"# Task session: {d.title}\n\n{tasks.summary(turns)}\n\n## Last result\n\n"
+                f"{last.content.strip() if last else 'none'}\n\nFull record: {board_link(s, d.id)}")
     conclusion = latest(turns, "conclusion")
     signoff = latest(turns, "signoff")
     if d.status != "done" or not conclusion:

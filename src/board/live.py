@@ -16,11 +16,11 @@ from __future__ import annotations
 import asyncio
 import time
 
-from board import debates
+from board import debates, tasks
 from board.agents import AgentResult
 from board.config import Settings
 from board.context import CONCLUSION_FORMAT, SIGNOFF_FORMAT, TURN_FORMAT
-from board.engine import Step, next_step
+from board.engine import Step, next_step, waiting_for_approval
 from board.models import DISPLAY, AUTHORS, Debate, Seat, Turn, other
 from board.store import Store
 from board.turnfmt import FormatError, parse_conclusion, parse_signoff, parse_turn
@@ -70,7 +70,7 @@ def _debate(store: Store, debate_id: str) -> Debate:
     d = store.get_debate((debate_id or "").strip())
     if d is None:
         raise LiveError(f"There is no debate with id '{debate_id}'. Call list_debates to see the ids.")
-    if d.mode != "live":
+    if d.mode not in ("live", "tasks"):
         raise LiveError(f"Debate {d.id} is a handoff debate: fresh copies debate it in the background. Use "
                         f"follow_debate to watch it.")
     return d
@@ -88,13 +88,19 @@ def open_seats(store: Store, s: Settings, d: Debate, other_chat: str = "", other
     store.set_seat(d.id, them, chat=other_chat.strip(), link=other_link.strip())
     target = f" ({other_chat.strip()})" if other_chat.strip() else ""
     if notifier is not None:
-        body = (f"Open your {DISPLAY[them]} chat{target} and say: join the board debate {d.id}. "
-                f"If it doesn't join within {s.live_wait // 60} minutes, a fresh {DISPLAY[them]} copy takes "
-                f"that side.")
+        body = f"Open your {DISPLAY[them]} chat{target} and say: join the board debate {d.id}."
+        if d.mode == "live":
+            body += (f" If it doesn't join within {s.live_wait // 60} minutes, a fresh {DISPLAY[them]} copy "
+                     f"takes that side.")
         try:
             notifier.send(f"Bring in {DISPLAY[them]}: {d.title}", body, link=other_link.strip() or None)
         except Exception as e:  # a reminder must never stop the debate
             print(f"Could not send the join reminder: {e!r}", flush=True)
+    if d.mode == "tasks":
+        return (f"This chat leads task session {d.id}: it assigns tasks to your {DISPLAY[them]} chat and reviews "
+                f"the results.\n\nTell the user: open your {DISPLAY[them]} chat{target}, the one that should do the "
+                f"work, and say \"join the board debate {d.id}\".\n\n{tasks.TASK_RULES}\n"
+                f"Now call wait_for_turn with debate_id \"{d.id}\" and write the first task.")
     return (f"This chat holds the {DISPLAY[me]} side of live debate {d.id} and proposes first.\n\n"
             f"Tell the user: open your {DISPLAY[them]} chat{target}, the one whose context should be used, and "
             f"say \"join the board debate {d.id}\". If it doesn't join within {s.live_wait // 60} minutes, a "
@@ -142,8 +148,11 @@ def join(store: Store, s: Settings, caller_app: str | None, debate_id: str = "",
     brief = Brief.from_dict(d.brief).to_markdown()
     background = [doc.name for doc in store.documents(d.id) if doc.kind == "context"]
     bg = ("\nBackground attached to the debate: " + "; ".join(background) + ".\n") if background else ""
-    return (f"This chat now holds the {DISPLAY[me]} side of live debate {d.id}: {d.title}.\n\n"
-            f"The brief from the {DISPLAY[d.origin]} chat that opened it:\n\n{brief}\n{bg}\n{LIVE_RULES}\n"
+    role = (f"is the worker in task session {d.id}: {d.title}. The {DISPLAY[d.origin]} chat leads"
+            if d.mode == "tasks" else f"holds the {DISPLAY[me]} side of live debate {d.id}: {d.title}")
+    rules = tasks.TASK_RULES if d.mode == "tasks" else LIVE_RULES
+    return (f"This chat now {role}.\n\n"
+            f"The brief from the {DISPLAY[d.origin]} chat that opened it:\n\n{brief}\n{bg}\n{rules}\n"
             f"Now call wait_for_turn with debate_id \"{d.id}\".")
 
 
@@ -156,11 +165,14 @@ def _since_my_last(turns: list[Turn], me: str) -> list[Turn]:
 
 
 def _label(t: Turn) -> str:
-    return {"turn": f"round {t.round}, {t.role}", "conclusion": "the conclusion",
-            "signoff": "the sign-off"}[t.kind]
+    return {"turn": f"round {t.round}, {t.role}", "conclusion": "the conclusion", "signoff": "the sign-off",
+            "task": f"task {t.round}", "result": f"result for task {t.round}",
+            "review": f"review of task {t.round}"}[t.kind]
 
 
 def task(store: Store, d: Debate, st: Step, turns: list[Turn], me: str) -> str:
+    if d.mode == "tasks":
+        return tasks.task_text(store, d, st, turns, me)
     them = DISPLAY[other(me)]
     parts = []
     new = _since_my_last(turns, me)
@@ -189,6 +201,8 @@ def task(store: Store, d: Debate, st: Step, turns: list[Turn], me: str) -> str:
 
 
 def _over(store: Store, d: Debate) -> str:
+    if d.mode == "tasks" and d.status == "done":
+        return tasks.over_text(store, d)
     from board.tools import outcome_line
 
     turns = store.turns(d.id)
@@ -212,9 +226,12 @@ async def wait_for_turn(store: Store, s: Settings, caller_app: str | None, debat
     while True:
         now = store.clock()
         d = store.get_debate(d.id)
-        if d.status in ("done", "failed", "paused"):
-            return _over(store, d)
         turns = store.turns(d.id)
+        awaiting = d.mode == "tasks" and d.status == "paused" and waiting_for_approval(d, turns)
+        if d.status in ("done", "failed", "paused") and not awaiting:
+            return _over(store, d)
+        if awaiting and time.time() >= deadline:
+            return tasks.approval_wait_text(d)
         st = next_step(d, turns, now=now)
         if st is not None and st.author == me:
             # A stand-in copy may be writing this turn right now (it holds the lease); then keep waiting.
@@ -236,6 +253,8 @@ def post_turn(store: Store, s: Settings, runner, caller_app: str | None, debate_
     seat = store.seats(d.id).get(me)
     if seat is None or not seat.joined:
         raise LiveError(f"This chat hasn't joined debate {d.id}. Call join_debate first.")
+    if d.mode == "tasks" and d.status == "paused" and waiting_for_approval(d, store.turns(d.id)):
+        return "Nothing was posted. " + tasks.approval_wait_text(d)
     if d.status in ("done", "failed", "paused"):
         return _over(store, d)
     now = store.clock()
@@ -251,12 +270,27 @@ def post_turn(store: Store, s: Settings, runner, caller_app: str | None, debate_
                 "Nothing was posted. Call wait_for_turn to pick up from the next turn.")
     try:
         try:
-            parsed = {"turn": lambda t: parse_turn(t, st.role), "conclusion": parse_conclusion,
-                      "signoff": parse_signoff}[st.kind](content)
+            if d.mode == "tasks":
+                parsed = tasks.parse(st, content, turns)
+            else:
+                parsed = {"turn": lambda t: parse_turn(t, st.role), "conclusion": parse_conclusion,
+                          "signoff": parse_signoff}[st.kind](content)
         except FormatError as e:
             return ("Not posted: the turn doesn't follow the required format.\n"
                     + "\n".join(f"- {p}" for p in e.problems)
                     + "\n\nFix these and call post_turn again with the whole text.")
+        if d.mode == "tasks":
+            turn = store.add_turn(Turn(
+                debate_id=d.id, round=st.round, author=me, role=st.role, kind=st.kind, content=content.strip(),
+                open_issues=parsed.open_issues,
+                sections=parsed.sections | ({"Verdict": parsed.verdict} if parsed.verdict else {}),
+                started_at=seat.last_seen or now, finished_at=now))
+            store.mark_comments_used(d.id, turn.id)
+            if d.status == "open":
+                store.update_debate(d.id, status="running")
+            message = tasks.after_post(store, s, runner.notifier, store.get_debate(d.id), turn)
+            runner.write_transcript(d.id)
+            return message
         if d.status == "open":
             store.update_debate(d.id, status="running")
             d.status = "running"
@@ -288,19 +322,19 @@ def check(store: Store, s: Settings, notifier, debate_id: str, now: float | None
     copy should take this turn because the chat has been away too long."""
     now = store.clock() if now is None else now
     d = store.get_debate(debate_id)
-    if d is None or d.mode != "live" or d.status not in ("open", "running", "finalizing"):
+    if d is None or d.mode not in ("live", "tasks") or d.status not in ("open", "running", "finalizing"):
         return False
     turns = store.turns(d.id)
     st = next_step(d, turns, now=now)
     if st is None:
         return False
     seat = store.seats(d.id).get(st.author) or Seat(d.id, st.author)
-    if seat.stand_in:
+    if seat.stand_in and d.mode == "live":
         return True
     ready = _turn_ready_at(d, turns)
     seen = seat.last_seen or 0.0
     silent = now - max(seen, ready)
-    if silent >= s.live_wait:
+    if silent >= s.live_wait and d.mode == "live":
         store.set_seat(d.id, st.author, stand_in=True)
         app = DISPLAY[st.author]
         _notify(notifier, f"Fresh {app} copy standing in: {d.title}",
@@ -328,12 +362,13 @@ def _notify(notifier, subject: str, body: str, s: Settings, debate_id: str, link
 
 
 def status_line(store: Store, d: Debate, st: Step | None) -> str | None:
-    """For live debates: who holds the turn, in plain words."""
-    if d.mode != "live" or st is None:
+    """For live debates and task sessions: who holds the turn, in plain words."""
+    if d.mode not in ("live", "tasks") or st is None:
         return None
     seat = store.seats(d.id).get(st.author)
     job = {"turn": f"the round {st.round} {st.role} turn", "conclusion": "the conclusion",
-           "signoff": "the sign-off"}[st.kind]
+           "signoff": "the sign-off", "task": f"task {st.round}", "result": f"the result for task {st.round}",
+           "review": f"the review of task {st.round}"}[st.kind]
     if seat is None or not seat.joined:
         return (f"Waiting for {seat_label(seat, st.author)}: open it and say \"join the board debate {d.id}\".")
     who = seat_label(seat, st.author)

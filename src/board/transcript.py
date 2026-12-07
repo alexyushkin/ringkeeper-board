@@ -47,8 +47,14 @@ def render(debate: Debate, turns: list[Turn], comments: list[Comment], calls: li
             head = f"## Round {t.round}: {DISPLAY[t.author]} ({t.role})"
         elif t.kind == "conclusion":
             head = f"## Conclusion, written by {DISPLAY[t.author]}"
-        else:
+        elif t.kind == "signoff":
             head = f"## {DISPLAY[t.author]}'s sign-off"
+        elif t.kind == "task":
+            head = f"## Task {t.round}, from {DISPLAY[t.author]}"
+        elif t.kind == "result":
+            head = f"## {DISPLAY[t.author]}'s result for task {t.round}"
+        else:
+            head = f"## {DISPLAY[t.author]}'s review of task {t.round}: {t.sections.get('Verdict', '')}"
         body = [head, f"_{_when(t.finished_at)}_\n", t.content.strip()]
         mine = [c for c in calls if c.round == t.round and c.author == t.author
                 and t.started_at <= c.created_at <= t.finished_at + 1]

@@ -422,6 +422,6 @@ class Store:
 
     def live_debates(self) -> list[str]:
         with self._conn() as c:
-            rows = c.execute("""SELECT id FROM debates WHERE mode = 'live'
+            rows = c.execute("""SELECT id FROM debates WHERE mode IN ('live', 'tasks')
                                 AND status IN ('open','running','finalizing')""").fetchall()
         return [r["id"] for r in rows]

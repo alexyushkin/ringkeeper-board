@@ -113,13 +113,24 @@ def thread_fragment(transcript_md: str, status_line: str) -> str:
     return f'<p class="pill">{html.escape(status_line)}</p><div class="thread">{body}</div>'
 
 
-def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4) -> str:
+def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4, turns=None) -> str:
+    from board.engine import waiting_for_approval
+
     ended = d.status in ("done", "failed")
     controls = ""
-    if d.status == "done":
+    pending = waiting_for_approval(d, turns or []) if d.mode == "tasks" else None
+    if pending is not None:
+        items = "".join(f"<li>{html.escape(x)}</li>" for x in pending.open_issues)
+        controls += f"""<div class="card"><strong>Your approval is needed</strong>
+<p>Your {html.escape({'claude': 'Claude', 'gpt': 'ChatGPT'}.get(pending.author, pending.author))} chat wants to:</p>
+<ul>{items}</ul><form method="post" action="/d/{d.id}/approve"><label>Note (optional)
+<textarea name="text"></textarea></label><div class="row"><button>Approve</button>
+<button class="secondary" formaction="/d/{d.id}/decline">Decline</button></div></form>
+<p class="muted">Only you can approve these. The other chat cannot.</p></div>"""
+    if d.status == "done" and d.mode != "tasks":
         options = "".join(f'<option value="{n}">{n} more round{"s" if n > 1 else ""}</option>'
                           for n in range(1, rounds_cap + 1))
-        controls = f"""<div class="card"><strong>Continue the debate</strong>
+        controls += f"""<div class="card"><strong>Continue the debate</strong>
 <p class="muted">Both sides read the conclusion and any dissent, debate what is still open, then write a new
 conclusion.</p><form method="post" action="/d/{d.id}/extend"><div class="row">
 <select name="rounds">{options}</select><button>Continue</button></div>
@@ -133,7 +144,7 @@ conclusion.</p><form method="post" action="/d/{d.id}/extend"><div class="row">
         buttons += [("finalize", "Finalize now", "secondary"), ("stop", "Stop", "secondary")]
         btns = "".join(f'<form method="post" action="/d/{d.id}/{a}"><button class="{c}">{label}</button></form>'
                        for a, label, c in buttons)
-        controls = f"""<div class="card"><div class="row">{btns}</div>
+        controls += f"""<div class="card"><div class="row">{btns}</div>
 <form method="post" action="/d/{d.id}/comment" style="margin-top:.75rem">
 <label>Add a note for the next turn<textarea name="text" required></textarea></label>
 <p><button>Add note</button></p></form></div>"""

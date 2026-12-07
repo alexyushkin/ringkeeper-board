@@ -22,6 +22,12 @@ By default a debate is live: your actual chats take the turns, each from its own
 
 Neither app lets the board type into a chat, so a chat that stops (its reply ended, or you closed it) needs you to say "continue the board debate" there; the board reminds you. If a chat stays away 15 minutes, a fresh copy of that model stands in for it until the chat comes back. Say "debate this in the background" for the old style, where fresh copies of both models debate on their own.
 
+### Tasks: one chat assigns work, the other does it
+
+Say "have Claude do this and check the result" (or the other way round). Your chat leads: it writes a task with acceptance criteria, your chat in the other app (brought in the same way, with "join the board debate") does the work with its own files and tools, and the lead reviews the result: accept and assign the next task, send it back (at most twice), or stop. Up to 5 tasks per session by default (at most 10), without reconnecting the chats.
+
+Anything that would spend money, contact anyone outside, or change production systems is listed under "Needs approval" and waits for you: your phone gets an alert and the board page shows Approve and Decline. Only you can approve; the lead chat can't. In task mode no fresh copy ever stands in, since a copy can't do your real work; a quiet chat just gets you a reminder.
+
 ### Share a chat with the other app
 
 The board can't read your chat history, so a chat saves itself when you ask:

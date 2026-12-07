@@ -1,0 +1,130 @@
+"""Task mode: the lead chat assigns and reviews, the worker chat does the work; risky steps wait for the user."""
+
+import asyncio
+
+import pytest
+
+from board import debates, live, tasks, tools, web
+from conftest import GOOD_BRIEF
+
+TASK = ("## Task\nBuild the review queue of garage firms with a verified email and a permit signal.\n\n"
+        "## Context\nUse the Dec 6 lists.\n\n## Acceptance criteria\n- One row per firm\n- A CLEAR/HOLD reason\n\n"
+        "## Limits\n- No outreach\n")
+
+
+def result(approval="none"):
+    return ("## Result\nBuilt the queue: 34 firms, 12 CLEAR and 22 HOLD, saved as a CSV in the project.\n\n"
+            "## Evidence\n- Joined the permit table with the email list\n\n## Artifacts\n- queue.csv\n\n"
+            f"## Blockers\n- none\n\n## Needs approval\n- {approval}\n")
+
+
+def review(verdict="accept", notes="Meets the criteria: one row per firm, reasons given.", next_task=""):
+    return f"## Verdict\n{verdict}\n\n## Notes\n{notes}\n\n{next_task}"
+
+
+NEXT = ("## Task\nDraft first-touch emails for the 12 CLEAR firms, staged for review only.\n\n"
+        "## Acceptance criteria\n- One draft per firm\n")
+
+
+def start(env, max_tasks=None):
+    tools.open_debate(env.store, env.settings, title="Garage queue", brief=GOOD_BRIEF, documents=None, invite=None,
+                      focus="", max_rounds=max_tasks, mode="tasks", client=None, caller_app="gpt",
+                      other_chat="Business project", notifier=env.notifier)
+    d = env.store.list_debates()[0]
+    live.join(env.store, env.settings, "claude", d.id)
+    return d
+
+
+def wait(env, app, d):
+    return asyncio.run(live.wait_for_turn(env.store, env.settings, app, d.id, wait=0, poll=0.01))
+
+
+def post(env, app, d, text):
+    return live.post_turn(env.store, env.settings, env.runner, app, d.id, text)
+
+
+def test_lead_assigns_worker_reports_lead_reviews_and_assigns_the_next_task(env):
+    d = start(env)
+    assert d.mode == "tasks" and d.settings.max_rounds == 5  # five tasks by default
+    assert "You lead this collaboration. Write task 1 of at most 5" in wait(env, "gpt", d)
+    assert "Posted" in post(env, "gpt", d, TASK)
+    work = wait(env, "claude", d)
+    assert "Task 1 from the ChatGPT chat" in work and "review queue" in work and "Needs approval" in work
+    post(env, "claude", d, result())
+    check = wait(env, "gpt", d)
+    assert "result for task 1" in check and "34 firms" in check and "4 more task(s) allowed" in check
+    post(env, "gpt", d, review(next_task=NEXT))
+    assert "Task 2 from the ChatGPT chat" in wait(env, "claude", d) and "first-touch emails" in wait(env, "claude", d)
+    post(env, "claude", d, result())
+    done = post(env, "gpt", d, review())  # accept without a next task: finished
+    assert "collaboration is finished" in done and "2 task(s) assigned, 2 accepted" in done
+    assert env.store.get_debate(d.id).status == "done"
+    assert env.notifier.sent[-1][0] == "Tasks done: Garage queue"
+    assert "collaboration is over" in wait(env, "claude", d)
+    assert "2 task(s) assigned" in tools.get_conclusion(env.store, env.settings, d.id)
+    assert env.calls() == []  # no fresh copies in task mode
+
+
+def test_risky_steps_wait_for_the_user_and_only_the_user_can_approve(env):
+    d = start(env)
+    post(env, "gpt", d, TASK)
+    out = post(env, "claude", d, result(approval="Send the 12 drafts through WarmySender"))
+    assert "need the user's approval" in out
+    e = env.store.get_debate(d.id)
+    assert e.status == "paused" and "Waiting for your approval: Send the 12 drafts" in e.wait_reason
+    assert env.notifier.sent[-1][0] == "Approval needed: Garage queue"
+    assert "approves or declines on the board page" in wait(env, "gpt", d)  # keeps waiting, doesn't stop
+    assert "Nothing was posted" in post(env, "gpt", d, review())
+    page = web.thread_page(e, "", "", 4, env.store.turns(d.id))
+    assert "Your approval is needed" in page and "Send the 12 drafts" in page and "/approve" in page
+    tasks.decide(env.store, d.id, approve=True, note="Only the first 5.")
+    assert env.store.get_debate(d.id).status == "running"
+    go = wait(env, "claude", d)
+    assert "The user APPROVED these actions" in go and "Only the first 5." in go
+    post(env, "claude", d, result())
+    assert "result for task 1" in wait(env, "gpt", d)
+    with pytest.raises(debates.DebateError, match="Nothing in this session"):
+        tasks.decide(env.store, d.id, approve=True)
+
+
+def test_a_declined_step_goes_back_to_the_lead(env):
+    d = start(env)
+    post(env, "gpt", d, TASK)
+    post(env, "claude", d, result(approval="Spend $3 on validation"))
+    tasks.decide(env.store, d.id, approve=False)
+    assert "The user DECLINED" in wait(env, "gpt", d)
+
+
+def test_a_task_can_be_sent_back_twice_then_must_be_accepted_or_stopped(env):
+    d = start(env)
+    post(env, "gpt", d, TASK)
+    for _ in range(2):
+        post(env, "claude", d, result())
+        assert "Posted" in post(env, "gpt", d, review("revise", "Add the permit count column to every row."))
+        assert "Change exactly this" in wait(env, "claude", d)
+    post(env, "claude", d, result())
+    assert "already sent back 2 times" in post(env, "gpt", d, review("revise", "Still not right, change it."))
+    assert "collaboration is finished" in post(env, "gpt", d, review("stop", "Good enough for now."))
+
+
+def test_the_task_limit_ends_the_session(env):
+    d = start(env, max_tasks=1)
+    post(env, "gpt", d, TASK)
+    post(env, "claude", d, result())
+    assert "collaboration is finished" in post(env, "gpt", d, review(next_task=NEXT))
+
+
+def test_formats_are_checked(env):
+    d = start(env)
+    assert post(env, "gpt", d, "## Task\nDo stuff\n").startswith("Not posted")
+    post(env, "gpt", d, TASK)
+    assert "'Needs approval' section is missing" in post(env, "claude", d, "## Result\nDid the whole thing as asked.\n")
+
+
+def test_no_stand_in_in_task_mode_only_a_reminder(env):
+    d = start(env)
+    post(env, "gpt", d, TASK)
+    env.clock.t += env.settings.live_wait + 60
+    assert live.check(env.store, env.settings, env.notifier, d.id) is False
+    assert not env.store.seats(d.id)["claude"].stand_in
+    assert env.notifier.sent[-1][0] == "Your Claude chat stopped: Garage queue"

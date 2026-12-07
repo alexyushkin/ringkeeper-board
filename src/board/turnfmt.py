@@ -128,3 +128,59 @@ def parse_signoff(text: str) -> Parsed:
     if problems:
         raise FormatError(problems)
     return Parsed(sections=sections, verdict=verdict)
+
+
+# --- task mode: one chat assigns and reviews, the other does the work -----------------------------
+
+TASK_SECTIONS = ["Task", "Context", "Acceptance criteria", "Limits"]
+RESULT_SECTIONS = ["Result", "Evidence", "Artifacts", "Blockers", "Needs approval"]
+REVIEW_SECTIONS = ["Verdict", "Notes", "Task", "Context", "Acceptance criteria", "Limits"]
+REVIEW_VERDICTS = ("accept", "revise", "stop")
+
+
+def parse_task(text: str) -> Parsed:
+    sections = split_sections(text, TASK_SECTIONS)
+    problems = _missing(sections, ["Task", "Acceptance criteria"])
+    if "Task" in sections and len(sections["Task"]) < 20:
+        problems.append("the 'Task' section is too short: say exactly what to do")
+    if "Acceptance criteria" in sections and not bullets(sections["Acceptance criteria"]):
+        problems.append("'Acceptance criteria' needs at least one bullet the result can be checked against")
+    if problems:
+        raise FormatError(problems)
+    return Parsed(sections=sections)
+
+
+def parse_result(text: str) -> Parsed:
+    sections = split_sections(text, RESULT_SECTIONS)
+    problems = _missing(sections, ["Result", "Needs approval"])
+    if "Result" in sections and len(sections["Result"]) < 20:
+        problems.append("the 'Result' section is too short: say what was done and what came out")
+    if problems:
+        raise FormatError(problems)
+    # Anything listed under "Needs approval" waits for the user on the board page.
+    return Parsed(sections=sections, open_issues=bullets(sections.get("Needs approval", "")))
+
+
+def parse_review(text: str) -> Parsed:
+    sections = split_sections(text, REVIEW_SECTIONS)
+    problems = _missing(sections, ["Verdict", "Notes"])
+    verdict = None
+    if "Verdict" in sections:
+        word = sections["Verdict"].strip().strip("*`").split()[:1]
+        verdict = word[0].lower().strip(".:") if word else ""
+        if verdict not in REVIEW_VERDICTS:
+            problems.append("'Verdict' must be accept, revise or stop")
+    if verdict == "revise" and len(sections.get("Notes", "")) < 20:
+        problems.append("a 'revise' verdict needs 'Notes' saying exactly what to change")
+    if sections.get("Task") and verdict == "accept":
+        try:
+            parse_task(text_of(sections, TASK_SECTIONS))
+        except FormatError as e:
+            problems += [f"next task: {p}" for p in e.problems]
+    if problems:
+        raise FormatError(problems)
+    return Parsed(sections=sections, verdict=verdict)
+
+
+def text_of(sections: dict[str, str], names: list[str]) -> str:
+    return "\n\n".join(f"## {n}\n{sections[n]}" for n in names if sections.get(n))

@@ -20,13 +20,16 @@ def start_debate(store: Store, settings: Settings, *, title: str, brief: Brief |
                  claude_effort: str | None = None, codex_effort: str | None = None) -> Debate:
     if origin not in AUTHORS:
         raise DebateError("origin must be 'claude' or 'gpt'.")
-    if mode not in ("handoff", "live"):
-        raise DebateError("mode must be 'handoff' or 'live'.")
+    if mode not in ("handoff", "live", "tasks"):
+        raise DebateError("mode must be 'live', 'tasks' or 'handoff'.")
     if not title.strip():
         raise DebateError("The debate needs a short title.")
     b = brief if isinstance(brief, Brief) else Brief.from_dict(brief)
     validate(b)
-    rounds = min(max_rounds or settings.max_rounds, settings.rounds_cap)
+    if mode == "tasks":  # here "rounds" counts tasks
+        rounds = min(max_rounds or 5, 10)
+    else:
+        rounds = min(max_rounds or settings.max_rounds, settings.rounds_cap)
     if not 1 <= rounds <= 20:
         raise DebateError("max rounds must be between 1 and 20.")
     debate = Debate(

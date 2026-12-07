@@ -72,6 +72,8 @@ def next_step(debate: Debate, turns: list[Turn], force_finalize: bool = False,
               now: float | None = None) -> Step | None:
     if debate.status in ("done", "failed", "paused"):
         return None
+    if debate.mode == "tasks":
+        return task_step(debate, turns)
     ts = debate_turns(turns)
     conclusion = latest(current(debate, turns), "conclusion")
     signoff = latest(current(debate, turns), "signoff")
@@ -92,3 +94,58 @@ def next_step(debate: Debate, turns: list[Turn], force_finalize: bool = False,
     if n % 2 == 0:
         return Step("turn", proposer, round_, "proposer")
     return Step("turn", other(proposer), round_, "critic")
+
+
+# --- task mode: the lead chat assigns and reviews, the worker chat does the work ------------------
+
+def task_count(turns: list[Turn]) -> int:
+    """Tasks assigned so far: the first task, plus each review that accepted and assigned a next one."""
+    return sum(1 for t in turns if t.kind == "task" or
+               (t.kind == "review" and t.sections.get("Verdict") == "accept" and t.sections.get("Task")))
+
+
+def revisions(turns: list[Turn]) -> int:
+    """How many times the current task has been sent back."""
+    n = 0
+    for t in reversed(turns):
+        if t.kind == "task" or (t.kind == "review" and t.sections.get("Verdict") == "accept"):
+            break
+        if t.kind == "review" and t.sections.get("Verdict") == "revise":
+            n += 1
+    return n
+
+
+def waiting_for_approval(debate: Debate, turns: list[Turn]) -> Turn | None:
+    """The worker's latest result, if it lists actions the user hasn't approved or declined yet."""
+    fresh = current(debate, turns)
+    if not fresh or fresh[-1].kind != "result" or not fresh[-1].open_issues:
+        return None
+    if debate.settings.approval_turn == len(turns) - 1 and debate.settings.approval:
+        return None
+    return fresh[-1]
+
+
+def task_step(debate: Debate, turns: list[Turn]) -> Step | None:
+    lead, worker = debate.origin, other(debate.origin)
+    fresh = current(debate, turns)
+    n = task_count(fresh)
+    if not fresh:
+        return Step("task", lead, 1, "lead")
+    last = fresh[-1]
+    if last.kind == "task":
+        return Step("result", worker, n, "worker")
+    if last.kind == "result":
+        if last.open_issues:
+            decided = debate.settings.approval_turn == len(turns) - 1 and debate.settings.approval
+            if not decided:
+                return None  # the user approves or declines on the board page
+            if debate.settings.approval == "approved":
+                return Step("result", worker, n, "worker")  # go ahead with the approved actions
+        return Step("review", lead, n, "lead")
+    if last.kind == "review":
+        verdict = last.sections.get("Verdict")
+        if verdict == "revise":
+            return Step("result", worker, n, "worker")
+        if verdict == "accept" and last.sections.get("Task") and n <= debate.settings.max_rounds:
+            return Step("result", worker, n, "worker")
+    return None
