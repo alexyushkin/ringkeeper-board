@@ -88,3 +88,20 @@ def test_extending_restarts_the_time_limit(env):
     e = env.store.get_debate(d.id)
     assert e.settings.restarted_at == env.clock.t
     assert next_step(e, env.store.turns(d.id), now=env.clock.t + 60).kind == "turn"
+
+
+def test_finished_updates_state_the_outcome_plainly(env):
+    import asyncio
+
+    d = finish_with_dissent(env)
+    follow = asyncio.run(tools.follow_debate(env.store, env.settings, d.id, 0, wait=0))
+    assert "OUTCOME: NOT FULLY AGREED. ChatGPT DISSENTED" in follow
+    assert tools.get_conclusion(env.store, env.settings, d.id).splitlines()[2].startswith("OUTCOME: NOT FULLY")
+
+
+def test_agreed_outcome(env):
+    env.script(claude=[AGREE, {"do": "conclusion"}], codex=[AGREE, {"do": "signoff"}])
+    d = start(env, rounds=2)
+    env.runner.run_until_done(d.id, on_event=lambda m: None)
+    assert "OUTCOME: AGREED. Claude signed off" in tools.get_conclusion(env.store, env.settings, d.id) or \
+        "OUTCOME: AGREED. ChatGPT signed off" in tools.get_conclusion(env.store, env.settings, d.id)

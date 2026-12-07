@@ -172,7 +172,8 @@ async def follow_debate(store: Store, s: Settings, debate_id: str, after_turn: i
     parts = [format_turn(after + i + 1, t) for i, t in enumerate(new)]
     last = len(turns)
     if d.status == "done":
-        parts.append(f"The debate is done. Call get_conclusion with debate_id \"{d.id}\" for the final answer.")
+        parts.append(f"The debate is done. {outcome_line(turns)} Call get_conclusion with debate_id \"{d.id}\" "
+                     f"for the final answer, and report this outcome to the user as stated.")
     elif d.status in ("failed", "paused"):
         parts.append(f"{summary_line(d)}. Board page: {board_link(s, d.id)}")
     else:
@@ -190,7 +191,8 @@ def get_conclusion(store: Store, s: Settings, debate_id: str) -> str:
     if d.status != "done" or not conclusion:
         return ("The debate is not finished yet, so there is no conclusion.\n\n"
                 + get_status(store, s, debate_id))
-    out = [f"# Conclusion: {d.title}", f"Written by {DISPLAY[conclusion.author]}.", conclusion.content.strip()]
+    out = [f"# Conclusion: {d.title}", outcome_line(turns), f"Written by {DISPLAY[conclusion.author]}.",
+           conclusion.content.strip()]
     if signoff:
         verdict = signoff.sections.get("Verdict")
         word = "signed off on it" if verdict == "sign-off" else "dissented"
@@ -203,6 +205,22 @@ def get_conclusion(store: Store, s: Settings, debate_id: str) -> str:
                    f"debate_id \"{d.id}\" and 1 to {s.rounds_cap} more rounds, optionally with a note on what to "
                    f"settle; they pick up from this conclusion and write a new one.")
     return "\n\n".join(out)
+
+
+def outcome_line(turns: list[Turn]) -> str:
+    """One plain sentence on whether they agreed, so a chat can't mistake a dissent for agreement."""
+    conclusion, signoff = latest(turns, "conclusion"), latest(turns, "signoff")
+    if not conclusion or not signoff:
+        return ""
+    who = DISPLAY[signoff.author]
+    notes = " ".join(signoff.sections.get("Notes", "").split())
+    if signoff.sections.get("Verdict") != "sign-off":
+        return (f"OUTCOME: NOT FULLY AGREED. {who} DISSENTED from {DISPLAY[conclusion.author]}'s conclusion: "
+                f"{notes[:600]}")
+    if not agreed(conclusion, signoff):
+        left = " ".join(conclusion.sections.get("Unresolved disagreements", "").split())
+        return f"OUTCOME: {who} signed off, but the conclusion lists unresolved points: {left[:600]}"
+    return f"OUTCOME: AGREED. {who} signed off on {DISPLAY[conclusion.author]}'s conclusion."
 
 
 def agreed(conclusion: Turn | None, signoff: Turn | None) -> bool:
