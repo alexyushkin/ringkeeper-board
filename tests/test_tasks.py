@@ -141,6 +141,15 @@ def test_formats_are_checked(env):
     assert "'Needs approval' section is missing" in post(env, "claude", d, "## Result\nDid the whole thing as asked.\n")
 
 
+def test_none_with_an_explanation_asks_for_nothing(env):
+    d = start(env)
+    post(env, "gpt", d, TASK)
+    post(env, "claude", d, result(approval="none (drafts only; sending is left for later, as you asked)"))
+    assert env.store.turns(d.id)[-1].open_issues == []
+    assert "collaboration is finished" in post(env, "gpt", d, review())  # accept goes straight through
+    assert "Approval needed" not in env.notifier.sent[-1][0]
+
+
 def test_no_stand_in_in_task_mode_only_a_reminder(env):
     d = start(env)
     post(env, "gpt", d, TASK)

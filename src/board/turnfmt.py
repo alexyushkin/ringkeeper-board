@@ -13,6 +13,7 @@ SIGNOFF_SECTIONS = ["Verdict", "Notes"]
 CRITIC_MIN_POINTS = 2
 
 NONE_RE = re.compile(r"^\s*(none|none\.|nothing|n/a|no open issues\.?|-)\s*$", re.I)
+NONE_LEAD_RE = re.compile(r"^\s*(none|nothing|n/a)\b(?!\s+of\b)", re.I)
 
 
 class FormatError(ValueError):
@@ -157,8 +158,10 @@ def parse_result(text: str) -> Parsed:
         problems.append("the 'Result' section is too short: say what was done and what came out")
     if problems:
         raise FormatError(problems)
-    # Anything listed under "Needs approval" waits for the user on the board page.
-    return Parsed(sections=sections, open_issues=bullets(sections.get("Needs approval", "")))
+    # Anything listed under "Needs approval" waits for the user on the board page. A bullet that only says
+    # "none", even with an explanation after it ("none (drafts only)"), asks for nothing.
+    asks = [b for b in bullets(sections.get("Needs approval", "")) if not NONE_LEAD_RE.match(b)]
+    return Parsed(sections=sections, open_issues=asks)
 
 
 def parse_review(text: str) -> Parsed:
