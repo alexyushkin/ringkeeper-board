@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from board.models import Comment, Debate, DebateSettings, Document, SavedContext, ToolCall, Turn
+from board.models import Comment, Debate, DebateSettings, Document, SavedContext, Seat, ToolCall, Turn
 
 SCHEMA_VERSION = 2
 
@@ -61,6 +61,18 @@ CREATE TABLE IF NOT EXISTS saved_contexts (
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     UNIQUE (app, key)
+);
+CREATE TABLE IF NOT EXISTS live_seats (
+    debate_id TEXT NOT NULL REFERENCES debates(id) ON DELETE CASCADE,
+    author TEXT NOT NULL,
+    joined_at REAL,
+    last_seen REAL,
+    project TEXT NOT NULL DEFAULT '',
+    chat TEXT NOT NULL DEFAULT '',
+    link TEXT NOT NULL DEFAULT '',
+    stand_in INTEGER NOT NULL DEFAULT 0,
+    nudged_for INTEGER NOT NULL DEFAULT -1,
+    PRIMARY KEY (debate_id, author)
 );
 CREATE TABLE IF NOT EXISTS turns (
     id INTEGER PRIMARY KEY,
@@ -384,3 +396,32 @@ class Store:
     def delete_context(self, context_id: int) -> bool:
         with self._conn() as c:
             return c.execute("DELETE FROM saved_contexts WHERE id = ?", (context_id,)).rowcount == 1
+
+    # --- live debates: which chat holds each side ----------------------------------------
+
+    def seats(self, debate_id: str) -> dict[str, Seat]:
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM live_seats WHERE debate_id = ?", (debate_id,)).fetchall()
+        return {r["author"]: Seat(debate_id=r["debate_id"], author=r["author"], joined_at=r["joined_at"],
+                                  last_seen=r["last_seen"], project=r["project"], chat=r["chat"], link=r["link"],
+                                  stand_in=bool(r["stand_in"]), nudged_for=r["nudged_for"]) for r in rows}
+
+    _SEAT_FIELDS = {"joined_at", "last_seen", "project", "chat", "link", "stand_in", "nudged_for"}
+
+    def set_seat(self, debate_id: str, author: str, **fields) -> None:
+        bad = set(fields) - self._SEAT_FIELDS
+        if bad:
+            raise ValueError(f"cannot set {bad}")
+        with self._conn() as c:
+            c.execute("INSERT OR IGNORE INTO live_seats (debate_id, author) VALUES (?, ?)", (debate_id, author))
+            if fields:
+                cols = ", ".join(f"{k} = ?" for k in fields)
+                vals = [int(v) if isinstance(v, bool) else v for v in fields.values()]
+                c.execute(f"UPDATE live_seats SET {cols} WHERE debate_id = ? AND author = ?",
+                          (*vals, debate_id, author))
+
+    def live_debates(self) -> list[str]:
+        with self._conn() as c:
+            rows = c.execute("""SELECT id FROM debates WHERE mode = 'live'
+                                AND status IN ('open','running','finalizing')""").fetchall()
+        return [r["id"] for r in rows]

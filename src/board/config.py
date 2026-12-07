@@ -33,6 +33,8 @@ class Settings:
     max_rounds: int = 3  # default when the chat doesn't say
     rounds_cap: int = 4  # the most rounds any debate may have
     debate_hours: float = 6  # after this long a debate moves to its conclusion, whatever happens
+    live_wait: int = 15 * 60  # live debates: a fresh copy stands in for a chat silent this long
+    live_nudge: int = 3 * 60  # live debates: remind the user when a chat stops checking this long
     turn_interval: int = 15 * 60  # seconds between turns
     turn_timeout: int = 20 * 60  # seconds a single CLI run may take
     failure_retry_delay: int = 5 * 60
@@ -103,6 +105,7 @@ class Settings:
             max_rounds=_int("BOARD_MAX_ROUNDS", 3),
             rounds_cap=_int("BOARD_ROUNDS_CAP", 4),
             debate_hours=float(os.environ.get("BOARD_DEBATE_HOURS", "").strip() or 6),
+            live_wait=_int("BOARD_LIVE_WAIT_MINUTES", 15) * 60,
             turn_interval=_int("BOARD_TURN_INTERVAL", 15 * 60),
             turn_timeout=_int("BOARD_TURN_TIMEOUT", 20 * 60),
             claude_bin=os.environ.get("BOARD_CLAUDE_BIN", "claude"),

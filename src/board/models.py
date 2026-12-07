@@ -66,6 +66,25 @@ class SavedContext:
 
 
 @dataclass
+class Seat:
+    """In a live debate, the user's own chat that holds one side."""
+
+    debate_id: str
+    author: str  # claude | gpt
+    joined_at: float | None = None  # None: that chat hasn't joined yet
+    last_seen: float | None = None  # its last wait_for_turn or post_turn
+    project: str = ""
+    chat: str = ""
+    link: str = ""
+    stand_in: bool = False  # a fresh copy is taking this side's turns while the chat is away
+    nudged_for: int = -1  # turn count when the user was last reminded about this chat
+
+    @property
+    def joined(self) -> bool:
+        return self.joined_at is not None
+
+
+@dataclass
 class Turn:
     debate_id: str
     round: int

@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 
-from board import debates, notify, tools, vault, web
+from board import debates, live, notify, tools, vault, web
 from board.auth import BoardOAuth, Sessions, check_password
 from board.config import Settings
 from board.runner import Runner
@@ -29,12 +29,18 @@ from board.transcript import render, summary_line
 COOKIE = "board_session"
 
 INSTRUCTIONS = (
-    "Ringkeeper Board lets Claude and ChatGPT debate a problem and agree on one conclusion. When the user asks "
-    "to bring in the other model, get a second opinion from it, or have the two models argue something out, "
-    "call open_debate with a thorough brief from this conversation. Set max_rounds to fit the question (a status "
-    "check needs 1, a hard decision more); a debate should settle things in hours, not days. Then use "
-    "follow_debate to show the debate "
-    "as it happens, and get_conclusion for the result.\n\n"
+    "Ringkeeper Board lets the user's Claude and ChatGPT chats debate a problem and agree on one conclusion. "
+    "When the user asks to discuss something with the other app, get a second opinion from it, or have the two "
+    "argue it out, call open_debate with a thorough brief from this conversation. Set max_rounds to fit the "
+    "question (a status check needs 1, a hard decision more); a debate should settle things in hours, not days.\n\n"
+    "By default the debate is live: this chat holds one side and debates from its own context, and the user "
+    "brings in a chat of their choice in the other app (any project, any chat) by saying \"join the board "
+    "debate\" there; that chat calls join_debate. Both chats then loop on their own: call wait_for_turn, write "
+    "your answer when it is your turn, call post_turn, and call wait_for_turn again, without asking the user, "
+    "until the board says the debate is over; then tell the user the outcome exactly as the board states it. If "
+    "the user says \"continue the board debate\", call wait_for_turn again. Use mode \"handoff\" only when the user "
+    "wants fresh copies to debate in the background; then use follow_debate to watch and get_conclusion for the "
+    "result.\n\n"
     "Chats can share context across the two apps. When the user asks to save this chat, project or discussion "
     "to the board, or to share it with the other model, call save_context with a thorough summary written for "
     "a reader who has not seen this chat. When the user mentions a chat, project or discussion from the other "
@@ -95,7 +101,7 @@ def _run_tool(fn, *args, **kwargs) -> str:
         raise ToolError(str(e)) from e
 
 
-def build_mcp(store: Store, s: Settings, oauth: BoardOAuth) -> MCPServer:
+def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | None = None) -> MCPServer:
     mcp = MCPServer(
         name="Ringkeeper Board", instructions=INSTRUCTIONS + (VAULT_INSTRUCTIONS if s.vault_dir else ""),
         website_url=s.public_url,
@@ -109,9 +115,13 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth) -> MCPServer:
     )
 
     open_debate_help = (
-        "Start a debate between Claude and ChatGPT about the problem in this chat, so the other model can "
-        "challenge the answer and the two agree on one conclusion. Write a thorough brief: the other model sees "
-        "only the brief, documents, saved contexts and notes.\n\n"
+        "Start a debate between Claude and ChatGPT about the problem in this chat, so the other side can "
+        "challenge the answer and the two agree on one conclusion.\n\n"
+        "mode \"live\" (default): this chat holds one side and the user brings in one of their own chats in the "
+        "other app; put which project and chat in other_chat if the user said. Afterwards call wait_for_turn and "
+        "keep the loop going. mode \"handoff\": fresh copies of both models debate in the background.\n\n"
+        "Write a thorough brief: the other side sees the brief, documents, saved contexts and notes (a live "
+        "chat also has its own context).\n\n"
         "Choose max_rounds by how much there is to settle (each round is one proposal and one critique): 1 for a "
         "quick check or status question, 2 for a narrow question, 3 for a normal decision, "
         f"{s.rounds_cap} for a hard decision with many moving parts. Default {s.max_rounds}; this board allows at "
@@ -132,8 +142,15 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth) -> MCPServer:
         max_rounds: Annotated[int | None, Field(ge=1, le=10, description=(
             "Most rounds before the conclusion; see the tool description for how to choose. Leave empty for "
             "the board's default."))] = None,
-        mode: Annotated[Literal["handoff"], Field(
-            description="handoff: a fresh copy of each model debates from the brief.")] = "handoff",
+        mode: Annotated[Literal["live", "handoff"], Field(
+            description="live: this chat and one of the user's chats in the other app take the turns. handoff: "
+                        "fresh copies debate in the background.")] = "live",
+        other_chat: Annotated[str, Field(
+            description="Live mode: which chat in the other app should join, in the user's words, e.g. "
+                        "\"Business project, chat Contractor Growth Lab 30-day strategy\".")] = "",
+        other_chat_link: Annotated[str, Field(
+            description="Live mode, optional: that chat's web address, if the user gave it; the reminder on "
+                        "their phone opens it.")] = "",
         client: Annotated[str | None, Field(
             description="Optional Ringkeeper client whose data the debaters may read (read-only).")] = None,
         saved_contexts: Annotated[list[str] | None, Field(
@@ -147,7 +164,45 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth) -> MCPServer:
         return _run_tool(tools.open_debate, store, s, title=title, brief=brief.model_dump(),
                          documents=[d.model_dump() for d in documents or []], invite=invite, focus=focus,
                          max_rounds=max_rounds, mode=mode, client=client, caller_app=_caller_app(ctx),
-                         saved_contexts=saved_contexts, notes=notes)
+                         saved_contexts=saved_contexts, notes=notes, other_chat=other_chat,
+                         other_chat_link=other_chat_link, notifier=runner.notifier if runner else None)
+
+    @mcp.tool(annotations=WRITE)
+    def join_debate(
+        debate_id: Annotated[str, Field(description="The debate id the user gave. Leave empty to join the live "
+                                                    "debate waiting for this app.")] = "",
+        project: Annotated[str, Field(description="This chat's project, if any.")] = "",
+        chat: Annotated[str, Field(description="This chat's title, if it has one.")] = "",
+        ctx: Context | None = None,
+    ) -> str:
+        """Join a live debate as this app's side, when the user says "join the board debate". This chat then
+        debates from its own context: call wait_for_turn next and keep the loop going."""
+        return _run_tool(live.join, store, s, _caller_app(ctx), debate_id, project, chat)
+
+    @mcp.tool(annotations=READ)
+    async def wait_for_turn(
+        debate_id: Annotated[str, Field(description="The live debate's id.")],
+        ctx: Context | None = None,
+    ) -> str:
+        """In a live debate this chat has joined: waits up to about 50 seconds. When it is this chat's turn it
+        returns the other side's new turn and what to write; otherwise it says to call again. Keep calling it
+        without asking the user until the board says the debate is over."""
+        try:
+            return await live.wait_for_turn(store, s, _caller_app(ctx), debate_id)
+        except debates.DebateError as e:
+            raise ToolError(str(e)) from e
+
+    @mcp.tool(annotations=WRITE)
+    def post_turn(
+        debate_id: Annotated[str, Field(description="The live debate's id.")],
+        content: Annotated[str, Field(description="Your whole turn, in the exact format wait_for_turn gave.")],
+        ctx: Context | None = None,
+    ) -> str:
+        """Post this chat's turn in a live debate, after wait_for_turn said it is your turn. Then call
+        wait_for_turn again."""
+        if runner is None:
+            raise ToolError("This board isn't running debates right now. Try again in a minute.")
+        return _run_tool(live.post_turn, store, s, runner, _caller_app(ctx), debate_id, content)
 
     @mcp.tool(annotations=READ)
     async def follow_debate(
@@ -454,7 +509,7 @@ def build_app(store: Store, s: Settings, runner: Runner):
         raise SystemExit("Set BOARD_PASSWORD to a password of at least 10 characters before starting the board.")
     oauth = BoardOAuth(s.db_path, s.public_url)
     sessions = Sessions(s.data_dir / "session.key")
-    mcp = build_mcp(store, s, oauth)
+    mcp = build_mcp(store, s, oauth, runner)
     add_web_routes(mcp, store, s, oauth, sessions, runner)
     host = urlparse(s.public_url).netloc
     allowed_hosts = sorted({host, f"localhost:{s.port}", f"127.0.0.1:{s.port}", "localhost", "127.0.0.1"})
@@ -487,7 +542,14 @@ class RunnerLoop:
     def loop(self) -> None:
         while True:
             try:
-                for debate_id in self.store.due_debates(time.time()):
+                due = self.store.due_debates(time.time())
+                for debate_id in self.store.live_debates():
+                    # Live debates: the user's chats take the turns. Only when a chat has been away too long
+                    # does a fresh copy stand in; check() also reminds the user when a chat stops checking.
+                    if debate_id not in self.active and live.check(self.store, self.runner.s,
+                                                                   self.runner.notifier, debate_id):
+                        due.append(debate_id)
+                for debate_id in due:
                     with self.lock:
                         if debate_id in self.active:
                             continue

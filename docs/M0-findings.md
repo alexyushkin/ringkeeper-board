@@ -191,3 +191,19 @@ What this changes:
 - **Claude.** The docs say 240 s per tool call. One field report found claude.ai failed at 60 s and succeeded at 55 s.
 - **ChatGPT.** No limit is documented. Forum reports and OpenAI staff put it at about 60 s, and progress events do not reset it.
 - **Decision (updated by the spike in 4b).** Keep `wait_for_turn` at **50 s**, as the spec says. Mark it `readOnlyHint: true` so polling never asks for confirmation.
+
+## 6. Live mode: how long a chat keeps looping in one reply (Dec 7, 2026)
+
+Test: a temporary `loop_check` tool on the board that waited 45 s per call and asked the chat to call it again
+with the next step, up to 40 steps, without stopping to ask the user. Run in a new chat in each app, at the same
+time, from the board's public address.
+
+| App | Steps reached in one reply | Time | Notes |
+|---|---|---|---|
+| Claude (claude.ai, Opus 5.5) | 40 / 40 | 31 min (09:38–10:09) | No failures; reported "passed" at the end. |
+| ChatGPT (chatgpt.com, Plus, Instant) | 40 / 40 | 37 min (09:37–10:14) | No failures. Needed "Refresh tools" in the plugin settings first: ChatGPT caches a connector's tool list. |
+
+Both apps sustain at least 40 sequential ~45 s tool calls (over half an hour) in one reply, with 1–5 s between
+calls. A 3-round live debate needs roughly 15–25 calls per side, so it fits in one reply in both apps; the
+3-minute reminder and 15-minute stand-in cover the cases where a chat stops anyway. Neither test was pushed to
+its limit, so the true ceiling is higher than 40.

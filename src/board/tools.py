@@ -8,7 +8,7 @@ import asyncio
 import time
 from datetime import datetime
 
-from board import contexts, debates, vault
+from board import contexts, debates, live, vault
 from board.brief import BriefError
 from board.config import Settings
 from board.engine import latest, next_step
@@ -64,6 +64,9 @@ def now_line(store: Store, d: Debate, turns: list[Turn], now: float) -> str:
     st = next_step(d, turns, now=now)
     if st is None:
         return summary_line(d) + "."
+    live_line = live.status_line(store, d, st)
+    if live_line:
+        return live_line
     job = {"turn": f"the round {st.round} {st.role} turn", "conclusion": "the conclusion",
            "signoff": "the sign-off"}[st.kind]
     if d.next_run_at > now:
@@ -90,10 +93,14 @@ def format_turn(n: int, t: Turn, limit: int = 6000) -> str:
 def open_debate(store: Store, s: Settings, *, title: str, brief: dict, documents: list[dict] | None,
                 invite: str | None, focus: str, max_rounds: int | None, mode: str, client: str | None,
                 caller_app: str | None, saved_contexts: list[str] | None = None,
-                notes: list[str] | None = None) -> str:
-    if mode and mode != "handoff":
-        return ("Only handoff mode is available for now: a fresh copy of each model debates from your brief. "
-                "Call open_debate again with mode 'handoff'.")
+                notes: list[str] | None = None, other_chat: str = "", other_chat_link: str = "",
+                notifier=None) -> str:
+    mode = mode or "handoff"
+    if mode not in ("live", "handoff"):
+        raise debates.DebateError("mode must be 'live' (this chat and one of your chats in the other app take "
+                                  "the turns) or 'handoff' (fresh copies debate in the background).")
+    if mode == "live" and caller_app not in ("claude", "gpt"):
+        raise debates.DebateError("Live debates work from Claude and ChatGPT for now. Use mode 'handoff'.")
     docs = [Document(str(x.get("name") or f"document-{i + 1}.txt"), str(x.get("content") or ""))
             for i, x in enumerate(documents or []) if str(x.get("content") or "").strip()]
     try:
@@ -103,12 +110,21 @@ def open_debate(store: Store, s: Settings, *, title: str, brief: dict, documents
     except (contexts.ContextError, vault.VaultError) as e:
         raise debates.DebateError(str(e)) from e
     docs = background + docs
-    origin = pick_origin(invite, caller_app)
+    origin = caller_app if mode == "live" else pick_origin(invite, caller_app)
     try:
-        d = debates.start_debate(store, s, title=title, brief=brief, origin=origin, mode="handoff",
-                                 client=client or None, focus=focus or "", documents=docs, max_rounds=max_rounds)
+        d = debates.start_debate(store, s, title=title, brief=brief, origin=origin, mode=mode,
+                                 client=client or None, focus=focus or "", documents=docs, max_rounds=max_rounds,
+                                 turn_interval=0 if mode == "live" else None)
     except BriefError as e:
         raise debates.DebateError(str(e)) from e
+    if mode == "live":
+        seats = live.open_seats(store, s, d, other_chat, other_chat_link, notifier)
+        vault.sync_debate(store, s, d.id)
+        extra = ""
+        if docs:
+            extra += "Both sides can also read: " + "; ".join(f'"{x.name}"' for x in docs) + ".\n\n"
+        return (f"Live debate {d.id} started: {d.title}. Up to {d.settings.max_rounds} round(s); it stops sooner "
+                f"if both sides agree.\n\n{extra}{seats}\n\nBoard page: {board_link(s, d.id)}")
     vault.sync_debate(store, s, d.id)
     me, them = DISPLAY[d.origin], DISPLAY[other(d.origin)]
     capped = (f" (you asked for {max_rounds}; this board allows at most {s.rounds_cap})"
