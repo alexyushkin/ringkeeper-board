@@ -38,17 +38,26 @@ def converged(turns: list[Turn]) -> bool:
     return a.author != b.author and all(t.agree and not t.open_issues for t in (a, b))
 
 
-def finished_debating(debate: Debate, turns: list[Turn]) -> bool:
-    return converged(turns) or len(debate_turns(turns)) >= 2 * debate.settings.max_rounds
+def out_of_time(debate: Debate, now: float | None) -> bool:
+    hours = debate.settings.time_limit_hours
+    return bool(hours and now is not None and now >= debate.created_at + hours * 3600)
 
 
-def stop_reason(debate: Debate, turns: list[Turn]) -> str:
+def finished_debating(debate: Debate, turns: list[Turn], now: float | None = None) -> bool:
+    return (converged(turns) or len(debate_turns(turns)) >= 2 * debate.settings.max_rounds
+            or (bool(debate_turns(turns)) and out_of_time(debate, now)))
+
+
+def stop_reason(debate: Debate, turns: list[Turn], now: float | None = None) -> str:
     if converged(turns):
         return "both sides agreed with no open issues"
+    if len(debate_turns(turns)) < 2 * debate.settings.max_rounds and out_of_time(debate, now):
+        return f"the {debate.settings.time_limit_hours:g}-hour time limit was reached"
     return f"the {debate.settings.max_rounds}-round limit was reached"
 
 
-def next_step(debate: Debate, turns: list[Turn], force_finalize: bool = False) -> Step | None:
+def next_step(debate: Debate, turns: list[Turn], force_finalize: bool = False,
+              now: float | None = None) -> Step | None:
     if debate.status in ("done", "failed", "paused"):
         return None
     ts = debate_turns(turns)
@@ -59,7 +68,7 @@ def next_step(debate: Debate, turns: list[Turn], force_finalize: bool = False) -
         return None
     if conclusion:
         return Step("signoff", other(conclusion.author), conclusion.round, "reviewer")
-    if force_finalize or debate.status == "finalizing" or finished_debating(debate, turns):
+    if force_finalize or debate.status == "finalizing" or finished_debating(debate, turns, now):
         # The model whose turn would be next writes the conclusion.
         writer = other(ts[-1].author) if ts else debate.origin
         last_round = ts[-1].round if ts else 1

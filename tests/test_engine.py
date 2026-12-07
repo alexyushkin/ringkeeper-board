@@ -69,3 +69,22 @@ def test_finalize_now_and_stopped_states():
     assert next_step(debate(status="finalizing"), ts) == Step("conclusion", "gpt", 1, "writer")
     for status in ("paused", "done", "failed"):
         assert next_step(debate(status=status), ts) is None
+
+
+def test_time_limit_moves_to_the_conclusion_after_the_current_turn():
+    from board.engine import stop_reason
+
+    d = debate(rounds=4)
+    d.created_at, d.settings.time_limit_hours = 1000.0, 2
+    ts = [turn("claude", 1, "proposer"), turn("gpt", 1, "critic")]
+    before, after = 1000.0 + 2 * 3600 - 1, 1000.0 + 2 * 3600
+    assert next_step(d, ts, now=before) == Step("turn", "gpt", 2, "proposer")
+    assert next_step(d, ts, now=after) == Step("conclusion", "claude", 1, "writer")
+    assert stop_reason(d, ts, after) == "the 2-hour time limit was reached"
+    assert next_step(d, ts) == Step("turn", "gpt", 2, "proposer")  # no clock: no time limit
+
+
+def test_time_limit_never_skips_the_first_turn():
+    d = debate()
+    d.created_at, d.settings.time_limit_hours = 0.0, 1
+    assert next_step(d, [], now=10 * 3600) == Step("turn", "claude", 1, "proposer")

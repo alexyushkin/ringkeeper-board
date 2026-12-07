@@ -19,7 +19,8 @@ def other(author: str) -> Author:
 
 @dataclass
 class DebateSettings:
-    max_rounds: int = 6
+    max_rounds: int = 3
+    time_limit_hours: float | None = None  # None = no time limit
     turn_interval: int = 15 * 60
     turn_timeout: int = 20 * 60
     claude_effort: str | None = None  # None = use the service default

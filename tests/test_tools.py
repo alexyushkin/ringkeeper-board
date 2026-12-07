@@ -104,3 +104,30 @@ def test_status_comment_and_list(env):
     assert "must be one of" in tools.list_debates(env.store, env.settings, "bogus")
     with pytest.raises(debates.DebateError):
         tools.get_status(env.store, env.settings, "nope")
+
+
+def test_rounds_are_capped_and_the_limits_are_explained(env):
+    env.settings.rounds_cap, env.settings.debate_hours = 4, 6
+    text = open_(env, max_rounds=9)
+    d = env.store.get_debate(only_id(env))
+    assert d.settings.max_rounds == 4 and d.settings.time_limit_hours == 6
+    assert "up to 4 round(s) (you asked for 9; this board allows at most 4)" in text
+    assert "moves to the conclusion after 6 hours" in text
+
+
+def test_default_rounds_come_from_the_board(env):
+    env.settings.max_rounds = 3
+    open_(env, max_rounds=None)
+    assert env.store.get_debate(only_id(env)).settings.max_rounds == 3
+
+
+def test_open_debate_description_says_how_to_choose_rounds(env):
+    import asyncio
+
+    from board.auth import BoardOAuth
+    from board.server import build_mcp
+
+    env.settings.rounds_cap, env.settings.max_rounds = 4, 3
+    mcp = build_mcp(env.store, env.settings, BoardOAuth(env.settings.db_path, env.settings.public_url))
+    tool = next(t for t in asyncio.run(mcp.list_tools()) if t.name == "open_debate")
+    assert "1 for a quick check" in tool.description and "allows at most 4" in tool.description

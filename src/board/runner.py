@@ -117,7 +117,7 @@ class Runner:
     def _step(self, debate_id: str) -> StepOutcome:
         d = self.store.get_debate(debate_id)
         turns = self.store.turns(debate_id)
-        st = next_step(d, turns)
+        st = next_step(d, turns, now=self.clock())
         if st is None:
             return StepOutcome("idle", "")
         if d.status == "open":
@@ -200,10 +200,10 @@ class Runner:
             self.store.update_debate(d.id, next_run_at=now, **common)
             return StepOutcome("stored", f"{name} wrote the conclusion.")
         turns = self.store.turns(d.id)
-        if finished_debating(d, turns):
+        if finished_debating(d, turns, now):
             self.store.update_debate(d.id, status="finalizing", next_run_at=now, **common)
             return StepOutcome("stored", f"Round {st.round}: {name} ({st.role}) posted. Debate over: "
-                                         f"{stop_reason(d, turns)}.")
+                                         f"{stop_reason(d, turns, now)}.")
         self.store.update_debate(d.id, next_run_at=now + d.settings.turn_interval, **common)
         agree = "agrees" if parsed.agree else "does not agree yet"
         issues = f", {len(parsed.open_issues)} open issue(s)" if parsed.open_issues else ""

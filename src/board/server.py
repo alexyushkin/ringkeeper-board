@@ -31,7 +31,9 @@ COOKIE = "board_session"
 INSTRUCTIONS = (
     "Ringkeeper Board lets Claude and ChatGPT debate a problem and agree on one conclusion. When the user asks "
     "to bring in the other model, get a second opinion from it, or have the two models argue something out, "
-    "call open_debate with a thorough brief from this conversation. Then use follow_debate to show the debate "
+    "call open_debate with a thorough brief from this conversation. Set max_rounds to fit the question (a status "
+    "check needs 1, a hard decision more); a debate should settle things in hours, not days. Then use "
+    "follow_debate to show the debate "
     "as it happens, and get_conclusion for the result.\n\n"
     "Chats can share context across the two apps. When the user asks to save this chat, project or discussion "
     "to the board, or to share it with the other model, call save_context with a thorough summary written for "
@@ -106,7 +108,19 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth) -> MCPServer:
             revocation_options=RevocationOptions(enabled=True)),
     )
 
-    @mcp.tool(annotations=WRITE)
+    open_debate_help = (
+        "Start a debate between Claude and ChatGPT about the problem in this chat, so the other model can "
+        "challenge the answer and the two agree on one conclusion. Write a thorough brief: the other model sees "
+        "only the brief, documents, saved contexts and notes.\n\n"
+        "Choose max_rounds by how much there is to settle (each round is one proposal and one critique): 1 for a "
+        "quick check or status question, 2 for a narrow question, 3 for a normal decision, "
+        f"{s.rounds_cap} for a hard decision with many moving parts. Default {s.max_rounds}; this board allows at "
+        f"most {s.rounds_cap}. The debate stops sooner when both sides agree"
+        + (f", and moves to the conclusion after {s.debate_hours:g} hours whatever happens." if s.debate_hours
+           else ".")
+    )
+
+    @mcp.tool(annotations=WRITE, description=open_debate_help)
     def open_debate(
         title: Annotated[str, Field(description="A short title for the debate.")],
         brief: BriefIn,
@@ -115,7 +129,9 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth) -> MCPServer:
         invite: Annotated[Literal["chatgpt", "claude"] | None, Field(
             description="The model to bring in. Leave empty to bring in the other one.")] = None,
         focus: Annotated[str, Field(description="Optional: what to concentrate on.")] = "",
-        max_rounds: Annotated[int, Field(ge=1, le=10, description="Most rounds before a conclusion. Default 6.")] = 6,
+        max_rounds: Annotated[int | None, Field(ge=1, le=10, description=(
+            "Most rounds before the conclusion; see the tool description for how to choose. Leave empty for "
+            "the board's default."))] = None,
         mode: Annotated[Literal["handoff"], Field(
             description="handoff: a fresh copy of each model debates from the brief.")] = "handoff",
         client: Annotated[str | None, Field(
@@ -128,9 +144,6 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth) -> MCPServer:
                         "At most 5.")] = None,
         ctx: Context | None = None,
     ) -> str:
-        """Start a debate between Claude and ChatGPT about the problem in this chat, so the other model can
-        challenge the answer and the two agree on one conclusion. Write a thorough brief: the other model sees
-        only the brief, documents and saved contexts. The debate runs in the background for minutes to hours."""
         return _run_tool(tools.open_debate, store, s, title=title, brief=brief.model_dump(),
                          documents=[d.model_dump() for d in documents or []], invite=invite, focus=focus,
                          max_rounds=max_rounds, mode=mode, client=client, caller_app=_caller_app(ctx),

@@ -26,14 +26,14 @@ def start_debate(store: Store, settings: Settings, *, title: str, brief: Brief |
         raise DebateError("The debate needs a short title.")
     b = brief if isinstance(brief, Brief) else Brief.from_dict(brief)
     validate(b)
-    rounds = max_rounds or settings.max_rounds
+    rounds = min(max_rounds or settings.max_rounds, settings.rounds_cap)
     if not 1 <= rounds <= 20:
         raise DebateError("max rounds must be between 1 and 20.")
     debate = Debate(
         id=new_id(), title=title.strip(), status="open", origin=origin, mode=mode, brief=b.to_dict(),
         focus=focus.strip(), client=(client or None),
         settings=DebateSettings(
-            max_rounds=rounds,
+            max_rounds=rounds, time_limit_hours=settings.debate_hours or None,
             turn_interval=settings.turn_interval if turn_interval is None else turn_interval,
             turn_timeout=turn_timeout or settings.turn_timeout,
             claude_effort=claude_effort, codex_effort=codex_effort),

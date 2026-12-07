@@ -61,7 +61,7 @@ def now_line(store: Store, d: Debate, turns: list[Turn], now: float) -> str:
     """One sentence on what is happening right now."""
     if d.status in ("done", "failed", "paused"):
         return summary_line(d) + "."
-    st = next_step(d, turns)
+    st = next_step(d, turns, now=now)
     if st is None:
         return summary_line(d) + "."
     job = {"turn": f"the round {st.round} {st.role} turn", "conclusion": "the conclusion",
@@ -111,6 +111,10 @@ def open_debate(store: Store, s: Settings, *, title: str, brief: dict, documents
         raise debates.DebateError(str(e)) from e
     vault.sync_debate(store, s, d.id)
     me, them = DISPLAY[d.origin], DISPLAY[other(d.origin)]
+    capped = (f" (you asked for {max_rounds}; this board allows at most {s.rounds_cap})"
+              if max_rounds and max_rounds > d.settings.max_rounds else "")
+    hours = d.settings.time_limit_hours
+    limit = f", and moves to the conclusion after {hours:g} hours whatever happens" if hours else ""
     used = ""
     if background:
         used = ("Both sides read this as background: "
@@ -120,9 +124,9 @@ def open_debate(store: Store, s: Settings, *, title: str, brief: dict, documents
     return (
         f"Debate {d.id} started: {d.title}.\n\n{used}"
         f"{me} (a fresh copy working from your brief) proposes first, then {them} criticizes; roles swap each "
-        f"round, for up to {d.settings.max_rounds} rounds, then one side writes the conclusion and the other "
-        f"signs off or dissents. Each turn takes about 5 to 20 minutes, and a model may wait for its usage "
-        f"limit to reset, so the whole debate can take a few hours.\n\n"
+        f"round, for up to {d.settings.max_rounds} round(s){capped}, then one side writes the conclusion and the "
+        f"other signs off or dissents. It stops sooner if both sides agree{limit}. Each turn takes about 5 to 20 "
+        f"minutes, and a model may wait for its usage limit to reset.\n\n"
         f"To watch it here, call follow_debate with debate_id \"{d.id}\"; each call waits up to "
         f"{s.follow_wait} seconds for the next turn. For the result, call get_conclusion with debate_id "
         f"\"{d.id}\". Board page: {board_link(s, d.id)}"

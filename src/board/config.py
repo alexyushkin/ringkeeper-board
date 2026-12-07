@@ -30,7 +30,9 @@ class Settings:
     data_dir: Path = field(default_factory=lambda: Path("data"))
 
     # Debate defaults (each debate can override).
-    max_rounds: int = 6
+    max_rounds: int = 3  # default when the chat doesn't say
+    rounds_cap: int = 4  # the most rounds any debate may have
+    debate_hours: float = 6  # after this long a debate moves to its conclusion, whatever happens
     turn_interval: int = 15 * 60  # seconds between turns
     turn_timeout: int = 20 * 60  # seconds a single CLI run may take
     failure_retry_delay: int = 5 * 60
@@ -98,7 +100,9 @@ class Settings:
         codex_home = os.environ.get("CODEX_HOME")
         return cls(
             data_dir=Path(os.environ.get("BOARD_DATA_DIR", "data")),
-            max_rounds=_int("BOARD_MAX_ROUNDS", 6),
+            max_rounds=_int("BOARD_MAX_ROUNDS", 3),
+            rounds_cap=_int("BOARD_ROUNDS_CAP", 4),
+            debate_hours=float(os.environ.get("BOARD_DEBATE_HOURS", "").strip() or 6),
             turn_interval=_int("BOARD_TURN_INTERVAL", 15 * 60),
             turn_timeout=_int("BOARD_TURN_TIMEOUT", 20 * 60),
             claude_bin=os.environ.get("BOARD_CLAUDE_BIN", "claude"),

@@ -49,7 +49,7 @@ It is one part of the Ringkeeper ecosystem, with its own repo but sharing the sa
 
 Keep tool names and descriptions plain, since the chat models choose when to call them.
 
-- `open_debate(title, brief, documents, invite, focus, max_rounds, mode, client)`: brief is a required object with summary, goal, decisions so far, open questions, constraints. Reject thin briefs with a message that says exactly what is missing, so the calling chat can fix and retry. Returns the debate id and the board URL.
+- `open_debate(title, brief, documents, invite, focus, max_rounds, mode, client)`: brief is a required object with summary, goal, decisions so far, open questions, constraints. Reject thin briefs with a message that says exactly what is missing, so the calling chat can fix and retry. Returns the debate id and the board URL. Length limits (added Dec 7 so debates settle in hours, not days): the tool description tells the chat to pick max_rounds by scope (1 for a status check, 2 narrow, 3 normal, 4 hard); the default is 3 (`BOARD_MAX_ROUNDS`), a request above `BOARD_ROUNDS_CAP` (4) is capped and the reply says so, and after `BOARD_DEBATE_HOURS` (6) the debate moves to its conclusion once the current turn ends.
 - `get_status(debate_id)`: round, whose turn, latest turn summary, open issues.
 - `get_conclusion(debate_id)`: final conclusion, sign-off or dissent, link to the full transcript. If not done yet, say so and give the status.
 - `add_comment(debate_id, text)`: user input mid-debate.
