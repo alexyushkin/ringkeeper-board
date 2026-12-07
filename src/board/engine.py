@@ -97,18 +97,54 @@ def next_step(debate: Debate, turns: list[Turn], force_finalize: bool = False,
 
 
 # --- task mode: the lead chat assigns and reviews, the worker chat does the work ------------------
+#
+# task -> result -> review. A result may list actions that need the user's approval (spend, outreach,
+# production changes). The lead reviews first; only when it ACCEPTS such a result does the session wait for
+# the user. Approved: the worker does those actions and reports again. Declined: the lead decides what next.
 
-def task_count(turns: list[Turn]) -> int:
-    """Tasks assigned so far: the first task, plus each review that accepted and assigned a next one."""
-    return sum(1 for t in turns if t.kind == "task" or
-               (t.kind == "review" and t.sections.get("Verdict") == "accept" and t.sections.get("Task")))
+def _result_before(turns: list[Turn], i: int) -> int | None:
+    for j in range(i - 1, -1, -1):
+        if turns[j].kind == "result":
+            return j
+        if turns[j].kind == "task":
+            return None
+    return None
+
+
+def approval_state(debate: Debate, turns: list[Turn], i: int) -> str:
+    """For the accepting review at index i: none (nothing to approve), pending, approved, declined, or after
+    (the lead's next review once the user declined)."""
+    r = _result_before(turns, i)
+    if r is None or not turns[r].open_issues:
+        return "none"
+    st = debate.settings
+    if st.approval_turn == r and st.approval:
+        return st.approval if i < st.approval_decided_at else "after"
+    return "pending"
+
+
+def _is_accept(t: Turn) -> bool:
+    return t.kind == "review" and t.sections.get("Verdict") == "accept"
+
+
+def task_count(turns: list[Turn], debate: Debate | None = None) -> int:
+    """Tasks assigned so far: the first task, plus each accepting review that assigned a next one (a next task
+    in a review that sent actions to the user for approval doesn't count)."""
+    n = 0
+    for i, t in enumerate(turns):
+        if t.kind == "task":
+            n += 1
+        elif _is_accept(t) and t.sections.get("Task"):
+            if debate is None or approval_state(debate, turns, i) in ("none", "after"):
+                n += 1
+    return n
 
 
 def revisions(turns: list[Turn]) -> int:
     """How many times the current task has been sent back."""
     n = 0
     for t in reversed(turns):
-        if t.kind == "task" or (t.kind == "review" and t.sections.get("Verdict") == "accept"):
+        if t.kind == "task" or _is_accept(t):
             break
         if t.kind == "review" and t.sections.get("Verdict") == "revise":
             n += 1
@@ -116,36 +152,37 @@ def revisions(turns: list[Turn]) -> int:
 
 
 def waiting_for_approval(debate: Debate, turns: list[Turn]) -> Turn | None:
-    """The worker's latest result, if it lists actions the user hasn't approved or declined yet."""
-    fresh = current(debate, turns)
-    if not fresh or fresh[-1].kind != "result" or not fresh[-1].open_issues:
+    """The worker's result whose actions the lead accepted and the user hasn't decided on yet."""
+    if len(turns) <= debate.settings.restart_at_turn or not _is_accept(turns[-1]):
         return None
-    if debate.settings.approval_turn == len(turns) - 1 and debate.settings.approval:
+    if approval_state(debate, turns, len(turns) - 1) != "pending":
         return None
-    return fresh[-1]
+    return turns[_result_before(turns, len(turns) - 1)]
 
 
 def task_step(debate: Debate, turns: list[Turn]) -> Step | None:
     lead, worker = debate.origin, other(debate.origin)
     fresh = current(debate, turns)
-    n = task_count(fresh)
+    n = task_count(turns, debate) - task_count(turns[:debate.settings.restart_at_turn], debate)
     if not fresh:
         return Step("task", lead, 1, "lead")
-    last = fresh[-1]
+    last = turns[-1]
     if last.kind == "task":
         return Step("result", worker, n, "worker")
     if last.kind == "result":
-        if last.open_issues:
-            decided = debate.settings.approval_turn == len(turns) - 1 and debate.settings.approval
-            if not decided:
-                return None  # the user approves or declines on the board page
-            if debate.settings.approval == "approved":
-                return Step("result", worker, n, "worker")  # go ahead with the approved actions
-        return Step("review", lead, n, "lead")
+        return Step("review", lead, n, "lead")  # the lead always reviews first
     if last.kind == "review":
         verdict = last.sections.get("Verdict")
         if verdict == "revise":
             return Step("result", worker, n, "worker")
-        if verdict == "accept" and last.sections.get("Task") and n <= debate.settings.max_rounds:
-            return Step("result", worker, n, "worker")
+        if verdict == "accept":
+            state = approval_state(debate, turns, len(turns) - 1)
+            if state == "pending":
+                return None  # the user approves or declines on the board page
+            if state == "approved":
+                return Step("result", worker, n, "worker")  # do the approved actions and report
+            if state == "declined":
+                return Step("review", lead, n, "lead")  # the lead decides what next
+            if last.sections.get("Task") and n <= debate.settings.max_rounds:
+                return Step("result", worker, n, "worker")
     return None

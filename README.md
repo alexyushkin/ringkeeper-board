@@ -26,7 +26,7 @@ Neither app lets the board type into a chat, so a chat that stops (its reply end
 
 Say "have Claude do this and check the result" (or the other way round). Your chat leads: it writes a task with acceptance criteria, your chat in the other app (brought in the same way, with "join the board debate") does the work with its own files and tools, and the lead reviews the result: accept and assign the next task, send it back (at most twice), or stop. Up to 5 tasks per session by default (at most 10), without reconnecting the chats.
 
-Anything that would spend money, contact anyone outside, or change production systems is listed under "Needs approval" and waits for you: your phone gets an alert and the board page shows Approve and Decline. Only you can approve; the lead chat can't. In task mode no fresh copy ever stands in, since a copy can't do your real work; a quiet chat just gets you a reminder.
+Anything that would spend money, contact anyone outside, or change production systems is listed under "Needs approval". The lead reviews the result first; only if it accepts does the session wait for you: your phone gets an alert and the board page shows Approve and Decline, with the lead's assessment. Approved: the worker does those actions and reports back. Declined: the lead decides what's next. Only you can approve; the lead chat can't. In task mode no fresh copy ever stands in, since a copy can't do your real work; a quiet chat just gets you a reminder.
 
 ### Share a chat with the other app
 

@@ -23,8 +23,9 @@ class DebateSettings:
     time_limit_hours: float | None = None  # None = no time limit
     restart_at_turn: int = 0  # set when the debate is extended: only later turns decide what happens next
     restarted_at: float | None = None  # when it was extended; the time limit counts from here
-    approval_turn: int = -1  # task mode: the result turn the user last approved or declined
+    approval_turn: int = -1  # task mode: index of the result whose actions the user last decided on
     approval: str = ""  # approved | declined
+    approval_decided_at: int = -1  # task mode: how many turns there were when the user decided
     turn_interval: int = 15 * 60
     turn_timeout: int = 20 * 60
     claude_effort: str | None = None  # None = use the service default

@@ -113,6 +113,16 @@ def thread_fragment(transcript_md: str, status_line: str) -> str:
     return f'<p class="pill">{html.escape(status_line)}</p><div class="thread">{body}</div>'
 
 
+def review_note(turns) -> str:
+    """The lead's assessment, shown with an approval request."""
+    last = turns[-1] if turns else None
+    if last is None or last.kind != "review":
+        return ""
+    who = {"claude": "Claude", "gpt": "ChatGPT"}.get(last.author, last.author)
+    notes = html.escape(" ".join(last.sections.get("Notes", "").split()))
+    return f'<p class="muted">Your {who} chat reviewed the result and accepted it: {notes}</p>'
+
+
 def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4, turns=None) -> str:
     from board.engine import waiting_for_approval
 
@@ -123,7 +133,7 @@ def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4, tu
         items = "".join(f"<li>{html.escape(x)}</li>" for x in pending.open_issues)
         controls += f"""<div class="card"><strong>Your approval is needed</strong>
 <p>Your {html.escape({'claude': 'Claude', 'gpt': 'ChatGPT'}.get(pending.author, pending.author))} chat wants to:</p>
-<ul>{items}</ul><form method="post" action="/d/{d.id}/approve"><label>Note (optional)
+<ul>{items}</ul>{review_note(turns)}<form method="post" action="/d/{d.id}/approve"><label>Note (optional)
 <textarea name="text"></textarea></label><div class="row"><button>Approve</button>
 <button class="secondary" formaction="/d/{d.id}/decline">Decline</button></div></form>
 <p class="muted">Only you can approve these. The other chat cannot.</p></div>"""

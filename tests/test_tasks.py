@@ -65,34 +65,54 @@ def test_lead_assigns_worker_reports_lead_reviews_and_assigns_the_next_task(env)
     assert env.calls() == []  # no fresh copies in task mode
 
 
-def test_risky_steps_wait_for_the_user_and_only_the_user_can_approve(env):
+def test_the_lead_reviews_first_then_only_accepted_risky_steps_go_to_the_user(env):
     d = start(env)
     post(env, "gpt", d, TASK)
     out = post(env, "claude", d, result(approval="Send the 12 drafts through WarmySender"))
-    assert "need the user's approval" in out
+    assert "The lead reviews it first" in out and env.store.get_debate(d.id).status == "running"
+    check = wait(env, "gpt", d)
+    assert "34 firms" in check and "If you accept, the board asks the user" in check
+    out = post(env, "gpt", d, review(notes="Drafts meet the criteria; sending is the user's call."))
+    assert "the board asked the user" in out
     e = env.store.get_debate(d.id)
     assert e.status == "paused" and "Waiting for your approval: Send the 12 drafts" in e.wait_reason
-    assert env.notifier.sent[-1][0] == "Approval needed: Garage queue"
+    subject, body = env.notifier.sent[-1]
+    assert subject == "Approval needed: Garage queue" and "ChatGPT chat accepted the result" in body
+    assert "sending is the user's call" in body
     assert "approves or declines on the board page" in wait(env, "gpt", d)  # keeps waiting, doesn't stop
-    assert "Nothing was posted" in post(env, "gpt", d, review())
+    assert "Nothing was posted" in post(env, "claude", d, result())
     page = web.thread_page(e, "", "", 4, env.store.turns(d.id))
     assert "Your approval is needed" in page and "Send the 12 drafts" in page and "/approve" in page
+    assert "reviewed the result and accepted it: Drafts meet the criteria" in page
     tasks.decide(env.store, d.id, approve=True, note="Only the first 5.")
     assert env.store.get_debate(d.id).status == "running"
     go = wait(env, "claude", d)
-    assert "The user APPROVED these actions" in go and "Only the first 5." in go
+    assert "the user APPROVED these actions" in go and "Only the first 5." in go
     post(env, "claude", d, result())
     assert "result for task 1" in wait(env, "gpt", d)
     with pytest.raises(debates.DebateError, match="Nothing in this session"):
         tasks.decide(env.store, d.id, approve=True)
 
 
-def test_a_declined_step_goes_back_to_the_lead(env):
+def test_a_send_back_never_reaches_the_user(env):
     d = start(env)
     post(env, "gpt", d, TASK)
     post(env, "claude", d, result(approval="Spend $3 on validation"))
+    post(env, "gpt", d, review("revise", "Don't plan any spend yet; drop that step."))
+    assert env.store.get_debate(d.id).status == "running" and "Approval needed" not in env.notifier.sent[-1][0]
+    assert "Change exactly this" in wait(env, "claude", d)
+
+
+def test_a_declined_step_goes_back_to_the_lead_who_decides_next(env):
+    d = start(env)
+    post(env, "gpt", d, TASK)
+    post(env, "claude", d, result(approval="Spend $3 on validation"))
+    post(env, "gpt", d, review())
     tasks.decide(env.store, d.id, approve=False)
-    assert "The user DECLINED" in wait(env, "gpt", d)
+    nxt = wait(env, "gpt", d)
+    assert "The user DECLINED the actions you accepted" in nxt and "Spend $3" in nxt
+    post(env, "gpt", d, review(next_task=NEXT))
+    assert "Task 2 from the ChatGPT chat" in wait(env, "claude", d)
 
 
 def test_a_task_can_be_sent_back_twice_then_must_be_accepted_or_stopped(env):

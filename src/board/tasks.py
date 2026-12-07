@@ -10,7 +10,7 @@ It runs on the live-debate machinery (seats, join_debate, wait_for_turn, post_tu
 from __future__ import annotations
 
 from board.config import Settings
-from board.engine import Step, revisions, task_count, waiting_for_approval
+from board.engine import Step, approval_state, revisions, task_count, waiting_for_approval
 from board.models import DISPLAY, Debate, Turn, other
 from board.store import Store
 from board.turnfmt import (REVIEW_SECTIONS, TASK_SECTIONS, FormatError, parse_result, parse_review, parse_task,
@@ -91,7 +91,7 @@ def current_task(turns: list[Turn]) -> str:
 
 def task_text(store: Store, d: Debate, st: Step, turns: list[Turn], me: str) -> str:
     them = DISPLAY[other(me)]
-    n = task_count(turns)
+    n = task_count(turns, d)
     parts = []
     notes = [c for c in store.comments(d.id) if c.used_in_turn is None]
     if notes:
@@ -106,26 +106,36 @@ def task_text(store: Store, d: Debate, st: Step, turns: list[Turn], me: str) -> 
         if last.kind == "review" and last.sections.get("Verdict") == "revise":
             parts.append(f"The {them} chat sent your result back. Change exactly this:\n\n"
                          f"{last.sections.get('Notes', '')}")
-        if (last.kind == "result" and d.settings.approval == "approved"
-                and d.settings.approval_turn == len(turns) - 1):
-            parts.append("The user APPROVED these actions on the board page. Do them now, then report:\n"
-                         + "\n".join(f"- {x}" for x in last.open_issues))
+        if last.kind == "review" and approval_state(d, turns, len(turns) - 1) == "approved":
+            res = turns[d.settings.approval_turn]
+            parts.append(f"The {them} chat accepted your result and the user APPROVED these actions on the "
+                         "board page. Do them now, then report what you did:\n"
+                         + "\n".join(f"- {x}" for x in res.open_issues))
         parts.append("Do the work now in this chat, with your own tools and access. Never spend money, contact "
                      "anyone outside, or change production systems unless the user approved it on the board; "
-                     "list such steps under Needs approval instead.\n\nReport in exactly this format:\n\n"
+                     "list such steps under Needs approval instead. The lead reviews your result first, then the "
+                     "board asks the user about anything the lead accepts.\n\nReport in exactly this format:\n\n"
                      f"```markdown\n{RESULT_FORMAT}```")
     else:  # review
-        result = turns[-1]
-        declined = (d.settings.approval == "declined" and d.settings.approval_turn == len(turns) - 1)
-        parts.append(f"The {them} chat's result for task {n}:\n\n{result.content.strip()}")
-        if declined:
-            parts.append("The user DECLINED the actions it asked approval for. Take that into account.")
+        result = next(t for t in reversed(turns) if t.kind == "result")
         left = d.settings.max_rounds - n
-        rev_left = MAX_REVISIONS - revisions(turns)
-        parts.append(f"Check it against the task's acceptance criteria:\n\n{current_task(turns)}\n\n"
-                     f"Then accept (and, if more work toward the goal is worth doing, assign the next task; "
-                     f"{left} more task(s) allowed), revise ({rev_left} send-back(s) left for this task), or "
-                     f"stop.\n\n```markdown\n{REVIEW_FORMAT}```")
+        if turns[-1].kind == "review":  # the user declined what the lead had accepted
+            parts.append("The user DECLINED the actions you accepted:\n"
+                         + "\n".join(f"- {x}" for x in result.open_issues)
+                         + f"\n\nDecide what is next: accept with the next task toward the goal ({left} more "
+                           f"task(s) allowed) or stop.\n\n```markdown\n{REVIEW_FORMAT}```")
+        else:
+            rev_left = MAX_REVISIONS - revisions(turns)
+            parts.append(f"The {them} chat's result for task {n}:\n\n{result.content.strip()}")
+            ask = ""
+            if result.open_issues:
+                ask = ("\n\nIt lists actions that need the user's approval. If you accept, the board asks the "
+                       "user about exactly those; leave out a next task in that review (you can assign it once "
+                       "the user has decided). Revise or stop if they shouldn't be asked.")
+            parts.append(f"Check it against the task's acceptance criteria:\n\n{current_task(turns)}\n\n"
+                         f"Then accept (and, if more work toward the goal is worth doing, assign the next task; "
+                         f"{left} more task(s) allowed), revise ({rev_left} send-back(s) left for this task), or "
+                         f"stop.{ask}\n\n```markdown\n{REVIEW_FORMAT}```")
     parts.append(f"Then call post_turn with debate_id \"{d.id}\" and the full text. Do not stop to ask the user "
                  f"first.")
     return "\n\n".join(parts)
@@ -144,24 +154,30 @@ def after_post(store: Store, s: Settings, notifier, d: Debate, turn: Turn) -> st
 
     turns = store.turns(d.id)
     link = f"{s.public_url}/d/{d.id}"
-    if turn.kind == "result" and turn.open_issues:
-        store.update_debate(d.id, status="paused",
-                            wait_reason="Waiting for your approval: " + "; ".join(turn.open_issues)[:400])
-        _send(notifier, f"Approval needed: {d.title}",
-              f"Your {DISPLAY[turn.author]} chat wants to: " + "; ".join(turn.open_issues)[:900]
-              + "\n\nApprove or decline on the board page.", link, urgent=True)
-        return ("Posted. It lists actions that need the user's approval, so the board asked the user. Call "
-                "wait_for_turn again; it continues once they approve or decline.")
     d = store.get_debate(d.id)
+    pending = waiting_for_approval(d, turns)
+    if pending is not None:
+        notes = " ".join(turn.sections.get("Notes", "").split())[:400]
+        store.update_debate(d.id, status="paused",
+                            wait_reason="Waiting for your approval: " + "; ".join(pending.open_issues)[:400])
+        _send(notifier, f"Approval needed: {d.title}",
+              f"Your {DISPLAY[turn.author]} chat accepted the result. Your {DISPLAY[pending.author]} chat wants to: "
+              + "; ".join(pending.open_issues)[:800] + (f"\n\nReview: {notes}" if notes else "")
+              + "\n\nApprove or decline on the board page.", link, urgent=True)
+        return ("Posted. You accepted a result that lists actions needing the user's approval, so the board asked "
+                "the user. Call wait_for_turn again; it continues once they approve or decline.")
+    if turn.kind == "result" and turn.open_issues:
+        return ("Posted. The lead reviews it first; the user is asked only about actions the lead accepts. Call "
+                "wait_for_turn again.")
     if next_step(d, turns) is None:
         store.update_debate(d.id, status="done", wait_reason="")
-        _send(notifier, f"Tasks done: {d.title}", summary(turns), link)
-        return "Posted. The collaboration is finished.\n\n" + summary(turns)
+        _send(notifier, f"Tasks done: {d.title}", summary(turns, d), link)
+        return "Posted. The collaboration is finished.\n\n" + summary(turns, d)
     return "Posted. Now call wait_for_turn again."
 
 
-def summary(turns: list[Turn]) -> str:
-    n = task_count(turns)
+def summary(turns: list[Turn], debate: Debate | None = None) -> str:
+    n = task_count(turns, debate)
     accepted = sum(1 for t in turns if t.kind == "review" and t.sections.get("Verdict") == "accept")
     last = next((t for t in reversed(turns) if t.kind == "review"), None)
     end = {"accept": "the lead accepted the last result", "stop": "the lead stopped",
@@ -171,7 +187,7 @@ def summary(turns: list[Turn]) -> str:
 
 
 def over_text(store: Store, d: Debate) -> str:
-    return (f"The collaboration is over: {summary(store.turns(d.id))}\n\nStop calling wait_for_turn. Tell the user "
+    return (f"The collaboration is over: {summary(store.turns(d.id), d)}\n\nStop calling wait_for_turn. Tell the user "
             f"what was done and what is left, in a few sentences.")
 
 
@@ -189,8 +205,9 @@ def decide(store: Store, debate_id: str, approve: bool, note: str = "") -> None:
     pending = waiting_for_approval(d, turns) if d and d.mode == "tasks" else None
     if pending is None:
         raise DebateError("Nothing in this session is waiting for your approval.")
-    d.settings.approval_turn = len(turns) - 1
+    d.settings.approval_turn = turns.index(pending)
     d.settings.approval = "approved" if approve else "declined"
+    d.settings.approval_decided_at = len(turns)
     store.update_debate(debate_id, settings=d.settings, status="running", wait_reason="")
     word = "approved" if approve else "declined"
     store.add_comment(debate_id, f"The user {word}: " + "; ".join(pending.open_issues)
