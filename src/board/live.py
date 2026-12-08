@@ -89,7 +89,7 @@ def open_seats(store: Store, s: Settings, d: Debate, other_chat: str = "", other
     target = f" ({other_chat.strip()})" if other_chat.strip() else ""
     if notifier is not None:
         body = f"Open your {DISPLAY[them]} chat{target} and say: join the board debate {d.id}."
-        if d.mode == "live":
+        if d.mode == "live" and not s.live_only:
             body += (f" If it doesn't join within {s.live_wait // 60} minutes, a fresh {DISPLAY[them]} copy "
                      f"takes that side.")
         try:
@@ -101,10 +101,11 @@ def open_seats(store: Store, s: Settings, d: Debate, other_chat: str = "", other
                 f"the results.\n\nTell the user: open your {DISPLAY[them]} chat{target}, the one that should do the "
                 f"work, and say \"join the board debate {d.id}\".\n\n{tasks.TASK_RULES}\n"
                 f"Now call wait_for_turn with debate_id \"{d.id}\" and write the first task.")
+    fallback = ("" if s.live_only else f" If it doesn't join within {s.live_wait // 60} minutes, a fresh "
+                f"{DISPLAY[them]} copy takes that side, working from the brief.")
     return (f"This chat holds the {DISPLAY[me]} side of live debate {d.id} and proposes first.\n\n"
             f"Tell the user: open your {DISPLAY[them]} chat{target}, the one whose context should be used, and "
-            f"say \"join the board debate {d.id}\". If it doesn't join within {s.live_wait // 60} minutes, a "
-            f"fresh {DISPLAY[them]} copy takes that side, working from the brief.\n\n{LIVE_RULES}\n"
+            f"say \"join the board debate {d.id}\".{fallback}\n\n{LIVE_RULES}\n"
             f"Now call wait_for_turn with debate_id \"{d.id}\": it is your turn first.")
 
 
@@ -329,12 +330,13 @@ def check(store: Store, s: Settings, notifier, debate_id: str, now: float | None
     if st is None:
         return False
     seat = store.seats(d.id).get(st.author) or Seat(d.id, st.author)
-    if seat.stand_in and d.mode == "live":
+    stand_ins = d.mode == "live" and not s.live_only  # never for a task worker, nor on a live-only board
+    if seat.stand_in and stand_ins:
         return True
     ready = _turn_ready_at(d, turns)
     seen = seat.last_seen or 0.0
     silent = now - max(seen, ready)
-    if silent >= s.live_wait and d.mode == "live":
+    if silent >= s.live_wait and stand_ins:
         store.set_seat(d.id, st.author, stand_in=True)
         app = DISPLAY[st.author]
         _notify(notifier, f"Fresh {app} copy standing in: {d.title}",
@@ -347,8 +349,9 @@ def check(store: Store, s: Settings, notifier, debate_id: str, now: float | None
         app = DISPLAY[st.author]
         _notify(notifier, f"Your {app} chat stopped: {d.title}",
                 f"It's your {app} chat's turn, but it stopped checking the board. Open it and say: continue the "
-                f"board debate {d.id}. Otherwise a fresh {app} copy takes over in "
-                f"{max(1, int((s.live_wait - silent) // 60))} minutes.", s, d.id, link=seat.link or None)
+                f"board debate {d.id}."
+                + (f" Otherwise a fresh {app} copy takes over in {max(1, int((s.live_wait - silent) // 60))} "
+                   "minutes." if stand_ins else ""), s, d.id, link=seat.link or None)
     return False
 
 

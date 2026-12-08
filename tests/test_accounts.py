@@ -134,7 +134,9 @@ def test_tokens_and_cookies_carry_the_user(tmp_path):
     assert user_of(token("someone")) is None and user_of(None) is None
     sessions = Sessions(tmp_path / "session.key")
     assert sessions.user(sessions.make(7)) == 7 and sessions.user(sessions.make()) == OWNER_ID
-    assert sessions.user(sessions.make(7)[:-1] + "0") is None and sessions.user("junk") is None
+    good = sessions.make(7)
+    forged = good[:-1] + ("0" if good[-1] != "0" else "1")  # always a different signature
+    assert sessions.user(forged) is None and sessions.user("junk") is None
 
 
 def sign_in_as(base: str, store: Store, user_id: int) -> str:

@@ -64,6 +64,9 @@ class Settings:
     relay_port: int = 8799
 
     # The board's own web page and MCP endpoint.
+    # Live-only: only the user's own chats take turns (live debates and task sessions). No model logins, no
+    # fresh copies in the background or standing in for a quiet chat. The desktop app runs this way.
+    live_only: bool = False
     public_url: str = "http://localhost:8780"  # what Claude and ChatGPT connect to (the HTTPS tunnel URL)
     password: str = ""  # one password for the web page and for connecting the chat apps
     host: str = "0.0.0.0"
@@ -123,6 +126,7 @@ class Settings:
             client_projects=_map("BOARD_CLIENT_PROJECTS"),
             relay_host=os.environ.get("BOARD_RELAY_HOST", "127.0.0.1"),
             relay_port=_int("BOARD_RELAY_PORT", 8799),
+            live_only=os.environ.get("BOARD_LIVE_ONLY", "").strip().lower() in ("1", "true", "yes", "on"),
             public_url=os.environ.get("BOARD_PUBLIC_URL", "http://localhost:8780").rstrip("/"),
             password=os.environ.get("BOARD_PASSWORD", ""),
             host=os.environ.get("BOARD_HOST", "0.0.0.0"),

@@ -15,7 +15,16 @@ dependencies = [
 [project.scripts]
 board = "board.cli:main"
 
+[project.optional-dependencies]
+desktop = [
+    "pillow>=10",
+    "pystray>=0.19",
+]
+
 [dependency-groups]
+build = [
+    "pyinstaller>=6.10",
+]
 dev = [
     "pytest>=8",
 ]

@@ -59,7 +59,21 @@ Part of the Ringkeeper family, alongside [Ringkeeper](https://github.com/alexyus
 
 ## Install
 
-Coming soon.
+### Windows desktop app (easiest)
+
+For people who use the Claude and ChatGPT desktop apps. One program, no Docker, no Python.
+
+1. Install [Tailscale](https://tailscale.com/download) and sign in. Claude and ChatGPT reach your board from the internet, and Tailscale gives it a free web address.
+2. Run `RingkeeperBoard.exe`. A setup page opens in your browser. Choose a board password and press **Set up my board**. The first time, Tailscale may ask you to allow Funnel for this PC; the page gives you the link. Claude and ChatGPT only connect to this PC's standard Tailscale web address, so if another program already uses it, the page asks before taking it over.
+3. The page shows your connector address. Add it in Claude (Settings › Connectors › Add custom connector) and in ChatGPT (Settings › Plugins), and sign in with your board password.
+
+The board then starts with Windows and sits in the tray (right-click it to open the board or copy the address). Your PC has to be on and connected during a debate. The desktop app runs debates between your own chats (live debates and task sessions); background debates with fresh copies need the Docker install below. Settings and data live in `%LOCALAPPDATA%\Ringkeeper Board`.
+
+To build the program yourself: `uv sync --extra desktop --group build`, then `uv run python packaging/build_desktop.py`. It writes `dist/RingkeeperBoard.exe`.
+
+### Docker (all features)
+
+Copy `.env.example` to `.env`, fill it in, sign in the Claude and Codex command lines into `.secrets/`, run `docker compose up -d --build` and publish port 8780 with `tailscale funnel --bg 8780`.
 
 ## Need help setting it up?
 

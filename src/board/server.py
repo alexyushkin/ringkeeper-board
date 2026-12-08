@@ -43,9 +43,7 @@ INSTRUCTIONS = (
     "the other app's chat work to do rather than debate (\"have Claude do X and check the result\"), use mode "
     "\"tasks\": this chat leads, writing each task, reviewing each result and assigning the next, while the other "
     "chat does the work; anything that spends money, contacts anyone outside or changes production systems waits "
-    "for the user's approval on the board page. Use mode \"handoff\" only when the user "
-    "wants fresh copies to debate in the background; then use follow_debate to watch and get_conclusion for the "
-    "result.\n\n"
+    "for the user's approval on the board page.%HANDOFF%\n\n"
     "Chats can share context across the two apps. When the user asks to save this chat, project or discussion "
     "to the board, or to share it with the other model, call save_context with a thorough summary written for "
     "a reader who has not seen this chat. When the user mentions a chat, project or discussion from the other "
@@ -59,6 +57,9 @@ INSTRUCTIONS = (
     "other app. When the user reaches a decision or a result worth keeping, offer to save it, or call "
     "save_context if they asked you to keep things on file."
 )
+
+HANDOFF_NOTE = (" Use mode \"handoff\" only when the user wants fresh copies to debate in the background; then "
+                "use follow_debate to watch and get_conclusion for the result.")
 
 VAULT_INSTRUCTIONS = (
     "\n\nThe user's Obsidian vault is connected. Every debate and saved context is filed there automatically. Use "
@@ -108,7 +109,9 @@ def _run_tool(fn, *args, **kwargs) -> str:
 
 def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | None = None) -> MCPServer:
     mcp = MCPServer(
-        name="Ringkeeper Board", instructions=INSTRUCTIONS + (VAULT_INSTRUCTIONS if s.vault_dir else ""),
+        name="Ringkeeper Board",
+        instructions=INSTRUCTIONS.replace("%HANDOFF%", "" if s.live_only else HANDOFF_NOTE)
+        + (VAULT_INSTRUCTIONS if s.vault_dir else ""),
         website_url=s.public_url,
         icons=[Icon(src=f"{s.public_url}/static/icon-512.png", mime_type="image/png", sizes=["512x512"]),
                Icon(src=f"{s.public_url}/static/icon-192.png", mime_type="image/png", sizes=["192x192"])],
@@ -134,8 +137,9 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
         "other app; put which project and chat in other_chat if the user said. Afterwards call wait_for_turn and "
         "keep the loop going. mode \"tasks\": use when the user wants this chat to give the other app's chat "
         "work to do (not a debate): this chat leads (writes tasks, reviews results, assigns the next task) and "
-        "the other chat does the work with its own access; max_rounds then counts tasks (default 5, at most 10). "
-        "mode \"handoff\": fresh copies of both models debate in the background.\n\n"
+        "the other chat does the work with its own access; max_rounds then counts tasks (default 5, at most 10)."
+        + ("" if s.live_only else " mode \"handoff\": fresh copies of both models debate in the background.")
+        + "\n\n"
         "Write a thorough brief: the other side sees the brief, documents, saved contexts and notes (a live "
         "chat also has its own context).\n\n"
         "Choose max_rounds by how much there is to settle (each round is one proposal and one critique): 1 for a "
@@ -161,7 +165,8 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
         mode: Annotated[Literal["live", "tasks", "handoff"], Field(
             description="live: this chat and one of the user's chats in the other app debate. tasks: this chat "
                         "assigns work to one of the user's chats in the other app and reviews the results. "
-                        "handoff: fresh copies debate in the background.")] = "live",
+                        "handoff: fresh copies debate in the background (only on boards that offer it, see the "
+                        "tool description).")] = "live",
         other_chat: Annotated[str, Field(
             description="Live mode: which chat in the other app should join, in the user's words, e.g. "
                         "\"Business project, chat Contractor Growth Lab 30-day strategy\".")] = "",

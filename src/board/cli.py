@@ -28,6 +28,8 @@ def _store(s: Settings) -> Store:
 
 
 def build_runner(s: Settings, store: Store) -> Runner:
+    if s.live_only:  # the user's own chats take every turn: no model logins, no fresh copies
+        return Runner(store, s, {}, notify.build(s))
     relay = None
     if s.tools_enabled:
         relay = Relay(store, s)
@@ -238,6 +240,12 @@ def main(argv: list[str] | None = None) -> int:
 
     nt = sub.add_parser("notify-test", help="send a test notification to your phone")
     nt.set_defaults(fn=cmd_notify_test)
+
+    dk = sub.add_parser("desktop", help="run the desktop app: a live-only board on this PC, published with "
+                                        "Tailscale (first run opens a setup page)")
+    dk.add_argument("--no-tray", action="store_true", help="no tray icon; stop with Ctrl+C")
+    dk.set_defaults(fn=lambda a, _s: __import__("board.desktop", fromlist=["main"]).main(
+        ["--no-tray"] if a.no_tray else []))
 
     args = p.parse_args(argv)
     return args.fn(args, Settings.from_env())

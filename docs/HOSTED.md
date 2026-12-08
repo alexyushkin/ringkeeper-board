@@ -1,4 +1,9 @@
-# Hosted board: plan (draft, 2026-12-08)
+# Hosted board: plan (draft, 2026-12-08) — superseded
+
+**Superseded the same day.** The owner won't host other people on their PC. Each person runs their own board:
+first as the Windows desktop app (`src/board/desktop.py`, see the README), later in their own free cloud account.
+The account separation built as H1 stays: a personal board has one account, the owner. The rest of this plan is
+kept for reference only.
 
 Goal: anyone can use the board without installing anything. They add one address to Claude and to ChatGPT, sign in
 with Google, and say "discuss this with ChatGPT". Setup should take about five minutes.

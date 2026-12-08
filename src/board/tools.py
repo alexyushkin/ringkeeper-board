@@ -101,7 +101,10 @@ def open_debate(store: Store, s: Settings, *, title: str, brief: dict, documents
                 caller_app: str | None, saved_contexts: list[str] | None = None,
                 notes: list[str] | None = None, other_chat: str = "", other_chat_link: str = "",
                 notifier=None) -> str:
-    mode = mode or "handoff"
+    mode = mode or ("live" if s.live_only else "handoff")
+    if mode == "handoff" and s.live_only:
+        raise debates.DebateError("This board runs debates between your own chats only. Use mode 'live' (this "
+                                  "chat and one of your chats in the other app debate) or 'tasks'.")
     if mode not in ("live", "tasks", "handoff"):
         raise debates.DebateError("mode must be 'live' (this chat and one of your chats in the other app debate), "
                                   "'tasks' (this chat assigns work to one of your chats in the other app and "
