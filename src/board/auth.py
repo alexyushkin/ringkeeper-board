@@ -1,9 +1,11 @@
-"""Single-user sign-in for the chat apps (OAuth 2.1 with dynamic client registration and PKCE) and
-for the web page (a session cookie). There is one password, set at install.
+"""Sign-in for the chat apps (OAuth 2.1 with dynamic client registration and PKCE) and for the web
+page (a session cookie).
 
-Claude and ChatGPT both register themselves, send the owner to the board's password page, and get
-tokens. Tokens are stored hashed in SQLite, so restarts keep apps connected and a copied database
-file does not leak working tokens."""
+Claude and ChatGPT both register themselves, send the person to the board's sign-in page, and get
+tokens. Every token and session carries the id of the user who signed in, and the chat tools and web
+page only see that user's data. A self-hosted board has one user, the owner, who signs in with the
+board password. Tokens are stored hashed in SQLite, so restarts keep apps connected and a copied
+database file does not leak working tokens."""
 
 from __future__ import annotations
 
@@ -26,6 +28,8 @@ from mcp.server.auth.provider import (
 )
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
+from board.store import OWNER_ID
+
 ACCESS_TTL = 24 * 3600
 REFRESH_TTL = 90 * 24 * 3600
 CODE_TTL = 300
@@ -46,6 +50,16 @@ def _h(token: str) -> str:
 
 def check_password(given: str, expected: str) -> bool:
     return bool(expected) and hmac.compare_digest(given.encode(), expected.encode())
+
+
+def user_of(token: AccessToken | None) -> int | None:
+    """The user a token was issued to. Tokens from before accounts existed belong to the owner."""
+    if token is None:
+        return None
+    subject = token.subject or "owner"
+    if subject == "owner":
+        return OWNER_ID
+    return int(subject) if subject.isdigit() else None
 
 
 class BoardOAuth:
@@ -98,8 +112,8 @@ class BoardOAuth:
         name = json.loads(info[0]).get("client_name") if info else None
         return name or "An app"
 
-    def approve(self, req: str) -> str | None:
-        """The password was right: issue a one-time code and return where to send the browser."""
+    def approve(self, req: str, user_id: int = OWNER_ID) -> str | None:
+        """The person signed in as user_id: issue a one-time code and return where to send the browser."""
         with self._db() as c:
             row = c.execute("SELECT client_id, params_json FROM oauth_pending WHERE req = ? AND expires_at >= ?",
                             (req, self.clock())).fetchone()
@@ -112,7 +126,7 @@ class BoardOAuth:
                 code=code, scopes=params.scopes or ["board"], expires_at=self.clock() + CODE_TTL,
                 client_id=row[0], code_challenge=params.code_challenge, redirect_uri=params.redirect_uri,
                 redirect_uri_provided_explicitly=params.redirect_uri_provided_explicitly,
-                resource=params.resource, subject="owner")
+                resource=params.resource, subject=str(user_id))
             c.execute("INSERT INTO oauth_codes VALUES (?,?,?)", (_h(code), data.model_dump_json(), data.expires_at))
         return construct_redirect_uri(str(params.redirect_uri), code=code, state=params.state)
 
@@ -129,17 +143,18 @@ class BoardOAuth:
             gone = c.execute("DELETE FROM oauth_codes WHERE code_hash = ?", (_h(authorization_code.code),)).rowcount
         if not gone:
             raise TokenError("invalid_grant", "This sign-in code was already used.")
-        return self._issue(client.client_id, authorization_code.scopes, authorization_code.resource)
+        return self._issue(client.client_id, authorization_code.scopes, authorization_code.resource,
+                           authorization_code.subject or "owner")
 
     # --- tokens ------------------------------------------------------------------------
 
-    def _issue(self, client_id: str, scopes: list[str], resource: str | None) -> OAuthToken:
+    def _issue(self, client_id: str, scopes: list[str], resource: str | None, subject: str) -> OAuthToken:
         now = self.clock()
         access, refresh = "rba_" + secrets.token_urlsafe(32), "rbr_" + secrets.token_urlsafe(32)
         a = AccessToken(token="", client_id=client_id, scopes=scopes, expires_at=int(now + ACCESS_TTL),
-                        resource=resource, subject="owner")
+                        resource=resource, subject=subject)
         r = RefreshToken(token="", client_id=client_id, scopes=scopes, expires_at=int(now + REFRESH_TTL),
-                         resource=resource, subject="owner")
+                         resource=resource, subject=subject)
         with self._db() as c:
             c.execute("DELETE FROM oauth_tokens WHERE expires_at < ?", (now,))
             c.execute("INSERT INTO oauth_tokens VALUES (?,?,?,?)", (_h(access), "access", a.model_dump_json(), a.expires_at))
@@ -163,7 +178,8 @@ class BoardOAuth:
     async def exchange_refresh_token(self, client, refresh_token: RefreshToken, scopes: list[str]) -> OAuthToken:
         with self._db() as c:  # rotate: an old refresh token works once
             c.execute("DELETE FROM oauth_tokens WHERE token_hash = ?", (_h(refresh_token.token),))
-        return self._issue(client.client_id, scopes or refresh_token.scopes, refresh_token.resource)
+        return self._issue(client.client_id, scopes or refresh_token.scopes, refresh_token.resource,
+                           refresh_token.subject or "owner")
 
     async def load_access_token(self, token: str) -> AccessToken | None:
         raw = self._load(token, "access")
@@ -198,18 +214,28 @@ class Sessions:
             key_file.write_text(secrets.token_hex(32))
         self.key = bytes.fromhex(key_file.read_text().strip())
 
-    def make(self) -> str:
-        payload = base64.urlsafe_b64encode(json.dumps({"exp": self.clock() + SESSION_TTL}).encode()).decode()
+    def make(self, user_id: int = OWNER_ID) -> str:
+        data = {"exp": self.clock() + SESSION_TTL, "uid": user_id}
+        payload = base64.urlsafe_b64encode(json.dumps(data).encode()).decode()
         sig = hmac.new(self.key, payload.encode(), hashlib.sha256).hexdigest()
         return f"{payload}.{sig}"
 
-    def valid(self, value: str | None) -> bool:
+    def user(self, value: str | None) -> int | None:
+        """The signed-in user, or None if the cookie is missing, forged or expired. Cookies from before
+        accounts existed belong to the owner."""
         if not value or "." not in value:
-            return False
+            return None
         payload, sig = value.rsplit(".", 1)
         if not hmac.compare_digest(sig, hmac.new(self.key, payload.encode(), hashlib.sha256).hexdigest()):
-            return False
+            return None
         try:
-            return json.loads(base64.urlsafe_b64decode(payload))["exp"] > self.clock()
-        except (ValueError, KeyError):
-            return False
+            data = json.loads(base64.urlsafe_b64decode(payload))
+            if data["exp"] <= self.clock():
+                return None
+            uid = data.get("uid", OWNER_ID)
+            return uid if isinstance(uid, int) else None
+        except (ValueError, KeyError, TypeError):
+            return None
+
+    def valid(self, value: str | None) -> bool:
+        return self.user(value) is not None
