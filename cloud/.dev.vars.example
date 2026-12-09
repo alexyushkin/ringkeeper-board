@@ -1,0 +1,2 @@
+# The password you type when you connect Claude or ChatGPT to your board. At least 10 characters.
+BOARD_PASSWORD=

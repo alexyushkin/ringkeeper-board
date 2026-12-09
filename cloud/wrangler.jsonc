@@ -1,0 +1,16 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "ringkeeper-board",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  // nodejs_compat: the MCP handler needs AsyncLocalStorage.
+  // global_fetch_strictly_public: needed to read the app details ChatGPT and Claude publish (Client ID Metadata Documents).
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "workers_dev": true,
+  // Sign-in records for the connected apps. Created on the first deploy.
+  "kv_namespaces": [{ "binding": "OAUTH_KV" }],
+  // The board's own storage (SQLite, free plan).
+  "durable_objects": { "bindings": [{ "name": "BOARD", "class_name": "Board" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Board"] }],
+  "observability": { "enabled": true }
+}

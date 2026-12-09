@@ -1,0 +1,255 @@
+// The board's logic (live debates, task sessions, saved contexts, reminders) on Node's built-in SQLite, the
+// same engine Cloudflare uses. Ported from the Python board's tests.
+import { DatabaseSync } from "node:sqlite";
+import { beforeEach, describe, expect, it } from "vitest";
+import { BoardCore, NUDGE_MS } from "../src/core";
+import type { Sql } from "../src/core";
+
+const BRIEF = {
+  summary: "A made-up garage door company wants more calls from its website. It gets 40 visits a day and 2 calls a week.",
+  goal: "Pick one change to test first and say why.",
+  decisions_so_far: ["none yet"],
+  open_questions: ["Which change brings the most calls for the least work?"],
+  constraints: ["Budget under $500"],
+};
+
+function memory(): Sql {
+  const db = new DatabaseSync(":memory:");
+  return (q, ...args) => db.prepare(q).all(...(args as never[])) as Record<string, never>[];
+}
+
+let t = 1_000_000;
+let core: BoardCore;
+beforeEach(() => {
+  t = 1_000_000;
+  core = new BoardCore(memory(), () => t);
+  core.useBase("https://board.example.test");
+});
+
+const idOf = (text: string) => text.match(/(?:Live debate|Task session) (d[0-9a-f]{8})/)![1];
+const wait = (app: "claude" | "gpt", id: string) => core.waitForTurn(app, id, 0);
+const sent = () => core.outbox.map((m) => m.subject);
+
+const turn = (agree: boolean, issues: string[] = []) => `## Position
+Test the click-to-call button first: it is one day of work and shows results within two weeks.
+
+## Evidence
+- 40 visits a day (from the brief).
+
+## Objections
+- The button alone may not change much if the page loads slowly.
+- Two weeks of data is thin for a decision.
+
+## Alternatives
+- Speed up the page first.
+
+## Open issues
+${issues.map((i) => `- ${i}`).join("\n")}
+
+## Agree
+${agree ? "yes" : "no"}
+`;
+const CONCLUSION = "## Decision\nTest the click-to-call button first.\n\n## Reasoning\nCheapest.\n\n## Tradeoffs\nSpeed waits.\n\n## Unresolved disagreements\nnone\n\n## Next steps\n- Add it.\n";
+
+describe("live debates", () => {
+  it("runs from open to sign-off and tells the phone at the start and the end", async () => {
+    const id = idOf(core.openDebate("claude", { title: "First change", brief: BRIEF, maxRounds: 1, otherChat: "Business project" }));
+    expect(sent()).toEqual(["Bring in ChatGPT: First change"]);
+    expect(core.outbox[0].body).toContain("(Business project) and say: join the board debate " + id);
+    expect(core.join("gpt", "", "", "")).toContain(`live debate ${id}`);
+    expect(await wait("claude", id)).toContain("It is your turn: round 1");
+    expect(core.postTurn("claude", id, turn(true))).toContain("posted and agrees");
+    expect(core.postTurn("gpt", id, turn(true))).toContain("Debate over: both sides agreed");
+    expect(await wait("claude", id)).toContain("Write the conclusion");
+    core.postTurn("claude", id, CONCLUSION);
+    expect(core.postTurn("gpt", id, "## Verdict\nsign-off\n\n## Notes\nok\n")).toContain("OUTCOME: AGREED");
+    expect(sent().at(-1)).toBe("Debate done: First change");
+    expect(core.outbox.at(-1)!.body).toContain("Test the click-to-call button first.");
+    expect(core.hasActive()).toBe(false);
+  });
+
+  it("a waiting chat wakes the moment the other side posts, and when the debate is stopped", async () => {
+    const id = idOf(core.openDebate("claude", { title: "Wake", brief: BRIEF }));
+    core.join("gpt", id, "", "");
+    const waiting = core.waitForTurn("gpt", id, 5);
+    core.postTurn("claude", id, turn(false, ["Page speed"]));
+    expect(await waiting).toContain("New from the Claude side");
+    const waitingClaude = core.waitForTurn("claude", id, 5);
+    core.stop(id);
+    expect(await waitingClaude).toContain("Stop calling wait_for_turn");
+  });
+
+  it("reminds the user once when the chat whose turn it is stops checking", () => {
+    const id = idOf(core.openDebate("claude", { title: "Quiet", brief: BRIEF }));
+    core.join("gpt", id, "", "");
+    core.postTurn("claude", id, turn(false, ["x"]));
+    core.outbox = [];
+    t += NUDGE_MS - 1000;
+    core.check();
+    expect(core.outbox).toEqual([]);
+    t += 2000;
+    core.check();
+    expect(sent()).toEqual(["Your ChatGPT chat stopped: Quiet"]);
+    expect(core.outbox[0].body).toContain(`continue the board debate ${id}`);
+    t += NUDGE_MS * 3;
+    core.check();
+    expect(core.outbox.length).toBe(1); // once per turn
+  });
+
+  it("a chat that hasn't joined gets no 'stopped' reminder, only the join reminder from the start", () => {
+    const id = idOf(core.openDebate("claude", { title: "Not joined", brief: BRIEF }));
+    core.postTurn("claude", id, turn(false, ["x"])); // now it's ChatGPT's turn, and no ChatGPT chat has joined
+    core.outbox = [];
+    t += NUDGE_MS * 2;
+    core.check();
+    expect(core.outbox).toEqual([]);
+  });
+});
+
+const TASK = "## Task\nBuild the review queue of made-up firms with a verified email and a permit signal.\n\n## Context\nUse the lists.\n\n## Acceptance criteria\n- One row per firm\n- A CLEAR/HOLD reason\n\n## Limits\n- No outreach\n";
+const result = (approval = "none") => `## Result\nBuilt the queue: 34 firms, 12 CLEAR and 22 HOLD, saved as a CSV in the project.\n\n## Evidence\n- Joined the tables\n\n## Artifacts\n- queue.csv\n\n## Blockers\n- none\n\n## Needs approval\n- ${approval}\n`;
+const review = (verdict = "accept", notes = "Meets the criteria: one row per firm, reasons given.", next = "") => `## Verdict\n${verdict}\n\n## Notes\n${notes}\n\n${next}`;
+const NEXT = "## Task\nDraft first-touch emails for the 12 CLEAR firms, staged for review only.\n\n## Acceptance criteria\n- One draft per firm\n";
+
+function startTasks(max?: number): string {
+  const id = idOf(core.openDebate("gpt", { title: "Garage queue", brief: BRIEF, mode: "tasks", maxRounds: max, otherChat: "Business project" }));
+  core.join("claude", id, "", "");
+  return id;
+}
+
+describe("task sessions", () => {
+  it("the lead assigns, the worker reports, the lead reviews and assigns the next task", async () => {
+    const id = startTasks();
+    expect(await wait("gpt", id)).toContain("You lead this collaboration. Write task 1 of at most 5");
+    expect(core.postTurn("gpt", id, TASK)).toContain("Posted");
+    const work = await wait("claude", id);
+    expect(work).toContain("Task 1 from the ChatGPT chat");
+    expect(work).toContain("Needs approval");
+    core.postTurn("claude", id, result());
+    const check = await wait("gpt", id);
+    expect(check).toContain("result for task 1");
+    expect(check).toContain("4 more task(s) allowed");
+    core.postTurn("gpt", id, review("accept", "Meets the criteria: one row per firm, reasons given.", NEXT));
+    expect(await wait("claude", id)).toContain("first-touch emails");
+    core.postTurn("claude", id, result());
+    const done = core.postTurn("gpt", id, review());
+    expect(done).toContain("collaboration is finished");
+    expect(done).toContain("2 task(s) assigned, 2 accepted");
+    expect(sent().at(-1)).toBe("Tasks done: Garage queue");
+    expect(await wait("claude", id)).toContain("collaboration is over");
+    expect(core.getConclusion(id)).toContain("2 task(s) assigned");
+  });
+
+  it("the lead reviews first, then only accepted risky steps go to the user, who approves on the page", async () => {
+    const id = startTasks();
+    core.postTurn("gpt", id, TASK);
+    expect(core.postTurn("claude", id, result("Send the 12 drafts through the mailer"))).toContain("The lead reviews it first");
+    expect(await wait("gpt", id)).toContain("If you accept, the board asks the user");
+    expect(core.postTurn("gpt", id, review("accept", "Drafts meet the criteria; sending is the user's call."))).toContain("the board asked the user");
+    const view = core.debateView(id)!;
+    expect(view.debate.status).toBe("paused");
+    expect(view.approval?.asks).toEqual(["Send the 12 drafts through the mailer"]);
+    expect(view.approval?.leadNotes).toContain("sending is the user's call");
+    expect(sent().at(-1)).toBe("Approval needed: Garage queue");
+    expect(core.outbox.at(-1)!.urgent).toBe(true);
+    expect(await wait("gpt", id)).toContain("approves or declines on the board page"); // keeps waiting, doesn't stop
+    expect(core.postTurn("claude", id, result())).toContain("Nothing was posted");
+    const waiting = core.waitForTurn("claude", id, 5);
+    core.decide(id, true, "Only the first 5.");
+    const go = await waiting;
+    expect(go).toContain("the user APPROVED these actions");
+    expect(go).toContain("Only the first 5.");
+    core.postTurn("claude", id, result());
+    expect(await wait("gpt", id)).toContain("result for task 1");
+    expect(() => core.decide(id, true)).toThrow("Nothing in this session");
+  });
+
+  it("a send-back never reaches the user", async () => {
+    const id = startTasks();
+    core.postTurn("gpt", id, TASK);
+    core.postTurn("claude", id, result("Spend $3 on validation"));
+    core.postTurn("gpt", id, review("revise", "Don't plan any spend yet; drop that step."));
+    expect(core.debateView(id)!.debate.status).toBe("running");
+    expect(sent()).not.toContain("Approval needed: Garage queue");
+    expect(await wait("claude", id)).toContain("Change exactly this");
+  });
+
+  it("a declined step goes back to the lead, who decides what's next", async () => {
+    const id = startTasks();
+    core.postTurn("gpt", id, TASK);
+    core.postTurn("claude", id, result("Spend $3 on validation"));
+    core.postTurn("gpt", id, review());
+    core.decide(id, false);
+    const next = await wait("gpt", id);
+    expect(next).toContain("The user DECLINED the actions you accepted");
+    expect(next).toContain("Spend $3");
+    core.postTurn("gpt", id, review("accept", "Fine without it.", NEXT));
+    expect(await wait("claude", id)).toContain("Task 2 from the ChatGPT chat");
+  });
+
+  it("a task can be sent back twice, then must be accepted or stopped", async () => {
+    const id = startTasks();
+    core.postTurn("gpt", id, TASK);
+    for (let i = 0; i < 2; i++) {
+      core.postTurn("claude", id, result());
+      expect(core.postTurn("gpt", id, review("revise", "Add the permit count column to every row."))).toContain("Posted");
+      expect(await wait("claude", id)).toContain("Change exactly this");
+    }
+    core.postTurn("claude", id, result());
+    expect(core.postTurn("gpt", id, review("revise", "Still not right, change it."))).toContain("already sent back 2 times");
+    expect(core.postTurn("gpt", id, review("stop", "Good enough for now."))).toContain("collaboration is finished");
+  });
+
+  it("the task limit ends the session; formats are checked; 'none (…)' asks for nothing", () => {
+    let id = startTasks(1);
+    core.postTurn("gpt", id, TASK);
+    core.postTurn("claude", id, result());
+    expect(core.postTurn("gpt", id, review("accept", "Meets the criteria.", NEXT))).toContain("collaboration is finished");
+
+    id = startTasks();
+    expect(core.postTurn("gpt", id, "## Task\nDo stuff\n")).toMatch(/^Not posted/);
+    core.postTurn("gpt", id, TASK);
+    expect(core.postTurn("claude", id, "## Result\nDid the whole thing as asked.\n")).toContain("'Needs approval' section is missing");
+    core.postTurn("claude", id, result("none (drafts only; sending is left for later, as you asked)"));
+    expect(core.postTurn("gpt", id, review())).toContain("collaboration is finished");
+  });
+});
+
+describe("saved contexts", () => {
+  const ctx = { name: "Spring pricing", summary: "The made-up spring plan: $149 a month for the base tier, a free month for annual sign-ups, launch in March." };
+
+  it("saves, replaces under the same name, and keeps each app's own", () => {
+    expect(core.saveContext("claude", ctx)).toMatch(/^Saved "Spring pricing" \(from Claude\)/);
+    expect(core.saveContext("claude", { ...ctx, summary: ctx.summary + " Updated." })).toMatch(/^Updated/);
+    expect(core.saveContext("gpt", ctx)).toMatch(/^Saved .*from ChatGPT/);
+    expect(core.contextsView().length).toBe(2);
+    expect(core.listContexts("pricing", "claude")).toContain("1 saved context(s)");
+    expect(core.readContext("Spring pricing", "claude")).toContain("Updated.");
+    expect(core.readContext("Spring pricing")).toContain("Several saved contexts match");
+  });
+
+  it("a thin context is refused with fixes", () => {
+    expect(() => core.saveContext("claude", { name: "x", summary: "short" })).toThrow(/name is missing[\s\S]*summary is too short/);
+  });
+
+  it("a debate snapshots the named contexts as background for the joining chat", () => {
+    core.saveContext("claude", ctx);
+    expect(() => core.openDebate("claude", { title: "With context", brief: BRIEF, savedContexts: ["Nope"] })).toThrow('No saved context is named "Nope"');
+    const id = idOf(core.openDebate("claude", { title: "With context", brief: BRIEF, savedContexts: ["spring pricing"] }));
+    core.deleteContext(core.contextsView()[0].id);
+    const joined = core.join("gpt", id, "", "");
+    expect(joined).toContain("Spring pricing (Claude)");
+    expect(joined).toContain("$149 a month");
+  });
+});
+
+describe("sign-in lock", () => {
+  it("pauses sign-in after 10 wrong passwords for 15 minutes", () => {
+    for (let i = 0; i < 9; i++) core.wrongPassword();
+    expect(core.signInLocked()).toBe(false);
+    core.wrongPassword();
+    expect(core.signInLocked()).toBe(true);
+    t += 15 * 60_000 + 1;
+    expect(core.signInLocked()).toBe(false);
+  });
+});

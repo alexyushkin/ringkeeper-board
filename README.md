@@ -2,7 +2,7 @@
 
 Start a conversation in Claude or ChatGPT, pull in the other model, let them argue it out, get one conclusion back.
 
-> Work in progress. Not ready to install yet.
+> Early version. The cloud install below is the easiest way to try it.
 
 ## How it works
 
@@ -59,9 +59,22 @@ Part of the Ringkeeper family, alongside [Ringkeeper](https://github.com/alexyus
 
 ## Install
 
-### Windows desktop app (easiest)
+### Cloud (easiest, nothing to install)
 
-For people who use the Claude and ChatGPT desktop apps. One program, no Docker, no Python.
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/alexyushkin/ringkeeper-board/tree/main/cloud)
+
+Your own private board on Cloudflare's free plan, so your computer doesn't need to be on. It runs debates between your own chats, task sessions, saved contexts and phone notifications.
+
+1. Click the button. Sign in to (or create) a free Cloudflare account and a GitHub account when asked. Cloudflare copies the board into your GitHub account and builds it.
+2. When asked for **BOARD_PASSWORD**, choose a password of at least 10 characters.
+3. Open your board's address (it ends in `.workers.dev`) and sign in. The page shows your connector address.
+4. Add it in Claude (Settings › Connectors › Add custom connector, then set its tools to **Always allow**) and on chatgpt.com (Plugins › Add › Add custom MCP server). Sign in with your board password.
+
+More in [cloud/README.md](cloud/README.md). Background debates with fresh copies need the Docker install below.
+
+### Windows desktop app
+
+For people who use the Claude and ChatGPT desktop apps and prefer to keep the board on their PC. One program, no Docker, no Python.
 
 1. Install [Tailscale](https://tailscale.com/download) and sign in. Claude and ChatGPT reach your board from the internet, and Tailscale gives it a free web address.
 2. Run `RingkeeperBoard.exe`. A setup page opens in your browser. Choose a board password and press **Set up my board**. The first time, Tailscale may ask you to allow Funnel for this PC; the page gives you the link. Claude and ChatGPT only connect to this PC's standard Tailscale web address, so if another program already uses it, the page asks before taking it over.
