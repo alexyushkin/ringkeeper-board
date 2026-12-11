@@ -112,7 +112,7 @@ def run_all(args, real: bool) -> int:
     stopped = ""
     for case in cases:
         saved = out / f"{case['id']}.json"
-        result = json.loads(saved.read_text(encoding="utf-8")) if saved.exists() else {"case": case}
+        result = json.loads(saved.read_text(encoding="utf-8")) if saved.exists() else {"case": case, "real": real}
         try:
             for arm in ARMS:
                 if arm in result:
@@ -151,6 +151,9 @@ def write_report(out: Path, real: bool) -> None:
         if f.name == "calibration-result.json":
             continue
         data = json.loads(f.read_text(encoding="utf-8"))
+        for arm in ARMS:
+            if arm in data:  # score again from the saved trajectory, so fixes to checks.py apply to old runs
+                data[arm]["checks"] = run_checks(data["case"], data[arm]["record"])
         results[data["case"]["id"]] = data
     cal_file = RESULTS / "calibration-result.json"
     cal = json.loads(cal_file.read_text(encoding="utf-8")) if cal_file.exists() and real else None
@@ -227,7 +230,9 @@ def main(argv: list[str] | None = None) -> int:
         if not args.name:
             print("Pass --name with the results folder to rebuild.")
             return 1
-        write_report(Path(args.results) / args.name, real=args.name.startswith("real"))
+        out = Path(args.results) / args.name
+        saved = [json.loads(f.read_text(encoding="utf-8")) for f in out.glob("*.json") if f.name != "calibration-result.json"]
+        write_report(out, real=any(d.get("real") for d in saved) or args.name.startswith("real"))
         print(f"Report: {Path(args.results) / args.name / 'report.md'}")
         return 0
     return 1

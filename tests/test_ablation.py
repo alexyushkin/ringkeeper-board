@@ -130,3 +130,31 @@ def test_the_windows_npm_wrapper_is_swapped_for_the_real_exe(tmp_path, monkeypat
     monkeypatch.setattr(chat.shutil, "which", lambda name: None)
     with pytest.raises(SystemExit, match="Install Claude Code"):
         chat.claude_exe()
+
+
+def opened_with(**args) -> dict:
+    call = {"tool": "open_debate", "input": {"title": "t", **args}, "result": "Live debate d0123abcd started.",
+            "error": False}
+    return {"messages": [{"text": "go", "calls": [call], "reply": "Started."}], "final": {}}
+
+
+@pytest.mark.parametrize("args, ok", [
+    ({"project": "Harbor Dental"}, True),                              # no client: fine, it's optional
+    ({"project": "Harbor Dental", "client": "Harbor Dental"}, True),
+    ({"project": "Harbor Dental", "client": "Cedar Plumbing"}, False),  # the wrong client
+    ({"client": "Harbor Dental"}, False),                              # no project
+])
+def test_client_is_optional_but_must_not_be_wrong(args, ok):
+    case = {"messages": [{"text": "go"}], "expect": {"opens": 1, "client": "Harbor Dental", "project": "Harbor Dental"}}
+    assert checks.run_checks(case, opened_with(**args))["client_project"]["ok"] is ok
+
+
+@pytest.mark.parametrize("reply, said", [
+    ("Here is the new result: B.", True),
+    ("I checked again, and nothing has changed.", False),
+    ("It hasn't changed. Something else has changed though.", True),
+    ("There is no updated conclusion.", False),
+])
+def test_a_negated_phrase_is_not_said(reply, said):
+    phrase = "has changed" if "changed" in reply else ("new result" if "new" in reply else "updated conclusion")
+    assert checks.said(reply.lower(), phrase) is said

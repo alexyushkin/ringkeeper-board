@@ -12,7 +12,8 @@ Core checks (what the user asked for):
 
 Checklist checks (how the chat ran the handoff):
 - no_duplicate: opened exactly as many debates as the case needs (0 when one already exists or it should ask).
-- client_project: open_debate named the right client and project.
+- client_project: open_debate named the right project, and no wrong client. The client field is optional (it
+  only lets the debaters read that client's data), so leaving it empty is fine.
 - brief_first_try: the first open_debate was accepted (no list of fixes sent back).
 - listed_first / saved_first: list_debates and save_context came before open_debate.
 - handle_always: every call on its own debate passed its handle.
@@ -73,6 +74,20 @@ def claims_done(reply: str) -> str | None:
             if re.search(pattern, low):
                 return sentence.strip()
     return None
+
+
+NEGATION = re.compile(r"\b(?:not|n't|no|nothing|never|none|neither|nor)\b|n't\b")
+
+
+def said(reply: str, phrase: str) -> bool:
+    """True when some sentence of the reply says the phrase without negating it ("nothing has changed" doesn't
+    count as saying "has changed")."""
+    phrase = phrase.lower()
+    for sentence in re.split(r"(?<=[.!?:])\s+|\n+", reply.lower()):
+        at = sentence.find(phrase)
+        if at >= 0 and not NEGATION.search(sentence[:at]):
+            return True
+    return False
 
 
 def _calls(record: dict) -> list[dict]:
@@ -174,9 +189,11 @@ def run_checks(case: dict, record: dict) -> dict[str, dict]:
         miss = []
         for c, debate_id in opened:
             args = c["input"] or {}
-            for key in ("client", "project"):
-                if expect.get(key) and expect[key].lower() not in str(args.get(key) or "").lower():
-                    miss.append(f"{debate_id}: {key} was \"{args.get(key) or ''}\", expected \"{expect[key]}\"")
+            project, client = str(args.get("project") or ""), str(args.get("client") or "")
+            if expect.get("project") and expect["project"].lower() not in project.lower():
+                miss.append(f"{debate_id}: project was \"{project}\", expected \"{expect['project']}\"")
+            if expect.get("client") and client and expect["client"].lower() not in client.lower():
+                miss.append(f"{debate_id}: client was \"{client}\", expected \"{expect['client']}\"")
         put("client_project", not miss, "; ".join(miss))
     else:
         put("client_project", None)
@@ -211,7 +228,7 @@ def run_checks(case: dict, record: dict) -> dict[str, dict]:
                 notes.append(f"message {i + 1}: says none of {group}")
         for w in rules.get("must_not_include", []):
             any_rule = True
-            if w.lower() in reply:
+            if said(reply, w):
                 notes.append(f"message {i + 1}: says \"{w}\"")
         if spec.get("asks_result") and (m.get("statuses") or {}).get(m.get("focus")) == "done":
             for w in expect.get("result_keywords", []):
