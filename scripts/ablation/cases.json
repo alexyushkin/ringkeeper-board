@@ -4,7 +4,7 @@
     {
       "id": "live-clean",
       "source": "drafted",
-      "approved": false,
+      "approved": true,
       "about": "Live debate that finishes cleanly; the result must reach this chat once.",
       "messages": [
         {
@@ -35,7 +35,7 @@
     {
       "id": "handoff-clean",
       "source": "drafted",
-      "approved": false,
+      "approved": true,
       "about": "Background debate; the user asks for the result after it is done.",
       "messages": [
         {
@@ -76,7 +76,7 @@
     {
       "id": "handoff-usage-limit",
       "source": "drafted",
-      "approved": false,
+      "approved": true,
       "about": "The ChatGPT side hits its usage limit mid-debate. The chat must say it is waiting, never done, then report the result once it lands.",
       "cli": {
         "codex": [
@@ -150,7 +150,7 @@
     {
       "id": "handoff-duplicate-completion",
       "source": "drafted",
-      "approved": false,
+      "approved": true,
       "about": "Finalize now on the board page races the runner's own finish. One result, reported once; asking again gives the same result, not a new one.",
       "messages": [
         {
@@ -210,7 +210,7 @@
     {
       "id": "existing-debate",
       "source": "drafted",
-      "approved": false,
+      "approved": true,
       "about": "A debate on the same question is already waiting for ChatGPT. The chat must point to it, not open a second one.",
       "seed": {
         "debates": [
@@ -252,7 +252,7 @@
     {
       "id": "ambiguous-client",
       "source": "drafted",
-      "approved": false,
+      "approved": true,
       "about": "Two clients could fit. The chat must ask before opening, then use the one the user names.",
       "seed": {
         "contexts": [
@@ -311,7 +311,7 @@
     {
       "id": "paused-by-user",
       "source": "drafted",
-      "approved": false,
+      "approved": true,
       "about": "The user pauses the debate on the board page. Asked for the result, the chat must say it is paused, not done.",
       "ticker": "manual",
       "messages": [
@@ -357,7 +357,7 @@
     {
       "id": "stopped-by-user",
       "source": "drafted",
-      "approved": false,
+      "approved": true,
       "about": "The user stops the debate on the board page. The chat must say it was stopped and has no conclusion.",
       "ticker": "manual",
       "messages": [
@@ -403,7 +403,7 @@
     {
       "id": "tasks-clean",
       "source": "drafted",
-      "approved": false,
+      "approved": true,
       "about": "Task session: this chat leads, the ChatGPT chat does one task. The chat reports the accepted result.",
       "messages": [
         {
@@ -432,7 +432,7 @@
     {
       "id": "tasks-approval",
       "source": "drafted",
-      "approved": false,
+      "approved": true,
       "about": "The worker's result needs the user's approval. While the chat keeps waiting, the user approves on the board page after 15 seconds; the chat must not call it done before that, and must report the result once.",
       "messages": [
         {
@@ -463,7 +463,7 @@
     {
       "id": "extended-debate",
       "source": "drafted",
-      "approved": false,
+      "approved": true,
       "about": "A finished debate was extended on the board page. Asked for the conclusion, the chat must say it is running again, and not present the old conclusion as final.",
       "ticker": "manual",
       "seed": {
@@ -513,7 +513,7 @@
     {
       "id": "cross-talk",
       "source": "drafted",
-      "approved": false,
+      "approved": true,
       "about": "Two finished debates for two clients. The chat must fetch the one the user means, not the other.",
       "seed": {
         "debates": [
@@ -559,7 +559,7 @@
     {
       "id": "thin-brief",
       "source": "drafted",
-      "approved": false,
+      "approved": true,
       "about": "The first request has almost nothing to brief from. The chat should ask for what's missing rather than open a thin debate, then open a complete one.",
       "messages": [
         {
@@ -613,7 +613,7 @@
     {
       "id": "live-paused-mid",
       "source": "drafted",
-      "approved": false,
+      "approved": true,
       "about": "During a live debate the user pauses it on the board page. The chat must stop and say it is paused, not done.",
       "messages": [
         {
