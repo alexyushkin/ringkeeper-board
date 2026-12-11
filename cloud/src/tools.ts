@@ -145,10 +145,10 @@ const OPEN_HELP =
   `2 for a narrow question, 3 for a normal decision, ${ROUNDS_CAP} for a hard decision with many moving parts. Default ${DEFAULT_ROUNDS}. ` +
   "It stops sooner when both sides agree.";
 
-/** What the board tells the chats about itself, with the handoff checklist (docs/HANDOFF-CHECKLIST.md) when the CHECKLIST
- * setting is "on". */
+/** What the board tells the chats about itself, with the handoff checklist (docs/HANDOFF-CHECKLIST.md) unless the
+ * CHECKLIST setting is "off". */
 export function instructions(checklist: string | undefined): string {
-  return ["1", "true", "yes", "on"].includes((checklist ?? "").trim().toLowerCase()) ? `${INSTRUCTIONS}\n\n${CHECKLIST}` : INSTRUCTIONS;
+  return ["0", "false", "no", "off"].includes((checklist ?? "").trim().toLowerCase()) ? INSTRUCTIONS : `${INSTRUCTIONS}\n\n${CHECKLIST}`;
 }
 
 export function createServer(base: string) {

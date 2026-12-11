@@ -1,4 +1,4 @@
-"""The handoff checklist: one page in docs/, copied into both boards, sent to the chats only when switched on."""
+"""The handoff checklist: one page in docs/, copied into both boards, sent to the chats unless switched off."""
 
 import importlib.util
 from pathlib import Path
@@ -33,14 +33,14 @@ def test_the_checklist_covers_what_the_chats_need():
         assert words.lower() in CHECKLIST.lower(), words
 
 
-def test_the_checklist_goes_out_only_when_switched_on(tmp_path):
-    off = instructions(Settings(data_dir=tmp_path))
-    on = instructions(Settings(data_dir=tmp_path, checklist=True))
+def test_the_checklist_goes_out_unless_switched_off(tmp_path):
+    off = instructions(Settings(data_dir=tmp_path, checklist=False))
+    on = instructions(Settings(data_dir=tmp_path))
     assert CHECKLIST not in off and INSTRUCTIONS.split("%HANDOFF%")[0] in off
     assert on.startswith(off) and on.endswith(CHECKLIST)
 
 
 def test_the_switch_reads_the_environment(monkeypatch):
-    for value, expected in (("on", True), ("1", True), ("off", False), ("", False)):
+    for value, expected in (("on", True), ("", True), ("off", False), ("0", False), ("No", False)):
         monkeypatch.setenv("BOARD_CHECKLIST", value)
         assert Settings.from_env().checklist is expected

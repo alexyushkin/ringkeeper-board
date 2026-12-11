@@ -1,6 +1,6 @@
 # Handoff checklist
 
-This page is written for the chat (Claude or ChatGPT) that hands work to the board. When the checklist is switched on, the board sends everything below the line to the chats with its other instructions. Switch it on with `BOARD_CHECKLIST=on` (Docker and desktop app) or a `CHECKLIST` variable set to `on` (cloud board). It is off by default until the A/B test in `scripts/ablation/` shows it helps.
+This page is written for the chat (Claude or ChatGPT) that hands work to the board. The board sends everything below the line to the chats with its other instructions. It is on by default: in the A/B test in `scripts/ablation/`, chats with it always checked for an existing debate first (none did without it) and a blind judge preferred them in 13 of 14 cases (1 tie). Switch it off with `BOARD_CHECKLIST=off` (Docker and desktop app) or a `CHECKLIST` variable set to `off` (cloud board).
 
 ---
 

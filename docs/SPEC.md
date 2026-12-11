@@ -72,7 +72,7 @@ Plain names and descriptions, since the chat models choose tools by reading them
 - `save_context`, `list_contexts`, `read_context`; `open_debate(..., saved_contexts)` copies up to 5 into the debate when it starts.
 - Obsidian (Docker, when `BOARD_VAULT_DIR` is set): `search_notes`, `read_note`, `save_note`; every debate and saved context is filed in the vault.
 - Every open, join, wait and post reply repeats the chat's handle, so a chat doesn't lose it.
-- **Handoff checklist** ([HANDOFF-CHECKLIST.md](HANDOFF-CHECKLIST.md)): when switched on (`BOARD_CHECKLIST=on`, or the cloud board's `CHECKLIST` setting), the board adds it to the instructions it sends the chats. Off by default until the A/B test shows it helps. `scripts/sync_shared.py` copies it into both boards, and a test on each side fails if a copy differs.
+- **Handoff checklist** ([HANDOFF-CHECKLIST.md](HANDOFF-CHECKLIST.md)): the board adds it to the instructions it sends the chats. On by default, since the A/B test showed it helps; `BOARD_CHECKLIST=off` (or the cloud board's `CHECKLIST` setting set to `off`) switches it off. `scripts/sync_shared.py` copies it into both boards, and a test on each side fails if a copy differs.
 
 ## Modes
 
