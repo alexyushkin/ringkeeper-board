@@ -75,7 +75,7 @@ def test_the_lead_reviews_first_then_only_accepted_risky_steps_go_to_the_user(en
     out = post(env, "gpt", d, review(notes="Drafts meet the criteria; sending is the user's call."))
     assert "the board asked the user" in out
     e = env.store.get_debate(d.id)
-    assert e.status == "paused" and "Waiting for your approval: Send the 12 drafts" in e.wait_reason
+    assert e.status == "waiting_approval" and "Waiting for your approval: Send the 12 drafts" in e.wait_reason
     subject, body = env.notifier.sent[-1]
     assert subject == "Approval needed: Garage queue" and "ChatGPT chat accepted the result" in body
     assert "sending is the user's call" in body

@@ -18,6 +18,7 @@ PyInstaller.__main__.run([
     "--windowed",  # no console window; output goes to %LOCALAPPDATA%\Ringkeeper Board\board.log
     "--icon", str(STATIC / "favicon.ico"),
     "--add-data", f"{STATIC};board/static",
+    "--add-data", f"{ROOT / 'src' / 'board' / 'transitions.json'};board",  # the shared status table
     "--collect-submodules", "uvicorn",
     "--collect-submodules", "board",
     "--collect-submodules", "mcp.server",  # not all of mcp: its command line needs extras we don't ship

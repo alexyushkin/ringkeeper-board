@@ -14,6 +14,7 @@ side back."""
 from __future__ import annotations
 
 import asyncio
+import secrets
 import time
 
 from board import debates, tasks
@@ -23,6 +24,7 @@ from board.context import CONCLUSION_FORMAT, SIGNOFF_FORMAT, TURN_FORMAT
 from board.engine import Step, next_step, waiting_for_approval
 from board.models import DISPLAY, AUTHORS, Debate, Seat, Turn, other
 from board.store import Store
+from board.transitions import STATUS_WORDS, TransitionRefused
 from board.turnfmt import FormatError, parse_conclusion, parse_signoff, parse_turn
 
 LIVE_RULES = """\
@@ -76,15 +78,76 @@ def _debate(store: Store, debate_id: str) -> Debate:
     return d
 
 
+# --- seats and handles ----------------------------------------------------------------------------
+#
+# A seat belongs to one side of one debate. The board issues each side a handle when a chat takes it, and
+# the chat passes the handle back on every call: neither app tells the board which chat is calling, so the
+# handle is what keeps results going to the right chat. ChatGPT's x-openai-session header is checked as well,
+# but only logged when it differs, since it isn't documented.
+
+
+def handle_line(d: Debate, seat: Seat) -> str:
+    return (f"\n\nThis chat's handle for {d.id}: {seat.handle}. Pass it as handle on every call for this debate, "
+            f"so the board knows the results are for this chat.")
+
+
+def take_seat(store: Store, d: Debate, app: str, project: str = "", chat: str = "", session: str = "", c=None) -> str:
+    """Give `app`'s side of debate `d` to the calling chat and return its new handle."""
+    now = store.clock()
+    store.set_seat(d.id, app, c=c, joined_at=now, last_seen=now, stand_in=False, openai_session=session or "",
+                   **({"project": project.strip()} if project.strip() else {}),
+                   **({"chat": chat.strip()} if chat.strip() else {}))
+    return store.issue_handle(d.id, app, c=c)
+
+
+def resolve_seat(store: Store, d: Debate, me: str, handle: str = "", session: str = "") -> Seat | None:
+    """The seat the calling chat holds: by its handle, or (older chats that don't pass one) by its app."""
+    seats = store.seats(d.id)
+    if handle and handle.strip():
+        seat = next((x for x in seats.values() if x.handle == handle.strip()), None)
+        if seat is None:
+            raise LiveError(f"The handle {handle.strip()} isn't for debate {d.id}. Use the handle that open_debate or "
+                            f"join_debate gave this chat for this debate.")
+        if seat.author != me:
+            raise LiveError(f"The handle {handle.strip()} is for the {DISPLAY[seat.author]} side of debate {d.id}, "
+                            f"not this {DISPLAY[me]} chat.")
+    else:
+        seat = seats.get(me)
+        if seat is not None and seat.handle:
+            print(f"{d.id}: a {DISPLAY[me]} chat called without its handle", flush=True)
+    if seat is not None and me == "gpt" and session:
+        if not seat.openai_session:
+            store.set_seat(d.id, me, openai_session=session)
+        elif seat.openai_session != session:
+            print(f"{d.id}: the ChatGPT side was called from a different ChatGPT session than the one that took it "
+                  f"(handle {seat.handle or 'none'}); allowed, logged only", flush=True)
+            store.set_seat(d.id, me, session_mismatches=seat.session_mismatches + 1)
+    return seat
+
+
+def final_turn(store: Store, d: Debate) -> Turn | None:
+    turns = store.turns(d.id)
+    return turns[-1] if turns and d.status == "done" else None
+
+
+def deliver_outcome(store: Store, d: Debate, seat: Seat | None, text: str) -> None:
+    """Record that a finished debate's result reached this seat's chat (once per result and seat)."""
+    from board.runner import result_id_for
+
+    final = final_turn(store, d)
+    if final is not None and seat is not None and seat.handle:
+        store.record_delivery(d.id, result_id_for(final), seat.handle, text)
+
+
 # --- opening and joining ------------------------------------------------------------------------
 
 
 def open_seats(store: Store, s: Settings, d: Debate, other_chat: str = "", other_link: str = "",
-               notifier=None) -> str:
+               notifier=None, project: str = "", chat: str = "", session: str = "") -> str:
     """The opening chat holds its side at once; the other side waits for the user to bring in their chat."""
     me, them = d.origin, other(d.origin)
-    now = store.clock()
-    store.set_seat(d.id, me, joined_at=now, last_seen=now)
+    handle = take_seat(store, d, me, project, chat, session)
+    seat = store.seats(d.id)[me]
     store.set_seat(d.id, them, chat=other_chat.strip(), link=other_link.strip())
     target = f" ({other_chat.strip()})" if other_chat.strip() else ""
     if notifier is not None:
@@ -100,13 +163,15 @@ def open_seats(store: Store, s: Settings, d: Debate, other_chat: str = "", other
         return (f"This chat leads task session {d.id}: it assigns tasks to your {DISPLAY[them]} chat and reviews "
                 f"the results.\n\nTell the user: open your {DISPLAY[them]} chat{target}, the one that should do the "
                 f"work, and say \"join the board debate {d.id}\".\n\n{tasks.TASK_RULES}\n"
-                f"Now call wait_for_turn with debate_id \"{d.id}\" and write the first task.")
+                f"Now call wait_for_turn with debate_id \"{d.id}\" and handle \"{handle}\", and write the first task."
+                + handle_line(d, seat))
     fallback = ("" if s.live_only else f" If it doesn't join within {s.live_wait // 60} minutes, a fresh "
                 f"{DISPLAY[them]} copy takes that side, working from the brief.")
     return (f"This chat holds the {DISPLAY[me]} side of live debate {d.id} and proposes first.\n\n"
             f"Tell the user: open your {DISPLAY[them]} chat{target}, the one whose context should be used, and "
             f"say \"join the board debate {d.id}\".{fallback}\n\n{LIVE_RULES}\n"
-            f"Now call wait_for_turn with debate_id \"{d.id}\": it is your turn first.")
+            f"Now call wait_for_turn with debate_id \"{d.id}\" and handle \"{handle}\": it is your turn first."
+            + handle_line(d, seat))
 
 
 def waiting_for(store: Store, app: str) -> list[Debate]:
@@ -120,7 +185,7 @@ def waiting_for(store: Store, app: str) -> list[Debate]:
 
 
 def join(store: Store, s: Settings, caller_app: str | None, debate_id: str = "", project: str = "",
-         chat: str = "") -> str:
+         chat: str = "", session: str = "") -> str:
     me = _me(caller_app)
     if not debate_id:
         open_ = waiting_for(store, me)
@@ -141,9 +206,8 @@ def join(store: Store, s: Settings, caller_app: str | None, debate_id: str = "",
     if d.origin == me:
         raise LiveError(f"The {DISPLAY[me]} side of debate {d.id} is the chat that opened it. Join from "
                         f"{DISPLAY[other(me)]} instead.")
-    now = store.clock()
-    store.set_seat(d.id, me, joined_at=now, last_seen=now, stand_in=False,
-                   project=project.strip() or seat.project, chat=chat.strip() or seat.chat)
+    take_seat(store, d, me, project, chat, session)
+    seat = store.seats(d.id)[me]
     from board.brief import Brief
 
     brief = Brief.from_dict(d.brief).to_markdown()
@@ -154,7 +218,7 @@ def join(store: Store, s: Settings, caller_app: str | None, debate_id: str = "",
     rules = tasks.TASK_RULES if d.mode == "tasks" else LIVE_RULES
     return (f"This chat now {role}.\n\n"
             f"The brief from the {DISPLAY[d.origin]} chat that opened it:\n\n{brief}\n{bg}\n{rules}\n"
-            f"Now call wait_for_turn with debate_id \"{d.id}\".")
+            f"Now call wait_for_turn with debate_id \"{d.id}\" and handle \"{seat.handle}\"." + handle_line(d, seat))
 
 
 # --- the loop -------------------------------------------------------------------------------------
@@ -212,63 +276,80 @@ def _over(store: Store, d: Debate) -> str:
         text = conclusion.content.strip() if conclusion else ""
         return (f"The debate is over. {outcome_line(turns)}\n\n{text}\n\nStop calling wait_for_turn. Tell the "
                 f"user the outcome as stated above, in a few sentences.")
-    return f"Debate {d.id} is {d.status} ({d.wait_reason or 'no reason given'}). Stop calling wait_for_turn."
+    word = STATUS_WORDS.get(d.status, d.status).lower()
+    if d.status == "paused":
+        return (f"Debate {d.id} is paused ({d.wait_reason or 'no reason given'}). It is not finished. Tell the user it "
+                f"is paused and that they can resume it on the board page; stop calling wait_for_turn until they do.")
+    return f"Debate {d.id} is {word} ({d.wait_reason or 'no reason given'}). Stop calling wait_for_turn."
 
 
 async def wait_for_turn(store: Store, s: Settings, caller_app: str | None, debate_id: str,
-                        wait: float | None = None, poll: float = 2.0) -> str:
+                        wait: float | None = None, poll: float = 2.0, handle: str = "", session: str = "") -> str:
     me = _me(caller_app)
     d = _debate(store, debate_id)
-    seat = store.seats(d.id).get(me)
+    seat = resolve_seat(store, d, me, handle, session)
     if seat is None or not seat.joined:
         return (f"This chat hasn't joined debate {d.id} yet. Call join_debate with debate_id \"{d.id}\" first.")
+    tail = handle_line(d, seat) if seat.handle else ""
+    from board.runner import finish_signed
+
+    finish_signed(store, s, d.id)
     deadline = time.time() + (s.follow_wait if wait is None else wait)
     store.set_seat(d.id, me, last_seen=store.clock(), stand_in=False)  # calling again takes the side back
     while True:
         now = store.clock()
         d = store.get_debate(d.id)
         turns = store.turns(d.id)
-        awaiting = d.mode == "tasks" and d.status == "paused" and waiting_for_approval(d, turns)
+        awaiting = d.mode == "tasks" and d.status == "waiting_approval" and waiting_for_approval(d, turns)
         if d.status in ("done", "failed", "paused") and not awaiting:
-            return _over(store, d)
+            text = _over(store, d)
+            deliver_outcome(store, d, seat, text)
+            return text + tail
         if awaiting and time.time() >= deadline:
-            return tasks.approval_wait_text(d)
+            return tasks.approval_wait_text(d) + tail
         st = next_step(d, turns, now=now)
         if st is not None and st.author == me:
             # A stand-in copy may be writing this turn right now (it holds the lease); then keep waiting.
             if store.acquire_lease(d.id, f"live:{me}", 1):
                 store.release_lease(d.id, f"live:{me}")
-                return task(store, d, st, turns, me)
+                text = task(store, d, st, turns, me)
+                if d.mode == "tasks" and st.kind == "review" and turns and turns[-1].kind == "result" and seat.handle:
+                    store.record_delivery(d.id, f"result:{turns[-1].id}", seat.handle, turns[-1].content)
+                return text + tail
         if time.time() >= deadline:
             store.set_seat(d.id, me, last_seen=store.clock())
             seats = store.seats(d.id)
             who = seat_label(seats.get(other(me)), other(me)) if st else "the board"
             return (f"Still {who}'s turn in debate {d.id}. Call wait_for_turn again now with debate_id "
-                    f"\"{d.id}\"; keep the loop going without asking the user.")
+                    f"\"{d.id}\"; keep the loop going without asking the user." + tail)
         await asyncio.sleep(poll)
 
 
-def post_turn(store: Store, s: Settings, runner, caller_app: str | None, debate_id: str, content: str) -> str:
+def post_turn(store: Store, s: Settings, runner, caller_app: str | None, debate_id: str, content: str,
+              handle: str = "", session: str = "") -> str:
     me = _me(caller_app)
     d = _debate(store, debate_id)
-    seat = store.seats(d.id).get(me)
+    seat = resolve_seat(store, d, me, handle, session)
     if seat is None or not seat.joined:
         raise LiveError(f"This chat hasn't joined debate {d.id}. Call join_debate first.")
-    if d.mode == "tasks" and d.status == "paused" and waiting_for_approval(d, store.turns(d.id)):
-        return "Nothing was posted. " + tasks.approval_wait_text(d)
+    tail = handle_line(d, seat) if seat.handle else ""
+    if d.mode == "tasks" and d.status == "waiting_approval" and waiting_for_approval(d, store.turns(d.id)):
+        return "Nothing was posted. " + tasks.approval_wait_text(d) + tail
     if d.status in ("done", "failed", "paused"):
-        return _over(store, d)
+        text = _over(store, d)
+        deliver_outcome(store, d, seat, text)
+        return text + tail
     now = store.clock()
     store.set_seat(d.id, me, last_seen=now, stand_in=False)
     turns = store.turns(d.id)
     st = next_step(d, turns, now=now)
     if st is None or st.author != me:
         return (f"It isn't this chat's turn in debate {d.id}, so nothing was posted. Call wait_for_turn and "
-                f"post when it says it is your turn.")
-    owner = f"live:{me}"
+                f"post when it says it is your turn." + tail)
+    owner = f"live:{me}:{secrets.token_hex(4)}"  # one lease per call, so a repeated call can't share it
     if not store.acquire_lease(d.id, owner, 120):
         return ("A fresh copy is writing this turn for your side right now, because this chat was away. "
-                "Nothing was posted. Call wait_for_turn to pick up from the next turn.")
+                "Nothing was posted. Call wait_for_turn to pick up from the next turn." + tail)
     try:
         try:
             if d.mode == "tasks":
@@ -279,35 +360,31 @@ def post_turn(store: Store, s: Settings, runner, caller_app: str | None, debate_
         except FormatError as e:
             return ("Not posted: the turn doesn't follow the required format.\n"
                     + "\n".join(f"- {p}" for p in e.problems)
-                    + "\n\nFix these and call post_turn again with the whole text.")
-        if d.mode == "tasks":
-            turn = store.add_turn(Turn(
-                debate_id=d.id, round=st.round, author=me, role=st.role, kind=st.kind, content=content.strip(),
-                open_issues=parsed.open_issues,
-                sections=parsed.sections | ({"Verdict": parsed.verdict} if parsed.verdict else {}),
-                started_at=seat.last_seen or now, finished_at=now))
-            store.mark_comments_used(d.id, turn.id)
-            if d.status == "open":
-                store.update_debate(d.id, status="running")
-            message = tasks.after_post(store, s, runner.notifier, store.get_debate(d.id), turn)
-            runner.write_transcript(d.id)
-            return message
-        if d.status == "open":
-            store.update_debate(d.id, status="running")
-            d.status = "running"
-        if st.kind != "turn" and d.status != "finalizing":
-            store.update_debate(d.id, status="finalizing")
-            d.status = "finalizing"
+                    + "\n\nFix these and call post_turn again with the whole text." + tail)
         started = seat.last_seen or now
-        outcome = runner._store_success(d, st, AgentResult(status="ok", text=content), parsed, started, now)
-        store.update_debate(d.id, next_run_at=now)  # live turns follow each other at once
-        runner.write_transcript(d.id)
+        if d.mode == "tasks":
+            message = tasks.post(store, s, d, st, me, content, parsed, started, now, turns)
+        else:
+            try:
+                store.transition(d.id, "start_turn" if st.kind == "turn" else "start_final")
+            except TransitionRefused as e:
+                return f"Nothing was posted: {e}" + tail
+            outcome = runner._store_success(d, st, AgentResult(status="ok", text=content), parsed, started, now,
+                                            turns)
+            message = f"Posted: {outcome.message} Now call wait_for_turn with debate_id \"{d.id}\" again."
+            if outcome.status == "idle":
+                message = f"Nothing was posted: {outcome.message}"
+            store.update_debate(d.id, next_run_at=now)  # live turns follow each other at once
     finally:
         store.release_lease(d.id, owner)
+    runner.flush_outbox()
+    runner.safe_transcript(d.id)
     d = store.get_debate(d.id)
     if d.status == "done":
-        return f"Posted. {_over(store, d)}"
-    return f"Posted: {outcome.message} Now call wait_for_turn with debate_id \"{d.id}\" again."
+        text = message if d.mode == "tasks" else f"Posted. {_over(store, d)}"
+        deliver_outcome(store, d, seat, text)
+        return text + tail
+    return message + tail
 
 
 # --- keeping it moving when a chat is away -------------------------------------------------------
@@ -322,8 +399,11 @@ def check(store: Store, s: Settings, notifier, debate_id: str, now: float | None
     """Called by the runner loop. Reminds the user when a chat stopped checking, and returns True when a fresh
     copy should take this turn because the chat has been away too long."""
     now = store.clock() if now is None else now
+    from board.runner import finish_signed
+
+    finish_signed(store, s, debate_id)
     d = store.get_debate(debate_id)
-    if d is None or d.mode not in ("live", "tasks") or d.status not in ("open", "running", "finalizing"):
+    if d is None or d.mode not in ("live", "tasks") or d.status not in ("open", "running", "finalizing", "waiting_limit"):
         return False
     turns = store.turns(d.id)
     st = next_step(d, turns, now=now)

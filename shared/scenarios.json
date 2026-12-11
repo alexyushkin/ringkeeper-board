@@ -1,0 +1,265 @@
+{
+  "about": "Handoff invariants, run by tests/test_invariants.py (Python board) and cloud/test/invariants.test.ts (cloud board). Each scenario runs `repeat` times with random timing in its parallel groups. Seats are named chats (A, B, ...); a debate is named by the seat that opened it. Invariants checked after every scenario: a result reaches each seat at most once, the done notification goes out at most once, and a debate that was paused, waiting or stopped never shows as done. Steps marked boards: [\"python\"] need the background runner and fake CLIs, which the cloud board doesn't have.",
+  "texts": {
+    "agree": "## Position\nPick option B: it is cheaper and simpler to run for this team.\n\n## Evidence\n- Cost table in the brief.\n\n## Objections\n- It needs a week to set up.\n- Spanish support costs extra.\n\n## Alternatives\n- Option A if budget grows.\n\n## Open issues\n\n## Agree\nyes\n",
+    "disagree": "## Position\nPick option B, but the cost is not settled yet for this team.\n\n## Evidence\n- Cost table in the brief.\n\n## Objections\n- It needs a week to set up.\n- Spanish support costs extra.\n\n## Alternatives\n- Option A if budget grows.\n\n## Open issues\n- The monthly cost is unclear.\n\n## Agree\nno\n",
+    "conclusion": "## Decision\nPick option B and review it after one month of real use.\n\n## Reasoning\nCheaper and simpler.\n\n## Tradeoffs\nLess flexible.\n\n## Unresolved disagreements\nnone\n\n## Next steps\n- Set it up.\n",
+    "signoff": "## Verdict\nsign-off\n\n## Notes\nFair summary.\n",
+    "task": "## Task\nList the three cheapest ways to get more calls from the website, with a cost for each.\n\n## Acceptance criteria\n- Three ways, each with a cost\n",
+    "result": "## Result\nThree ways: a click-to-call button ($0), a faster page ($200) and a business profile ($0).\n\n## Evidence\n- Checked the site and the price pages\n\n## Needs approval\n- none\n",
+    "result_approval": "## Result\nThree ways: a click-to-call button ($0), a faster page ($200) and a business profile ($0).\n\n## Evidence\n- Checked the site and the price pages\n\n## Needs approval\n- Pay $200 for the faster page\n",
+    "accept": "## Verdict\naccept\n\n## Notes\nAll three ways have a cost; it meets the criteria.\n",
+    "accept_next": "## Verdict\naccept\n\n## Notes\nMeets the criteria.\n\n## Task\nDraft the click-to-call button text for the home page, two options.\n\n## Acceptance criteria\n- Two options, under ten words each\n",
+    "stop": "## Verdict\nstop\n\n## Notes\nGood enough; the user will take it from here.\n"
+  },
+  "scenarios": [
+    {
+      "name": "live clean run: the result reaches the opening chat once and one notification goes out",
+      "boards": ["python", "cloud"], "repeat": 20,
+      "steps": [
+        {"open": "A", "app": "claude", "mode": "live", "rounds": 1, "project": "Project One", "chat": "Pricing"},
+        {"join": "B", "app": "gpt", "debate": "A", "project": "Project Two", "chat": "Pricing review"},
+        {"post": "A", "text": "agree"},
+        {"post": "B", "text": "agree"},
+        {"post": "A", "text": "conclusion"},
+        {"post": "B", "text": "signoff", "expect": "OUTCOME: AGREED"},
+        {"parallel": [{"wait": "A", "expect": "OUTCOME: AGREED"}, {"wait": "A", "expect": "OUTCOME: AGREED"}, {"get_conclusion": "A", "expect": "Pick option B"}]},
+        {"get_conclusion": "A", "expect": "Pick option B"},
+        {"expect": {"debate": "A", "status": "done", "delivered": {"A": 1, "B": 1, "notify": 1}, "notifications": {"Debate done": 1}}}
+      ]
+    },
+    {
+      "name": "repeat calls: a retried sign-off and repeated reads never send a second notification",
+      "boards": ["python", "cloud"], "repeat": 20,
+      "steps": [
+        {"open": "A", "app": "gpt", "mode": "live", "rounds": 1},
+        {"join": "B", "app": "claude", "debate": "A"},
+        {"post": "A", "text": "agree"},
+        {"post": "B", "text": "agree"},
+        {"parallel": [{"post": "A", "text": "conclusion"}, {"post": "A", "text": "conclusion"}, {"post": "A", "text": "conclusion"}]},
+        {"expect": {"debate": "A", "conclusions": 1, "turns": 3}},
+        {"parallel": [{"post": "B", "text": "signoff"}, {"post": "B", "text": "signoff"}, {"wait": "A"}]},
+        {"post": "B", "text": "signoff"},
+        {"parallel": [{"wait": "A", "expect": "OUTCOME"}, {"get_conclusion": "A"}, {"get_conclusion": "B"}, {"wait": "B", "expect": "OUTCOME"}]},
+        {"expect": {"debate": "A", "status": "done", "turns": 4, "delivered": {"A": 1, "B": 1, "notify": 1}, "notifications": {"Debate done": 1}}}
+      ]
+    },
+    {
+      "name": "cross-talk: two debates from different projects never swap results",
+      "boards": ["python", "cloud"], "repeat": 20,
+      "steps": [
+        {"open": "A", "app": "claude", "mode": "live", "rounds": 1, "project": "Project One"},
+        {"open": "C", "app": "claude", "mode": "live", "rounds": 1, "project": "Project Three"},
+        {"join": "B", "app": "gpt", "debate": "A", "project": "Project Two"},
+        {"join": "D", "app": "gpt", "debate": "C", "project": "Project Four"},
+        {"parallel": [{"post": "A", "text": "agree"}, {"post": "C", "text": "disagree"}]},
+        {"post": "D", "debate": "A", "text": "agree", "expect_error": "handle"},
+        {"wait": "B", "debate": "C", "expect_error": "handle"},
+        {"parallel": [{"post": "B", "text": "agree"}, {"post": "D", "text": "agree"}]},
+        {"parallel": [{"post": "A", "text": "conclusion"}, {"post": "C", "text": "conclusion"}]},
+        {"parallel": [{"post": "B", "text": "signoff"}, {"post": "D", "text": "signoff"}]},
+        {"parallel": [{"wait": "A", "expect": "OUTCOME"}, {"wait": "C", "expect": "OUTCOME"}, {"get_conclusion": "A"}, {"get_conclusion": "C"}]},
+        {"expect": {"debate": "A", "status": "done", "delivered": {"A": 1, "B": 1, "notify": 1}, "delivered_only_to": ["A", "B", "notify"]}},
+        {"expect": {"debate": "C", "status": "done", "delivered": {"C": 1, "D": 1, "notify": 1}, "delivered_only_to": ["C", "D", "notify"]}}
+      ]
+    },
+    {
+      "name": "pause during the sign-off: paused never shows as done, and resuming finishes it once",
+      "boards": ["python", "cloud"], "repeat": 20,
+      "steps": [
+        {"open": "A", "app": "claude", "mode": "live", "rounds": 1},
+        {"join": "B", "app": "gpt", "debate": "A"},
+        {"post": "A", "text": "agree"},
+        {"post": "B", "text": "agree"},
+        {"post": "A", "text": "conclusion"},
+        {"parallel": [{"pause": "A", "may_fail": true}, {"post": "B", "text": "signoff"}]},
+        {"expect": {"debate": "A", "status_in": ["paused", "done"]}},
+        {"resume": "A", "may_fail": true},
+        {"post": "B", "text": "signoff"},
+        {"wait": "A", "expect": "OUTCOME"},
+        {"expect": {"debate": "A", "status": "done", "delivered": {"A": 1, "notify": 1}, "notifications": {"Debate done": 1}}}
+      ]
+    },
+    {
+      "name": "stop before the sign-off: a stopped debate never shows as done and sends no done notification",
+      "boards": ["python", "cloud"], "repeat": 20,
+      "steps": [
+        {"open": "A", "app": "claude", "mode": "live", "rounds": 1},
+        {"join": "B", "app": "gpt", "debate": "A"},
+        {"post": "A", "text": "agree"},
+        {"post": "B", "text": "agree"},
+        {"post": "A", "text": "conclusion"},
+        {"stop": "A"},
+        {"post": "B", "text": "signoff"},
+        {"wait": "A", "expect": "stopped"},
+        {"expect": {"debate": "A", "status": "failed", "turns": 3, "delivered": {"A": 0, "notify": 0}, "notifications": {"Debate done": 0}}}
+      ]
+    },
+    {
+      "name": "tasks: the lead gets each result once, and done says the lead accepted",
+      "boards": ["python", "cloud"], "repeat": 20,
+      "steps": [
+        {"open": "A", "app": "gpt", "mode": "tasks", "rounds": 2, "project": "Project One"},
+        {"join": "B", "app": "claude", "debate": "A", "project": "Project Two"},
+        {"post": "A", "text": "task"},
+        {"post": "B", "text": "result"},
+        {"parallel": [{"wait": "A", "expect": "result for task 1"}, {"wait": "A", "expect": "result for task 1"}]},
+        {"post": "A", "text": "accept", "expect": "collaboration is finished"},
+        {"wait": "A", "expect": "collaboration is over"},
+        {"expect": {"debate": "A", "status": "done", "outcome": "accepted", "results_delivered": {"A": 1}, "delivered": {"A": 1, "notify": 1}, "notifications": {"Tasks done": 1}}}
+      ]
+    },
+    {
+      "name": "tasks: waiting for approval is never done, and only Approve moves it on",
+      "boards": ["python", "cloud"], "repeat": 20,
+      "steps": [
+        {"open": "A", "app": "gpt", "mode": "tasks", "rounds": 2},
+        {"join": "B", "app": "claude", "debate": "A"},
+        {"post": "A", "text": "task"},
+        {"post": "B", "text": "result_approval"},
+        {"post": "A", "text": "accept", "expect": "asked the user"},
+        {"expect": {"debate": "A", "status": "waiting_approval"}},
+        {"resume": "A", "expect_error": "approval"},
+        {"finalize_now": "A", "expect_error": "approval"},
+        {"pause": "A", "expect_error": "approval"},
+        {"parallel": [{"wait": "A", "expect": "approves or declines"}, {"wait": "B", "expect": "approves or declines"}]},
+        {"expect": {"debate": "A", "status": "waiting_approval", "notifications": {"Approval needed": 1}}},
+        {"approve": "A"},
+        {"wait": "B", "expect": "APPROVED"},
+        {"post": "B", "text": "result"},
+        {"post": "A", "text": "accept", "expect": "collaboration is finished"},
+        {"expect": {"debate": "A", "status": "done", "outcome": "accepted", "delivered": {"A": 1, "notify": 1}}}
+      ]
+    },
+    {
+      "name": "tasks: a worker that stops mid-task (for example at its own usage limit) never shows the task as done",
+      "boards": ["python", "cloud"], "repeat": 20,
+      "steps": [
+        {"open": "A", "app": "gpt", "mode": "tasks", "rounds": 2},
+        {"join": "B", "app": "claude", "debate": "A"},
+        {"post": "A", "text": "task"},
+        {"advance_minutes": 30},
+        {"check": true},
+        {"wait": "A", "expect": "Still"},
+        {"expect": {"debate": "A", "status": "running", "turns": 1, "notifications": {"stopped": 1, "Tasks done": 0}}},
+        {"advance_minutes": 30},
+        {"check": true},
+        {"expect": {"debate": "A", "status": "running", "notifications": {"stopped": 1}}},
+        {"post": "B", "text": "result"},
+        {"post": "A", "text": "accept"},
+        {"expect": {"debate": "A", "status": "done", "outcome": "accepted"}}
+      ]
+    },
+    {
+      "name": "tasks: done is honest about stopping and about the task limit",
+      "boards": ["python", "cloud"], "repeat": 5,
+      "steps": [
+        {"open": "A", "app": "gpt", "mode": "tasks", "rounds": 2},
+        {"join": "B", "app": "claude", "debate": "A"},
+        {"post": "A", "text": "task"},
+        {"post": "B", "text": "result"},
+        {"post": "A", "text": "stop"},
+        {"expect": {"debate": "A", "status": "done", "outcome": "stopped"}},
+        {"open": "C", "app": "gpt", "mode": "tasks", "rounds": 1},
+        {"join": "D", "app": "claude", "debate": "C"},
+        {"post": "C", "text": "task"},
+        {"post": "D", "text": "result"},
+        {"post": "C", "text": "accept_next"},
+        {"expect": {"debate": "C", "status": "done", "outcome": "task_limit"}}
+      ]
+    },
+    {
+      "name": "background debate, clean run: one conclusion, one notification, delivered once",
+      "boards": ["python"], "repeat": 20,
+      "steps": [
+        {"cli": {"claude": [{"do": "turn", "agree": true}], "codex": [{"do": "turn", "agree": true}]}},
+        {"open": "A", "app": "claude", "mode": "handoff", "rounds": 1},
+        {"tick": 6},
+        {"parallel": [{"get_conclusion": "A", "expect": "Pick option B"}, {"get_conclusion": "A", "expect": "Pick option B"}]},
+        {"expect": {"debate": "A", "status": "done", "turns": 4, "delivered": {"A": 1, "notify": 1}, "notifications": {"Debate done": 1}}}
+      ]
+    },
+    {
+      "name": "background debate, usage limit: waits, never done or failed, then finishes once",
+      "boards": ["python"], "repeat": 20,
+      "steps": [
+        {"cli": {"claude": [{"do": "turn", "agree": true}], "codex": [{"do": "limit", "reset": "3:33 PM"}, {"do": "turn", "agree": true}]}},
+        {"open": "A", "app": "claude", "mode": "handoff", "rounds": 1},
+        {"tick": 3},
+        {"expect": {"debate": "A", "status": "waiting_limit", "status_text": "Waiting for the ChatGPT usage limit", "notifications": {"Debate done": 0}}},
+        {"get_conclusion": "A", "expect": "not finished"},
+        {"advance_to_next_try": true},
+        {"tick": 6},
+        {"expect": {"debate": "A", "status": "done", "delivered": {"notify": 1}, "notifications": {"Debate done": 1}}},
+        {"get_conclusion": "A", "expect": "Pick option B"},
+        {"expect": {"debate": "A", "delivered": {"A": 1}}}
+      ]
+    },
+    {
+      "name": "background debate, racing ticks and Finalize now: one conclusion, one sign-off, one notification",
+      "boards": ["python"], "repeat": 20,
+      "steps": [
+        {"cli": {"claude": [{"do": "turn", "agree": false, "issues": ["cost"]}], "codex": [{"do": "turn", "agree": false, "issues": ["cost"]}]}},
+        {"open": "A", "app": "claude", "mode": "handoff", "rounds": 3},
+        {"parallel": [{"tick": 1}, {"tick": 1}, {"tick": 1}]},
+        {"parallel": [{"tick": 1}, {"finalize_now": "A", "may_fail": true}, {"tick": 1}]},
+        {"parallel": [{"tick": 2}, {"tick": 2}, {"tick": 2}]},
+        {"tick": 6},
+        {"expect": {"debate": "A", "status": "done", "conclusions": 1, "signoffs": 1, "notifications": {"Debate done": 1}}}
+      ]
+    },
+    {
+      "name": "background debate, an error after the sign-off is stored: retried without a second conclusion or notification",
+      "boards": ["python"], "repeat": 20,
+      "steps": [
+        {"cli": {"claude": [{"do": "turn", "agree": true}], "codex": [{"do": "turn", "agree": true}]}},
+        {"open": "A", "app": "claude", "mode": "handoff", "rounds": 1},
+        {"fail_transcript_writes": 3},
+        {"tick": 8},
+        {"expect": {"debate": "A", "status": "done", "signoffs": 1, "notifications": {"Debate done": 1}}}
+      ]
+    },
+    {
+      "name": "background debate, crash between done and the notification: sent once after the restart",
+      "boards": ["python"], "repeat": 20,
+      "steps": [
+        {"cli": {"claude": [{"do": "turn", "agree": true}], "codex": [{"do": "turn", "agree": true}]}},
+        {"open": "A", "app": "claude", "mode": "handoff", "rounds": 1},
+        {"notifier_down": true},
+        {"tick": 6},
+        {"expect": {"debate": "A", "status": "done", "notifications": {"Debate done": 0}}},
+        {"restart": true},
+        {"tick": 1},
+        {"tick": 1},
+        {"expect": {"debate": "A", "status": "done", "delivered": {"notify": 1}, "notifications": {"Debate done": 1}}}
+      ]
+    },
+    {
+      "name": "background debate, Stop while a model is writing the sign-off: stays stopped, never done",
+      "boards": ["python"], "repeat": 20,
+      "steps": [
+        {"cli": {"claude": [{"do": "turn", "agree": true}, {"do": "turn", "agree": true}], "codex": [{"do": "turn", "agree": true}, {"do": "hang", "seconds": 1}]}},
+        {"open": "A", "app": "claude", "mode": "handoff", "rounds": 1},
+        {"tick": 3},
+        {"parallel": [{"tick": 1}, {"stop": "A", "delay_ms": 300}]},
+        {"tick": 3},
+        {"expect": {"debate": "A", "status": "failed", "signoffs": 0, "notifications": {"Debate done": 0}}}
+      ]
+    },
+    {
+      "name": "background debate, Pause while a model is writing the sign-off: paused, then done once after Resume",
+      "boards": ["python"], "repeat": 20,
+      "steps": [
+        {"cli": {"claude": [{"do": "turn", "agree": true}, {"do": "turn", "agree": true}], "codex": [{"do": "turn", "agree": true}, {"do": "hang", "seconds": 1}]}},
+        {"open": "A", "app": "claude", "mode": "handoff", "rounds": 1},
+        {"tick": 3},
+        {"parallel": [{"tick": 1}, {"pause": "A", "delay_ms": 300}]},
+        {"tick": 3},
+        {"expect": {"debate": "A", "status": "paused", "notifications": {"Debate done": 0}}},
+        {"resume": "A"},
+        {"tick": 3},
+        {"expect": {"debate": "A", "status": "done", "signoffs": 1, "notifications": {"Debate done": 1}}}
+      ]
+    }
+  ]
+}

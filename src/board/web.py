@@ -128,7 +128,7 @@ def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4, tu
 
     ended = d.status in ("done", "failed")
     controls = ""
-    pending = waiting_for_approval(d, turns or []) if d.mode == "tasks" else None
+    pending = waiting_for_approval(d, turns or []) if d.mode == "tasks" and d.status == "waiting_approval" else None
     if pending is not None:
         items = "".join(f"<li>{html.escape(x)}</li>" for x in pending.open_issues)
         controls += f"""<div class="card"><strong>Your approval is needed</strong>
@@ -146,12 +146,16 @@ conclusion.</p><form method="post" action="/d/{d.id}/extend"><div class="row">
 <select name="rounds">{options}</select><button>Continue</button></div>
 <label>What should they settle? (optional)<textarea name="text"></textarea></label></form></div>"""
     if not ended:
-        buttons = []
-        if d.status == "paused":
-            buttons.append(("resume", "Resume", ""))
-        else:
-            buttons.append(("pause", "Pause", "secondary"))
-        buttons += [("finalize", "Finalize now", "secondary"), ("stop", "Stop", "secondary")]
+        from board.transitions import TRIGGERS
+
+        def offered(trigger: str) -> bool:  # only the buttons the status table allows right now
+            t = TRIGGERS[trigger]
+            return d.status in t["from"] and d.mode in t["modes"]
+
+        buttons = [(a, label, c) for trigger, a, label, c in (
+            ("user_resume", "resume", "Resume", ""), ("user_pause", "pause", "Pause", "secondary"),
+            ("user_finalize", "finalize", "Finalize now", "secondary"), ("user_stop", "stop", "Stop", "secondary"),
+        ) if offered(trigger)]
         btns = "".join(f'<form method="post" action="/d/{d.id}/{a}"><button class="{c}">{label}</button></form>'
                        for a, label, c in buttons)
         controls += f"""<div class="card"><div class="row">{btns}</div>

@@ -89,7 +89,8 @@ def test_conclusion_only_when_done(env):
     assert "not finished yet" in tools.get_conclusion(env.store, env.settings, d_id)
     add_turn(env, d_id, 1, kind="conclusion")
     add_turn(env, d_id, 2, kind="signoff")
-    env.store.update_debate(d_id, status="done")
+    env.store.transition(d_id, "start_final")
+    env.store.transition(d_id, "signed_off")
     text = tools.get_conclusion(env.store, env.settings, d_id)
     assert text.startswith("# Conclusion: After-hours calls") and "signed off on it" in text
 

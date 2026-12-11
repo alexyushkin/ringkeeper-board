@@ -12,9 +12,11 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from board import transitions
 from board.models import Comment, Debate, DebateSettings, Document, SavedContext, Seat, ToolCall, Turn
+from board.transitions import TransitionRefused
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # Every row belongs to one user. A self-hosted board has a single user, the owner, with id 1; rows from
 # before accounts existed belong to the owner too.
@@ -139,7 +141,34 @@ CREATE TABLE IF NOT EXISTS relay_tokens (
     author TEXT NOT NULL,
     expires_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS deliveries (
+    id INTEGER PRIMARY KEY,
+    debate_id TEXT NOT NULL REFERENCES debates(id) ON DELETE CASCADE,
+    result_id TEXT NOT NULL,
+    target TEXT NOT NULL,
+    content TEXT NOT NULL DEFAULT '',
+    delivered_at REAL NOT NULL,
+    UNIQUE (debate_id, result_id, target)
+);
+CREATE TABLE IF NOT EXISTS outbox (
+    id INTEGER PRIMARY KEY,
+    debate_id TEXT NOT NULL REFERENCES debates(id) ON DELETE CASCADE,
+    key TEXT NOT NULL UNIQUE,
+    result_id TEXT NOT NULL DEFAULT '',
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL,
+    link TEXT NOT NULL DEFAULT '',
+    urgent INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    next_try_at REAL NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    sent_at REAL
+);
+CREATE INDEX IF NOT EXISTS outbox_due ON outbox (sent_at, next_try_at);
 """
+
+DELIVERY_NOTIFY = "notify"  # the delivery target for the phone notification
 
 
 def _add_users(conn: sqlite3.Connection) -> None:
@@ -157,8 +186,32 @@ def _add_users(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS debates_user ON debates (user_id, created_at)")
 
 
+def _add_v4(conn: sqlite3.Connection, now: float) -> None:
+    """Files from schema version 3 and older: task outcome, seat handles, and the two new statuses."""
+    debate_cols = {r[1] for r in conn.execute("PRAGMA table_info(debates)")}
+    if "outcome" not in debate_cols:
+        conn.execute("ALTER TABLE debates ADD COLUMN outcome TEXT NOT NULL DEFAULT ''")
+    seat_cols = {r[1] for r in conn.execute("PRAGMA table_info(live_seats)")}
+    for col, decl in (("handle", "TEXT"), ("openai_session", "TEXT NOT NULL DEFAULT ''"),
+                      ("session_mismatches", "INTEGER NOT NULL DEFAULT 0")):
+        if col not in seat_cols:
+            conn.execute(f"ALTER TABLE live_seats ADD COLUMN {col} {decl}")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS live_seats_handle ON live_seats (handle) WHERE handle IS NOT NULL")
+    # Task sessions used "paused" for waiting on the user's approval; usage-limit waits kept the status.
+    conn.execute("""UPDATE debates SET status = 'waiting_approval'
+                    WHERE mode = 'tasks' AND status = 'paused' AND wait_reason LIKE 'Waiting for your approval%'""")
+    conn.execute("""UPDATE debates SET status = 'waiting_limit'
+                    WHERE status IN ('open', 'running', 'finalizing') AND limit_waits > 0 AND next_run_at > ?
+                    AND wait_reason LIKE '%usage limit%'""", (now,))
+
+
 def new_id() -> str:
     return "d" + secrets.token_hex(4)
+
+
+def new_handle() -> str:
+    """A board-issued key a chat keeps for one side of one debate."""
+    return "h-" + secrets.token_hex(5)
 
 
 class Store:
@@ -179,12 +232,28 @@ class Store:
             if "kind" not in cols:  # files from schema version 1
                 conn.execute("ALTER TABLE documents ADD COLUMN kind TEXT NOT NULL DEFAULT 'document'")
             _add_users(conn)
+            _add_v4(conn, clock())
             conn.execute("INSERT OR IGNORE INTO users (id, email, name, created_at) VALUES (?, NULL, 'Owner', ?)",
                          (OWNER_ID, clock()))
             conn.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
             conn.commit()
         finally:
             conn.close()
+
+    @contextmanager
+    def tx(self) -> Iterator[sqlite3.Connection]:
+        """One transaction for several changes that must happen together, e.g. storing the sign-off, marking the
+        debate done and queueing the notification. Pass the connection as `c=` to the methods below."""
+        with self._conn() as c:
+            yield c
+
+    @contextmanager
+    def _use(self, c: sqlite3.Connection | None) -> Iterator[sqlite3.Connection]:
+        if c is not None:
+            yield c
+        else:
+            with self._conn() as conn:
+                yield conn
 
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
@@ -271,6 +340,7 @@ class Store:
             allow_writes=bool(row["allow_writes"]), next_run_at=row["next_run_at"],
             wait_reason=row["wait_reason"], failures=row["failures"], limit_waits=row["limit_waits"],
             last_error=row["last_error"], created_at=row["created_at"], updated_at=row["updated_at"],
+            outcome=row["outcome"],
         )
 
     def get_debate(self, debate_id: str) -> Debate | None:
@@ -292,19 +362,20 @@ class Store:
     def due_debates(self, now: float) -> list[str]:
         with self._conn() as c:
             rows = c.execute(
-                """SELECT id FROM debates WHERE status IN ('open','running','finalizing')
+                """SELECT id FROM debates WHERE status IN ('open','running','finalizing','waiting_limit')
                    AND mode = 'handoff' AND next_run_at <= ? ORDER BY next_run_at""",
                 (now,),
             ).fetchall()
         return [r["id"] for r in rows]
 
-    _UPDATABLE = {"title", "status", "mode", "focus", "client", "allow_writes", "next_run_at",
+    # Status and outcome are not here on purpose: they change only through transition().
+    _UPDATABLE = {"title", "mode", "focus", "client", "allow_writes", "next_run_at",
                   "wait_reason", "failures", "limit_waits", "last_error"}
 
-    def update_debate(self, debate_id: str, **fields) -> None:
+    def update_debate(self, debate_id: str, c: sqlite3.Connection | None = None, **fields) -> None:
         bad = set(fields) - self._UPDATABLE - {"settings"}
         if bad:
-            raise ValueError(f"cannot update {bad}")
+            raise ValueError(f"cannot update {bad}" + (" (use transition())" if "status" in bad else ""))
         cols, vals = [], []
         for k, v in fields.items():
             if k == "settings":
@@ -316,10 +387,50 @@ class Store:
         cols.append("updated_at = ?")
         vals.append(self.clock())
         where, args = self._mine()
-        with self._conn() as c:
+        with self._use(c) as c:
             cur = c.execute(f"UPDATE debates SET {', '.join(cols)} WHERE id = ?" + where, (*vals, debate_id, *args))
             if cur.rowcount == 0 and self.user_id is not None:
                 raise NotYours(f"There is no debate {debate_id}.")
+
+    # --- status changes: the only way a status moves -----------------------------------------
+
+    def transition(self, debate_id: str, trigger: str, to: str | None = None, *, c: sqlite3.Connection | None = None,
+                   outcome: str | None = None, **fields) -> str:
+        """Move a debate's status through the allowed-transitions table, checked against the status stored
+        right now and the trigger's guard, in one transaction with any other `fields`. Returns the new
+        status; raises TransitionRefused (plain language) when the table doesn't allow it."""
+        where, args = self._mine()
+        with self._use(c) as c:
+            row = c.execute("SELECT status, mode, settings_json FROM debates WHERE id = ?" + where,
+                            (debate_id, *args)).fetchone()
+            if row is None:
+                raise NotYours(f"There is no debate {debate_id}.")
+            target = transitions.check(trigger, row["status"], row["mode"], to)
+            guard = transitions.TRIGGERS[trigger].get("guard")
+            if guard == "conclusion_and_signoff":
+                restart = DebateSettings.from_dict(json.loads(row["settings_json"])).restart_at_turn
+                kinds = [r["kind"] for r in c.execute(
+                    "SELECT kind FROM turns WHERE debate_id = ? ORDER BY id", (debate_id,)).fetchall()][restart:]
+                last_conclusion = max((i for i, k in enumerate(kinds) if k == "conclusion"), default=-1)
+                if last_conclusion < 0 or "signoff" not in kinds[last_conclusion + 1:]:
+                    raise TransitionRefused("The debate can't be done before its conclusion is signed off or "
+                                            "dissented.")
+            if guard == "task_outcome" and outcome not in transitions.TASK_OUTCOMES:
+                raise TransitionRefused("A task session can only be done when the lead accepted, stopped, or reached "
+                                        "the task limit.")
+            self.update_debate(debate_id, c=c, **fields)
+            c.execute("UPDATE debates SET status = ?" + (", outcome = ?" if outcome is not None else "") +
+                      " WHERE id = ?", (target, *([outcome] if outcome is not None else []), debate_id))
+            return target
+
+    def turn_count(self, debate_id: str, c: sqlite3.Connection | None = None) -> int:
+        with self._use(c) as c:
+            return c.execute("SELECT COUNT(*) FROM turns WHERE debate_id = ?", (debate_id,)).fetchone()[0]
+
+    def status_of(self, debate_id: str, c: sqlite3.Connection | None = None) -> str | None:
+        with self._use(c) as c:
+            row = c.execute("SELECT status FROM debates WHERE id = ?", (debate_id,)).fetchone()
+        return row["status"] if row else None
 
     # --- per-debate lease: never two turns of one debate at once, even across processes ---
 
@@ -347,8 +458,8 @@ class Store:
                              (debate_id,)).fetchall()
         return [Document(r["name"], r["content"], r["kind"]) for r in rows]
 
-    def add_turn(self, turn: Turn) -> Turn:
-        with self._conn() as c:
+    def add_turn(self, turn: Turn, c: sqlite3.Connection | None = None) -> Turn:
+        with self._use(c) as c:
             self._guard(c, turn.debate_id)
             cur = c.execute(
                 """INSERT INTO turns (debate_id, round, author, role, kind, content, agree,
@@ -376,9 +487,9 @@ class Store:
             for r in rows
         ]
 
-    def add_comment(self, debate_id: str, text: str) -> Comment:
+    def add_comment(self, debate_id: str, text: str, c: sqlite3.Connection | None = None) -> Comment:
         comment = Comment(debate_id=debate_id, text=text, created_at=self.clock())
-        with self._conn() as c:
+        with self._use(c) as c:
             self._guard(c, debate_id)
             comment.id = c.execute("INSERT INTO comments (debate_id, text, created_at) VALUES (?,?,?)",
                                    (debate_id, text, comment.created_at)).lastrowid
@@ -391,8 +502,8 @@ class Store:
         return [Comment(debate_id=r["debate_id"], text=r["text"], created_at=r["created_at"],
                         used_in_turn=r["used_in_turn"], id=r["id"]) for r in rows]
 
-    def mark_comments_used(self, debate_id: str, turn_id: int) -> None:
-        with self._conn() as c:
+    def mark_comments_used(self, debate_id: str, turn_id: int, c: sqlite3.Connection | None = None) -> None:
+        with self._use(c) as c:
             self._guard(c, debate_id)
             c.execute("UPDATE comments SET used_in_turn = ? WHERE debate_id = ? AND used_in_turn IS NULL",
                       (turn_id, debate_id))
@@ -506,17 +617,38 @@ class Store:
         with self._conn() as c:
             self._guard(c, debate_id)
             rows = c.execute("SELECT * FROM live_seats WHERE debate_id = ?", (debate_id,)).fetchall()
-        return {r["author"]: Seat(debate_id=r["debate_id"], author=r["author"], joined_at=r["joined_at"],
-                                  last_seen=r["last_seen"], project=r["project"], chat=r["chat"], link=r["link"],
-                                  stand_in=bool(r["stand_in"]), nudged_for=r["nudged_for"]) for r in rows}
+        return {r["author"]: self._seat(r) for r in rows}
 
-    _SEAT_FIELDS = {"joined_at", "last_seen", "project", "chat", "link", "stand_in", "nudged_for"}
+    @staticmethod
+    def _seat(r: sqlite3.Row) -> Seat:
+        return Seat(debate_id=r["debate_id"], author=r["author"], joined_at=r["joined_at"], last_seen=r["last_seen"],
+                    project=r["project"], chat=r["chat"], link=r["link"], stand_in=bool(r["stand_in"]),
+                    nudged_for=r["nudged_for"], handle=r["handle"] or "", openai_session=r["openai_session"],
+                    session_mismatches=r["session_mismatches"])
 
-    def set_seat(self, debate_id: str, author: str, **fields) -> None:
+    def seat_by_handle(self, handle: str) -> Seat | None:
+        """The seat a chat's handle belongs to, in any of this user's debates."""
+        with self._conn() as c:
+            row = c.execute("SELECT * FROM live_seats WHERE handle = ?", ((handle or "").strip(),)).fetchone()
+            if row is None:
+                return None
+            self._guard(c, row["debate_id"])
+        return self._seat(row)
+
+    def issue_handle(self, debate_id: str, author: str, c: sqlite3.Connection | None = None) -> str:
+        """A new handle for this side: whoever takes the side now holds the debate's results for it."""
+        handle = new_handle()
+        self.set_seat(debate_id, author, c=c, handle=handle)
+        return handle
+
+    _SEAT_FIELDS = {"joined_at", "last_seen", "project", "chat", "link", "stand_in", "nudged_for", "handle",
+                    "openai_session", "session_mismatches"}
+
+    def set_seat(self, debate_id: str, author: str, c: sqlite3.Connection | None = None, **fields) -> None:
         bad = set(fields) - self._SEAT_FIELDS
         if bad:
             raise ValueError(f"cannot set {bad}")
-        with self._conn() as c:
+        with self._use(c) as c:
             self._guard(c, debate_id)
             c.execute("INSERT OR IGNORE INTO live_seats (debate_id, author) VALUES (?, ?)", (debate_id, author))
             if fields:
@@ -529,5 +661,67 @@ class Store:
         with self._conn() as c:
             where, args = self._mine()
             rows = c.execute("""SELECT id FROM debates WHERE mode IN ('live', 'tasks')
-                                AND status IN ('open','running','finalizing')""" + where, args).fetchall()
+                                AND status IN ('open','running','finalizing','waiting_limit')""" + where, args).fetchall()
         return [r["id"] for r in rows]
+
+    # --- deliveries: each result reaches each target once ---------------------------------------
+
+    def record_delivery(self, debate_id: str, result_id: str, target: str, content: str = "",
+                        c: sqlite3.Connection | None = None) -> bool:
+        """Note that `result_id` reached `target` (a seat handle, or "notify" for the phone). Returns True the
+        first time only; later calls change nothing, so delivering again is harmless."""
+        with self._use(c) as c:
+            cur = c.execute("""INSERT OR IGNORE INTO deliveries (debate_id, result_id, target, content, delivered_at)
+                               VALUES (?,?,?,?,?)""", (debate_id, result_id, target, content, self.clock()))
+            return cur.rowcount == 1
+
+    def deliveries(self, debate_id: str) -> list[dict]:
+        with self._conn() as c:
+            self._guard(c, debate_id)
+            rows = c.execute("SELECT * FROM deliveries WHERE debate_id = ? ORDER BY id", (debate_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    # --- the notification outbox: written with the change it announces, sent until it goes through ------
+
+    def enqueue(self, debate_id: str, key: str, subject: str, body: str, link: str = "", urgent: bool = False,
+                result_id: str = "", c: sqlite3.Connection | None = None) -> bool:
+        """Queue a notification once per key. Returns False when that key was already queued."""
+        now = self.clock()
+        with self._use(c) as c:
+            cur = c.execute("""INSERT OR IGNORE INTO outbox (debate_id, key, result_id, subject, body, link, urgent,
+                               created_at, next_try_at) VALUES (?,?,?,?,?,?,?,?,?)""",
+                            (debate_id, key, result_id, subject, body, link, int(urgent), now, now))
+            return cur.rowcount == 1
+
+    def due_outbox(self, now: float) -> list[dict]:
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM outbox WHERE sent_at IS NULL AND next_try_at <= ? ORDER BY id",
+                             (now,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def claim_outbox(self, item_id: int, now: float, hold: float = 120) -> bool:
+        """Take one queued notification to send, so two senders never send the same one."""
+        with self._conn() as c:
+            cur = c.execute("UPDATE outbox SET next_try_at = ? WHERE id = ? AND sent_at IS NULL AND next_try_at <= ?",
+                            (now + hold, item_id, now))
+            return cur.rowcount == 1
+
+    def outbox_sent(self, item: dict) -> None:
+        with self._conn() as c:
+            c.execute("UPDATE outbox SET sent_at = ?, attempts = attempts + 1, last_error = '' WHERE id = ?",
+                      (self.clock(), item["id"]))
+            self.record_delivery(item["debate_id"], item["result_id"] or item["key"], DELIVERY_NOTIFY, item["subject"], c=c)
+
+    def outbox_failed(self, item: dict, error: str, retry_in: float) -> None:
+        with self._conn() as c:
+            c.execute("UPDATE outbox SET attempts = attempts + 1, last_error = ?, next_try_at = ? WHERE id = ?",
+                      (error[:300], self.clock() + retry_in, item["id"]))
+
+    def retry_outbox_now(self) -> None:
+        with self._conn() as c:
+            c.execute("UPDATE outbox SET next_try_at = ? WHERE sent_at IS NULL", (self.clock(),))
+
+    def outbox(self, debate_id: str) -> list[dict]:
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM outbox WHERE debate_id = ? ORDER BY id", (debate_id,)).fetchall()
+        return [dict(r) for r in rows]

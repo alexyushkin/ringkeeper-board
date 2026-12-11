@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from board import notify
 from board.notify import LogNotifier, Notifiers, NtfyNotifier
 
@@ -39,10 +41,11 @@ def test_long_messages_are_cut():
     assert len(msg["title"]) == 250 and len(msg["message"]) == 3500 and "click" not in msg
 
 
-def test_a_failed_send_is_logged_and_never_raises(tmp_path, capsys):
+def test_a_failed_push_is_logged_and_then_raised_so_the_outbox_retries(tmp_path, capsys):
     log = LogNotifier(tmp_path / "n.log", echo=False)
     both = Notifiers(log, NtfyNotifier("https://n", "t", post=Capture(fail=True)), log=log)
-    both.send("Debate done: x", "body", link="https://board.example/d/d1")
+    with pytest.raises(RuntimeError, match="network is down"):
+        both.send("Debate done: x", "body", link="https://board.example/d/d1")
     assert log.sent[0] == ("Debate done: x", "body\n\nhttps://board.example/d/d1")
     assert log.sent[1][0] == "Notification not sent" and "network is down" in log.sent[1][1]
     assert "Could not send" in capsys.readouterr().out

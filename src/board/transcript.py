@@ -7,15 +7,7 @@ from datetime import datetime
 
 from board.brief import Brief
 from board.models import DISPLAY, Comment, Debate, ToolCall, Turn
-
-STATUS_WORDS = {
-    "open": "Waiting to start",
-    "running": "Debating",
-    "paused": "Paused",
-    "finalizing": "Writing the conclusion",
-    "done": "Done",
-    "failed": "Stopped",
-}
+from board.transitions import STATUS_WORDS  # one list of status words, shared with the cloud board
 
 
 def _when(ts: float) -> str:
@@ -23,8 +15,10 @@ def _when(ts: float) -> str:
 
 
 def summary_line(debate: Debate) -> str:
+    if debate.status in ("waiting_limit", "waiting_approval") and debate.wait_reason:
+        return debate.wait_reason.rstrip(".")  # e.g. "Waiting for the Claude usage limit, next try at 14:30"
     line = STATUS_WORDS.get(debate.status, debate.status)
-    if debate.wait_reason and debate.status in ("open", "running", "finalizing", "paused"):
+    if debate.wait_reason and debate.status not in ("done", "failed"):
         line += f". {debate.wait_reason}"
     return line
 

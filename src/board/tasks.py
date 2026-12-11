@@ -148,31 +148,59 @@ def parse(st: Step, content: str, turns: list[Turn]):
     return parsed
 
 
-def after_post(store: Store, s: Settings, notifier, d: Debate, turn: Turn) -> str:
-    """Move the session along after a post and tell the user what needs them."""
+def outcome_of(turns: list[Turn]) -> str:
+    """How a finished task session ended, for the honest "done": the lead accepted the last task, stopped, or
+    assigned another task past the limit."""
+    last = turns[-1] if turns else None
+    if last is not None and last.kind == "review" and last.sections.get("Verdict") == "stop":
+        return "stopped"
+    if last is not None and last.kind == "review" and last.sections.get("Task"):
+        return "task_limit"
+    return "accepted"
+
+
+def post(store: Store, s: Settings, d: Debate, st: Step, me: str, content: str, parsed, started: float, now: float,
+         before: list[Turn]) -> str:
+    """Store a task-mode post and move the session on, in one transaction that re-reads the status first."""
     from board.engine import next_step
 
-    turns = store.turns(d.id)
-    link = f"{s.public_url}/d/{d.id}"
-    d = store.get_debate(d.id)
-    pending = waiting_for_approval(d, turns)
-    if pending is not None:
-        notes = " ".join(turn.sections.get("Notes", "").split())[:400]
-        store.update_debate(d.id, status="paused",
-                            wait_reason="Waiting for your approval: " + "; ".join(pending.open_issues)[:400])
-        _send(notifier, f"Approval needed: {d.title}",
-              f"Your {DISPLAY[turn.author]} chat accepted the result. Your {DISPLAY[pending.author]} chat wants to: "
-              + "; ".join(pending.open_issues)[:800] + (f"\n\nReview: {notes}" if notes else "")
-              + "\n\nApprove or decline on the board page.", link, urgent=True)
-        return ("Posted. You accepted a result that lists actions needing the user's approval, so the board asked "
-                "the user. Call wait_for_turn again; it continues once they approve or decline.")
-    if turn.kind == "result" and turn.open_issues:
-        return ("Posted. The lead reviews it first; the user is asked only about actions the lead accepts. Call "
-                "wait_for_turn again.")
-    if next_step(d, turns) is None:
-        store.update_debate(d.id, status="done", wait_reason="")
-        _send(notifier, f"Tasks done: {d.title}", summary(turns, d), link)
-        return "Posted. The collaboration is finished.\n\n" + summary(turns, d)
+    with store.tx() as c:
+        status = store.status_of(d.id, c)
+        if status not in ("open", "running"):
+            return f"Nothing was posted: this task session is {status.replace('_', ' ')}."
+        if store.turn_count(d.id, c) != len(before):
+            return "Nothing was posted: this turn was already posted (a repeated call). Call wait_for_turn."
+        turn = store.add_turn(Turn(
+            debate_id=d.id, round=st.round, author=me, role=st.role, kind=st.kind, content=content.strip(),
+            open_issues=parsed.open_issues,
+            sections=parsed.sections | ({"Verdict": parsed.verdict} if parsed.verdict else {}),
+            started_at=started, finished_at=now), c=c)
+        store.mark_comments_used(d.id, turn.id, c=c)
+        if status == "open":
+            store.transition(d.id, "start_turn", c=c)
+        turns = [*before, turn]
+        link = f"{s.public_url}/d/{d.id}"
+        running = Debate(**{**d.__dict__, "status": "running"})
+        pending = waiting_for_approval(running, turns)
+        if pending is not None:
+            notes = " ".join(turn.sections.get("Notes", "").split())[:400]
+            store.transition(d.id, "needs_approval", c=c,
+                             wait_reason=("Waiting for your approval: " + "; ".join(pending.open_issues))[:430])
+            store.enqueue(d.id, f"approval:{d.id}:{turn.id}", f"Approval needed: {d.title}",
+                          f"Your {DISPLAY[turn.author]} chat accepted the result. Your {DISPLAY[pending.author]} chat "
+                          f"wants to: " + "; ".join(pending.open_issues)[:800] + (f"\n\nReview: {notes}" if notes else "")
+                          + "\n\nApprove or decline on the board page.", link=link, urgent=True, c=c)
+            return ("Posted. You accepted a result that lists actions needing the user's approval, so the board asked "
+                    "the user. Call wait_for_turn again; it continues once they approve or decline.")
+        if turn.kind == "result" and turn.open_issues:
+            return ("Posted. The lead reviews it first; the user is asked only about actions the lead accepts. Call "
+                    "wait_for_turn again.")
+        if next_step(running, turns) is None:
+            outcome = outcome_of(turns)
+            store.transition(d.id, "tasks_ended", c=c, outcome=outcome, wait_reason="")
+            store.enqueue(d.id, f"tasks_done:{d.id}:{turn.id}", f"Tasks done: {d.title}", summary(turns, d), link=link,
+                          result_id=f"outcome:{turn.id}", c=c)
+            return "Posted. The collaboration is finished.\n\n" + summary(turns, d)
     return "Posted. Now call wait_for_turn again."
 
 
@@ -202,16 +230,17 @@ def decide(store: Store, debate_id: str, approve: bool, note: str = "") -> None:
 
     d = store.get_debate(debate_id)
     turns = store.turns(debate_id) if d else []
-    pending = waiting_for_approval(d, turns) if d and d.mode == "tasks" else None
+    pending = waiting_for_approval(d, turns) if d and d.mode == "tasks" and d.status == "waiting_approval" else None
     if pending is None:
         raise DebateError("Nothing in this session is waiting for your approval.")
     d.settings.approval_turn = turns.index(pending)
     d.settings.approval = "approved" if approve else "declined"
     d.settings.approval_decided_at = len(turns)
-    store.update_debate(debate_id, settings=d.settings, status="running", wait_reason="")
     word = "approved" if approve else "declined"
-    store.add_comment(debate_id, f"The user {word}: " + "; ".join(pending.open_issues)
-                      + (f". Note: {note.strip()}" if note.strip() else ""))
+    with store.tx() as c:
+        store.transition(debate_id, "approved" if approve else "declined", c=c, settings=d.settings, wait_reason="")
+        store.add_comment(debate_id, f"The user {word}: " + "; ".join(pending.open_issues)
+                          + (f". Note: {note.strip()}" if note.strip() else ""), c=c)
 
 
 def _send(notifier, subject: str, body: str, link: str, urgent: bool = False) -> None:
@@ -223,5 +252,5 @@ def _send(notifier, subject: str, body: str, link: str, urgent: bool = False) ->
         print(f"Could not send a task-mode notification: {e!r}", flush=True)
 
 
-__all__ = ["TASK_RULES", "task_text", "parse", "after_post", "decide", "over_text", "approval_wait_text",
+__all__ = ["TASK_RULES", "task_text", "parse", "post", "outcome_of", "decide", "over_text", "approval_wait_text",
            "MAX_TASKS_DEFAULT", "MAX_TASKS_CAP", "REVIEW_SECTIONS"]

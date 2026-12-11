@@ -310,17 +310,20 @@ class CodexAgent:
                     name = item.get("tool") or item.get("query") or item.get("command") or kind
                     tool_uses.append({"tool": kind, "input": _short(name)})
         res = AgentResult(status="failed", tool_uses=tool_uses, log_path=str(log_path))
-        message = " ".join(errors + [stderr])
+        # A finished turn wins: stderr can mention "rate limit" or "429" (a web search or a tool retrying) on a
+        # perfectly good turn, and throwing that turn away would waste usage.
+        if code == 0 and out_file.exists() and out_file.read_text("utf-8").strip():
+            res.status, res.text = "ok", out_file.read_text("utf-8")
+            return res
+        # Only Codex's own error events say it hit a usage limit; random stderr lines never count.
+        message = " ".join(errors)
         if LIMIT_RE.search(message):
             res.status = "limit"
             res.reset_at = parse_reset_text(message, now)
-            res.error = _short(errors[0] if errors else stderr, 300)
+            res.error = _short(errors[0], 300)
             return res
         if code is None:
             res.error = f"ChatGPT did not finish within {timeout // 60} minutes."
-            return res
-        if code == 0 and out_file.exists() and out_file.read_text("utf-8").strip():
-            res.status, res.text = "ok", out_file.read_text("utf-8")
             return res
         res.error = _short(errors[0] if errors else (stderr or f"Codex exited with code {code} and gave no turn."), 400)
         return res

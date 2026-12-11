@@ -19,6 +19,7 @@ from board.engine import Step, finished_debating, latest, next_step, stop_reason
 from board.models import DISPLAY, Debate, Turn
 from board.notify import Notifier
 from board.store import Store
+from board.transitions import TransitionRefused
 from board.turnfmt import FormatError, Parsed, parse_conclusion, parse_signoff, parse_turn
 
 LIMIT_BACKOFF_START = 30 * 60
@@ -77,7 +78,9 @@ class Runner:
     # --- the loop ----------------------------------------------------------------------
 
     def tick(self) -> list[StepOutcome]:
-        return [self.step(i) for i in self.store.due_debates(self.clock())]
+        out = [self.step(i) for i in self.store.due_debates(self.clock())]
+        self.flush_outbox()
+        return out
 
     def run_forever(self, poll: float = 30) -> None:
         while True:
@@ -89,7 +92,7 @@ class Runner:
         announced = 0.0
         while True:
             d = self.store.get_debate(debate_id)
-            if d.status in ("done", "failed", "paused"):
+            if d.status in ("done", "failed", "paused", "waiting_approval"):
                 return d
             wait = d.next_run_at - self.clock()
             if wait > 0:
@@ -105,40 +108,67 @@ class Runner:
     def step(self, debate_id: str) -> StepOutcome:
         d = self.store.get_debate(debate_id)
         lease = (d.settings.turn_timeout if d else self.s.turn_timeout) * 2 + 300
-        if not self.store.acquire_lease(debate_id, self.owner, lease):
+        # Each step holds its own lease, so two threads of one runner can't run the same debate at once either.
+        owner = f"{self.owner}:{uuid.uuid4().hex[:8]}"
+        if not self.store.acquire_lease(debate_id, owner, lease):
             return StepOutcome("busy", "")
         try:
             return self._step(debate_id)
         finally:
-            self.store.release_lease(debate_id, self.owner)
+            self.store.release_lease(debate_id, owner)
+            self.flush_outbox()
+
+    def on_start(self) -> None:
+        """When the board starts: notifications still queued from before (a crash, an outage) go out now."""
+        self.store.retry_outbox_now()
+        self.flush_outbox()
 
     # --- one step ----------------------------------------------------------------------
 
     def _step(self, debate_id: str) -> StepOutcome:
         d = self.store.get_debate(debate_id)
+        if d is None:
+            return StepOutcome("idle", "")
         turns = self.store.turns(debate_id)
         st = next_step(d, turns, now=self.clock())
         if st is None:
+            if d.status == "finalizing" and signed_off(d, turns):
+                # The sign-off is stored but the debate isn't done: it was posted while the debate was paused,
+                # or the board stopped in between. Finish it now, exactly once.
+                return self._finish(d, turns)
             return StepOutcome("idle", "")
-        if d.status == "open":
-            self.store.update_debate(debate_id, status="running")
-            d.status = "running"
-        if st.kind != "turn" and d.status != "finalizing":
-            self.store.update_debate(debate_id, status="finalizing")
-            d.status = "finalizing"
+        try:
+            status = self.store.transition(debate_id, "start_turn" if st.kind == "turn" else "start_final")
+        except TransitionRefused:
+            return StepOutcome("idle", "")
+        d.status = status
 
         started = self.clock()
         result, parsed = self._run_with_retry(d, st, turns)
         now = self.clock()
 
         if result.status == "ok" and parsed is not None:
-            out = self._store_success(d, st, result, parsed, started, now)
+            out = self._store_success(d, st, result, parsed, started, now, turns)
         elif result.status == "limit":
             out = self._store_limit(d, st, result, now)
         else:
             out = self._store_failure(d, st, result, now)
-        self.write_transcript(debate_id)
+        self.safe_transcript(debate_id)
         return out
+
+    def safe_transcript(self, debate_id: str) -> None:
+        """Rewrite the transcript file. A failure here (disk, Obsidian) is logged and never undoes or blocks a
+        stored turn, a status change or a notification: those are already committed."""
+        try:
+            self.write_transcript(debate_id)
+        except Exception as e:
+            print(f"Could not write the transcript of {debate_id}: {e!r}", flush=True)
+
+    def _finish(self, d: Debate, turns: list[Turn]) -> StepOutcome:
+        if not finish_signed(self.store, self.s, d.id):
+            return StepOutcome("idle", "")
+        self.safe_transcript(d.id)
+        return StepOutcome("done", "The debate is done.")
 
     def _run_with_retry(self, d: Debate, st: Step, turns: list[Turn]) -> tuple[AgentResult, Parsed | None]:
         agent = self.agents[st.author]
@@ -180,31 +210,44 @@ class Runner:
         return result, None
 
     def _store_success(self, d: Debate, st: Step, result: AgentResult, parsed: Parsed,
-                       started: float, now: float) -> StepOutcome:
-        turn = self.store.add_turn(Turn(
-            debate_id=d.id, round=st.round, author=st.author, role=st.role, kind=st.kind,
-            content=result.text.strip(), agree=parsed.agree if st.kind == "turn" else None,
-            open_issues=parsed.open_issues, sections=parsed.sections | ({"Verdict": parsed.verdict} if parsed.verdict else {}),
-            tool_log=result.tool_uses, log_path=result.log_path, started_at=started, finished_at=now,
-        ))
-        self.store.mark_comments_used(d.id, turn.id)
+                       started: float, now: float, before: list[Turn]) -> StepOutcome:
+        """Store a finished turn and move the debate on, in one transaction that first re-reads the status: the
+        user may have paused or stopped the debate while the model was writing."""
         name = DISPLAY[st.author]
         common = dict(failures=0, limit_waits=0, last_error="", wait_reason="")
-        if st.kind == "signoff":
-            self.store.update_debate(d.id, status="done", next_run_at=now, **common)
-            self.write_transcript(d.id)
-            self._notify_done(d.id)
-            verdict = "signed off" if parsed.verdict == "sign-off" else "dissented"
-            return StepOutcome("done", f"{name} {verdict}. The debate is done.")
-        if st.kind == "conclusion":
-            self.store.update_debate(d.id, next_run_at=now, **common)
-            return StepOutcome("stored", f"{name} wrote the conclusion.")
-        turns = self.store.turns(d.id)
-        if finished_debating(d, turns, now):
-            self.store.update_debate(d.id, status="finalizing", next_run_at=now, **common)
-            return StepOutcome("stored", f"Round {st.round}: {name} ({st.role}) posted. Debate over: "
-                                         f"{stop_reason(d, turns, now)}.")
-        self.store.update_debate(d.id, next_run_at=now + d.settings.turn_interval, **common)
+        with self.store.tx() as c:
+            status = self.store.status_of(d.id, c)
+            if status in ("failed", "done"):
+                return StepOutcome("idle", f"{name} finished after the debate had ended; its answer was not used.")
+            if self.store.turn_count(d.id, c) != len(before):
+                # Another post got in first (a retried call, a second runner thread): this turn is already taken.
+                return StepOutcome("idle", "this turn was already posted, so this copy was not stored.")
+            turn = self.store.add_turn(Turn(
+                debate_id=d.id, round=st.round, author=st.author, role=st.role, kind=st.kind,
+                content=result.text.strip(), agree=parsed.agree if st.kind == "turn" else None,
+                open_issues=parsed.open_issues,
+                sections=parsed.sections | ({"Verdict": parsed.verdict} if parsed.verdict else {}),
+                tool_log=result.tool_uses, log_path=result.log_path, started_at=started, finished_at=now,
+            ), c=c)
+            self.store.mark_comments_used(d.id, turn.id, c=c)
+            turns = [*before, turn]
+            if status not in ("running", "finalizing", "open"):
+                # Paused while the model was writing: keep its work, leave the status for the user.
+                self.store.update_debate(d.id, c=c, failures=0, limit_waits=0, last_error="")
+                return StepOutcome("stored", f"{name} finished while the debate was paused; its turn is kept.")
+            if st.kind == "signoff":
+                self.store.transition(d.id, "signed_off", c=c, next_run_at=now, **common)
+                self._queue_done(d, latest(before, "conclusion"), turn, c)
+                verdict = "signed off" if parsed.verdict == "sign-off" else "dissented"
+                return StepOutcome("done", f"{name} {verdict}. The debate is done.")
+            if st.kind == "conclusion":
+                self.store.update_debate(d.id, c=c, next_run_at=now, **common)
+                return StepOutcome("stored", f"{name} wrote the conclusion.")
+            if finished_debating(d, turns, now):
+                self.store.transition(d.id, "debate_over", c=c, next_run_at=now, **common)
+                return StepOutcome("stored", f"Round {st.round}: {name} ({st.role}) posted. Debate over: "
+                                             f"{stop_reason(d, turns, now)}.")
+            self.store.update_debate(d.id, c=c, next_run_at=now + d.settings.turn_interval, **common)
         agree = "agrees" if parsed.agree else "does not agree yet"
         issues = f", {len(parsed.open_issues)} open issue(s)" if parsed.open_issues else ""
         return StepOutcome("stored", f"Round {st.round}: {name} ({st.role}) posted and {agree}{issues}.")
@@ -213,50 +256,109 @@ class Runner:
         waits = d.limit_waits + 1
         at = (result.reset_at + LIMIT_MARGIN) if result.reset_at and result.reset_at > now \
             else now + limit_backoff(waits)
-        name = DISPLAY[st.author]
-        reason = f"{name} reached its usage limit. Trying again at {_clock(at)}."
-        self.store.update_debate(d.id, next_run_at=at, limit_waits=waits, wait_reason=reason)
+        reason = f"Waiting for the {DISPLAY[st.author]} usage limit, next try at {_clock(at)}."
+        try:
+            self.store.transition(d.id, "limit_hit", next_run_at=at, limit_waits=waits, wait_reason=reason)
+        except TransitionRefused:  # stopped or paused while waiting for the CLI
+            return StepOutcome("idle", "")
         return StepOutcome("waiting", reason)
 
     def _store_failure(self, d: Debate, st: Step, result: AgentResult, now: float) -> StepOutcome:
         failures = d.failures + 1
         name = DISPLAY[st.author]
         error = result.error or "unknown error"
-        if failures >= self.s.max_failures:
-            reason = f"Paused after {failures} failed tries in a row. Last problem ({name}): {error}"
-            self.store.update_debate(d.id, status="paused", failures=failures, last_error=error,
-                                     wait_reason=reason)
-            self.notifier.send(f"Debate paused: {d.title}",
-                               f"{reason}\n\nFix the problem, then resume the debate on the board page.",
-                               link=self._link(d.id), urgent=True)
-            return StepOutcome("paused", reason)
-        at = now + self.s.failure_retry_delay
-        reason = f"{name}'s last try failed ({error}). Trying again at {_clock(at)}."
-        self.store.update_debate(d.id, failures=failures, last_error=error, next_run_at=at, wait_reason=reason)
-        return StepOutcome("failed", reason)
+        try:
+            if failures >= self.s.max_failures:
+                reason = f"Paused after {failures} failed tries in a row. Last problem ({name}): {error}"
+                with self.store.tx() as c:
+                    self.store.transition(d.id, "failures", c=c, failures=failures, last_error=error,
+                                          wait_reason=reason)
+                    self.store.enqueue(d.id, f"paused:{d.id}:{now}", f"Debate paused: {d.title}",
+                                       f"{reason}\n\nFix the problem, then resume the debate on the board page.",
+                                       link=self._link(d.id), urgent=True, c=c)
+                return StepOutcome("paused", reason)
+            at = now + self.s.failure_retry_delay
+            reason = f"{name}'s last try failed ({error}). Trying again at {_clock(at)}."
+            with self.store.tx() as c:
+                if self.store.status_of(d.id, c) in ("failed", "done", "paused"):
+                    return StepOutcome("idle", "")
+                self.store.update_debate(d.id, c=c, failures=failures, last_error=error, next_run_at=at,
+                                         wait_reason=reason)
+            return StepOutcome("failed", reason)
+        except TransitionRefused:
+            return StepOutcome("idle", "")
 
     # --- notifications -----------------------------------------------------------------
 
     def _link(self, debate_id: str) -> str:
         return f"{self.s.public_url}/d/{debate_id}"
 
-    def _notify_done(self, debate_id: str) -> None:
-        d = self.store.get_debate(debate_id)
-        turns = self.store.turns(debate_id)
-        conclusion = latest(turns, "conclusion")
-        signoff = latest(turns, "signoff")
-        decision = (conclusion.sections.get("Decision", "") if conclusion else "").strip()
-        summary = " ".join(decision.split())[:700]
-        verdict = ""
-        if signoff:
-            v = signoff.sections.get("Verdict")
-            verdict = (f"{DISPLAY[signoff.author]} signed off on it." if v == "sign-off"
-                       else f"{DISPLAY[signoff.author]} dissented: "
-                            + " ".join(signoff.sections.get('Notes', '').split())[:400])
-        from board.tools import agreed
+    def _queue_done(self, d: Debate, conclusion: Turn | None, signoff: Turn, c) -> None:
+        queue_done(self.store, self.s, d, conclusion, signoff, c)
 
-        more = ("" if agreed(conclusion, signoff) else
-                "\n\nThey did not fully agree. To let them keep going, tap Continue on the board page or ask "
-                "your chat to extend the debate.")
-        self.notifier.send(f"Debate done: {d.title}", f"{summary}\n\n{verdict}".strip() + more,
-                           link=self._link(debate_id))
+    def flush_outbox(self) -> int:
+        """Send queued notifications. One that fails stays queued and is tried again later, so a notification
+        survives a notifier outage or a restart. Returns how many went out."""
+        sent = 0
+        for item in self.store.due_outbox(self.clock()):
+            if not self.store.claim_outbox(item["id"], self.clock()):
+                continue
+            try:
+                self.notifier.send(item["subject"], item["body"], link=item["link"] or None, urgent=bool(item["urgent"]))
+            except Exception as e:
+                self.store.outbox_failed(item, repr(e), min(60 * 2 ** item["attempts"], 3600))
+                continue
+            self.store.outbox_sent(item)
+            sent += 1
+        return sent
+
+
+def queue_done(store: Store, s: Settings, d: Debate, conclusion: Turn | None, signoff: Turn, c) -> None:
+    """Queue the "debate done" notification in the transaction that marks the debate done."""
+    decision = (conclusion.sections.get("Decision", "") if conclusion else "").strip()
+    summary = " ".join(decision.split())[:700]
+    v = signoff.sections.get("Verdict")
+    verdict = (f"{DISPLAY[signoff.author]} signed off on it." if v == "sign-off"
+               else f"{DISPLAY[signoff.author]} dissented: " + " ".join(signoff.sections.get('Notes', '').split())[:400])
+    from board.tools import agreed
+
+    more = ("" if agreed(conclusion, signoff) else
+            "\n\nThey did not fully agree. To let them keep going, tap Continue on the board page or ask "
+            "your chat to extend the debate.")
+    store.enqueue(d.id, f"done:{d.id}:{signoff.id}", f"Debate done: {d.title}", f"{summary}\n\n{verdict}".strip() + more,
+                  link=f"{s.public_url}/d/{d.id}", result_id=result_id_for(signoff), c=c)
+
+
+def finish_signed(store: Store, s: Settings, debate_id: str) -> bool:
+    """Mark a debate done when its conclusion is already signed off but the status still says finalizing: the
+    sign-off arrived while it was paused and it was then resumed, or the board stopped in between. Safe to call
+    from anywhere and any number of times: only one call can make the change."""
+    d = store.get_debate(debate_id)
+    if d is None or d.status != "finalizing" or d.mode == "tasks":
+        return False
+    turns = store.turns(debate_id)
+    if not signed_off(d, turns):
+        return False
+    try:
+        with store.tx() as c:
+            store.transition(debate_id, "signed_off", c=c, next_run_at=store.clock(), wait_reason="")
+            queue_done(store, s, d, latest(turns, "conclusion"), latest(turns, "signoff"), c)
+    except TransitionRefused:
+        return False
+    return True
+
+
+def signed_off(d: Debate, turns: list[Turn]) -> bool:
+    """The current conclusion has its sign-off or dissent stored."""
+    now_turns = turns[d.settings.restart_at_turn:]
+    kinds = [t.kind for t in now_turns]
+    if "conclusion" not in kinds:
+        return False
+    last = len(kinds) - 1 - kinds[::-1].index("conclusion")
+    return "signoff" in kinds[last + 1:]
+
+
+def result_id_for(final: Turn) -> str:
+    """The id a finished debate's result is delivered under: one per completion (an extended debate that
+    finishes again has a new one)."""
+    return f"conclusion:{final.id}" if final.kind == "signoff" else f"outcome:{final.id}"

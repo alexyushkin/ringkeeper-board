@@ -68,8 +68,8 @@ def test_usage_limit_waits_and_never_counts_as_failure(env):
         out = env.runner.step(d.id)
         assert out.status == "waiting"
     d2 = env.store.get_debate(d.id)
-    assert d2.failures == 0 and d2.status == "running" and d2.limit_waits == 5
-    assert "usage limit" in d2.wait_reason and not env.notifier.sent
+    assert d2.failures == 0 and d2.status == "waiting_limit" and d2.limit_waits == 5
+    assert d2.wait_reason.startswith("Waiting for the Claude usage limit, next try at") and not env.notifier.sent
 
 
 def test_limit_uses_reset_time_from_codex_message(env):
