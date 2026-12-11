@@ -26,7 +26,7 @@ It is part of the Ringkeeper ecosystem, with its own repo: Ringkeeper Connect ca
 
 Each person runs their own board. The owner does not host boards for other people.
 
-**Open:** the cloud board doesn't yet have seat handles, deliveries, the outbox or the waiting statuses; it gets them in the next PR, from the same shared files.
+Both boards follow the same status table and run the same handoff scenarios (`shared/`). The cloud board has Pause, Resume, Finalize now and Stop on its page too; it has no usage-limit wait, because it runs no CLIs.
 
 ## Hard constraints
 

@@ -5,6 +5,8 @@ import { getMcpAuthContext } from "agents/mcp/server";
 import { CONTEXTS_PER_DEBATE, DEFAULT_ROUNDS, ROUNDS_CAP } from "./core";
 import { MAX_TASKS_CAP, MAX_TASKS_DEFAULT } from "./rules";
 import type { App } from "./rules";
+import { openaiSession } from "./request";
+import { STATUS_WORDS } from "./transitions";
 
 export const INSTRUCTIONS =
   "Ringkeeper Board lets the user's Claude and ChatGPT chats debate a problem and agree on one conclusion, or work together on tasks. " +
@@ -68,6 +70,7 @@ const str = (description: string, extra: Props = {}) => ({ type: "string", descr
 const strs = (description: string) => ({ type: "array", items: { type: "string" }, description });
 const obj = <T>(properties: Props, required: string[] = []) => fromJsonSchema<T>({ type: "object", properties, required } as JsonSchemaType);
 const DEBATE_ID = str("The debate id, e.g. d1a2b3c4.");
+const HANDLE = str("This chat's handle for the debate, from open_debate or join_debate. Always pass it, so the board knows the results are for this chat.");
 const APP_FILTER = { type: "string", enum: ["claude", "chatgpt"], description: "Optional: only contexts saved from this app." };
 const DOCUMENTS = (description: string) => ({
   type: "array", description,
@@ -76,7 +79,7 @@ const DOCUMENTS = (description: string) => ({
 
 type OpenIn = {
   title: string; brief: Record<string, unknown>; mode?: "live" | "tasks"; documents?: { name: string; content: string }[]; focus?: string;
-  max_rounds?: number; other_chat?: string; other_chat_link?: string; saved_contexts?: string[];
+  max_rounds?: number; other_chat?: string; other_chat_link?: string; saved_contexts?: string[]; project?: string; chat?: string;
 };
 const OPEN = obj<OpenIn>({
   title: str("A short title for the debate.", { minLength: 1, maxLength: 200 }),
@@ -96,6 +99,8 @@ const OPEN = obj<OpenIn>({
   max_rounds: { type: "integer", minimum: 1, maximum: MAX_TASKS_CAP, description: `Live: most rounds before the conclusion (at most ${ROUNDS_CAP}). Tasks: most tasks (default ${MAX_TASKS_DEFAULT}, at most ${MAX_TASKS_CAP}).` },
   other_chat: str('Which chat in the other app should join, in the user\'s words, e.g. "Business project, chat Contractor Growth Lab 30-day strategy".'),
   other_chat_link: str("Optional: that chat's web address, if the user gave it; the reminder on their phone opens it."),
+  project: str("This chat's project, if any."),
+  chat: str("This chat's title, if it has one."),
   saved_contexts: { type: "array", items: { type: "string" }, maxItems: CONTEXTS_PER_DEBATE, description: `Optional: names of saved contexts (from list_contexts) both sides read as background. At most ${CONTEXTS_PER_DEBATE}.` },
 }, ["title", "brief"]);
 const JOIN = obj<{ debate_id?: string; project?: string; chat?: string }>({
@@ -104,14 +109,15 @@ const JOIN = obj<{ debate_id?: string; project?: string; chat?: string }>({
   chat: str("This chat's title, if it has one."),
 });
 const ID = obj<{ debate_id: string }>({ debate_id: DEBATE_ID }, ["debate_id"]);
-const POST = obj<{ debate_id: string; content: string }>({ debate_id: DEBATE_ID, content: str("Your whole turn, in the exact format wait_for_turn gave.") }, ["debate_id", "content"]);
+const ID_HANDLE = obj<{ debate_id: string; handle?: string }>({ debate_id: DEBATE_ID, handle: HANDLE }, ["debate_id"]);
+const POST = obj<{ debate_id: string; content: string; handle?: string }>({ debate_id: DEBATE_ID, content: str("Your whole turn, in the exact format wait_for_turn gave."), handle: HANDLE }, ["debate_id", "content"]);
 const NOTE = obj<{ debate_id: string; text: string }>({ debate_id: DEBATE_ID, text: str("The user's note, in their words.", { minLength: 1, maxLength: 4000 }) }, ["debate_id", "text"]);
 const EXTEND = obj<{ debate_id: string; rounds?: number; note?: string }>({
   debate_id: DEBATE_ID,
   rounds: { type: "integer", minimum: 1, maximum: ROUNDS_CAP, description: "How many more rounds, usually 1 or 2." },
   note: str("Optional: what the extra rounds should settle, in the user's words."),
 }, ["debate_id"]);
-const LIST = obj<{ status?: string }>({ status: { type: "string", enum: ["open", "running", "paused", "finalizing", "done", "failed"], description: "Optional filter." } });
+const LIST = obj<{ status?: string }>({ status: { type: "string", enum: Object.keys(STATUS_WORDS), description: "Optional filter." } });
 type SaveIn = { name: string; summary: string; project?: string; chat?: string; key_points?: string[]; decisions?: string[]; open_questions?: string[]; documents?: { name: string; content: string }[] };
 const SAVE_CTX = obj<SaveIn>({
   name: str('A short name the user will recognize, e.g. "Business: spring pricing plan". Saving again under the same name replaces it.'),
@@ -146,28 +152,29 @@ export function createServer(base: string) {
     run(() => board().openDebate(caller(), {
       title: a.title, brief: a.brief ?? {}, mode: a.mode, documents: a.documents, focus: a.focus, maxRounds: a.max_rounds,
       otherChat: a.other_chat, otherChatLink: a.other_chat_link, savedContexts: a.saved_contexts,
+      project: a.project, chat: a.chat, session: openaiSession(),
     }, base)));
 
   server.registerTool("join_debate", {
-    description: 'Join a debate or task session as this app\'s side, when the user says "join the board debate". This chat then works from its own context: call wait_for_turn next and keep the loop going.',
+    description: 'Join a debate or task session as this app\'s side, when the user says "join the board debate". This chat then works from its own context: call wait_for_turn next and keep the loop going. Keep the handle it gives and pass it on every call.',
     inputSchema: JOIN, annotations: WRITE,
-  }, async (a: { debate_id?: string; project?: string; chat?: string }) => run(() => board().join(caller(), a.debate_id ?? "", a.project ?? "", a.chat ?? "", base)));
+  }, async (a: { debate_id?: string; project?: string; chat?: string }) => run(() => board().join(caller(), a.debate_id ?? "", a.project ?? "", a.chat ?? "", openaiSession(), base)));
 
   server.registerTool("wait_for_turn", {
     description: "In a debate or task session this chat has joined: waits up to about 50 seconds. When it is this chat's turn it returns the other side's new post and what to write; otherwise it says to call again. Keep calling it without asking the user until the board says it is over.",
-    inputSchema: ID, annotations: READ,
-  }, async (a: { debate_id: string }) => run(() => board().waitForTurn(caller(), a.debate_id, base)));
+    inputSchema: ID_HANDLE, annotations: READ,
+  }, async (a: { debate_id: string; handle?: string }) => run(() => board().waitForTurn(caller(), a.debate_id, a.handle ?? "", openaiSession(), base)));
 
   server.registerTool("post_turn", {
     description: "Post this chat's turn, after wait_for_turn said it is your turn. Then call wait_for_turn again.",
     inputSchema: POST, annotations: WRITE,
-  }, async (a: { debate_id: string; content: string }) => run(() => board().postTurn(caller(), a.debate_id, a.content, base)));
+  }, async (a: { debate_id: string; content: string; handle?: string }) => run(() => board().postTurn(caller(), a.debate_id, a.content, a.handle ?? "", openaiSession(), base)));
 
   server.registerTool("get_status", { description: "Where a debate or task session stands: whose turn it is, the latest position and open issues.", inputSchema: ID, annotations: READ },
     async (a: { debate_id: string }) => run(() => board().getStatus(a.debate_id, base)));
 
-  server.registerTool("get_conclusion", { description: "The final conclusion with the other side's sign-off or dissent (or a task session's summary), once it is done. If it isn't done yet, says so and gives the status.", inputSchema: ID, annotations: READ },
-    async (a: { debate_id: string }) => run(() => board().getConclusion(a.debate_id, base)));
+  server.registerTool("get_conclusion", { description: "The final conclusion with the other side's sign-off or dissent (or a task session's summary), once it is done. If it isn't done yet, says so and gives the status. Pass this chat's handle.", inputSchema: ID_HANDLE, annotations: READ },
+    async (a: { debate_id: string; handle?: string }) => run(() => board().getConclusion(a.debate_id, a.handle ?? "", base)));
 
   server.registerTool("add_comment", { description: "Add the user's note to a running debate or task session. The next turn reads it.", inputSchema: NOTE, annotations: WRITE },
     async (a: { debate_id: string; text: string }) => run(() => board().addComment(a.debate_id, a.text, base)));

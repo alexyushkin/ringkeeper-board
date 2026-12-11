@@ -9,8 +9,8 @@ export type { DebateView, SavedContext } from "./core";
 const NTFY = "https://ntfy.sh";
 const CHECK_EVERY = 60_000;
 
-/** Pushes a message to the board's private ntfy topic. A message that fails is logged and never stops a debate. */
-export async function push(topic: string, m: Message): Promise<void> {
+/** Pushes a message to the board's private ntfy topic. Returns false when it didn't go through. */
+export async function push(topic: string, m: Message): Promise<boolean> {
   const body = {
     topic, title: m.subject.slice(0, 250), message: (m.body.trim() || m.subject).slice(0, 3500),
     tags: [m.urgent ? "warning" : "speech_balloon"], priority: m.urgent ? 4 : 3,
@@ -19,8 +19,10 @@ export async function push(topic: string, m: Message): Promise<void> {
   try {
     const r = await fetch(NTFY, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     if (!r.ok) console.log(`Could not send "${m.subject}" to the phone: ntfy answered ${r.status}.`);
+    return r.ok;
   } catch (e) {
     console.log(`Could not send "${m.subject}" to the phone: ${e instanceof Error ? e.message : e}`);
+    return false;
   }
 }
 
@@ -34,17 +36,24 @@ export class Board extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     const sql = (q: string, ...args: Value[]) => ctx.storage.sql.exec(q, ...(args as SqlStorageValue[])).toArray() as Record<string, Value>[];
-    this.core = new BoardCore(sql);
+    this.core = new BoardCore(sql, Date.now, (fn) => ctx.storage.transactionSync(fn));
   }
 
-  /** Sends what the last call queued for the phone, and keeps the reminder timer running while debates go on. */
+  /** Sends what's waiting in the outbox (a failed one stays and is tried again later), and keeps the timer
+   * running while debates go on or anything is still unsent. */
   private async after<T>(result: T): Promise<T> {
-    const out = this.core.outbox.splice(0);
-    if (out.length && (this.env as unknown as Record<string, string>).NTFY_OFF !== "1") {
+    const off = (this.env as unknown as Record<string, string>).NTFY_OFF === "1";
+    const due = this.core.dueOutbox();
+    if (due.length) {
       const topic = this.core.topic();
-      await Promise.all(out.map((m) => push(topic, m)));
+      for (const item of due) {
+        if (off || (await push(topic, item))) this.core.outboxSent(item);
+        else this.core.outboxFailed(item, "ntfy did not accept it");
+      }
     }
-    if (this.core.hasActive() && (await this.ctx.storage.getAlarm()) == null) await this.ctx.storage.setAlarm(Date.now() + CHECK_EVERY);
+    if ((this.core.hasActive() || this.core.hasUnsent()) && (await this.ctx.storage.getAlarm()) == null) {
+      await this.ctx.storage.setAlarm(Date.now() + CHECK_EVERY);
+    }
     return result;
   }
 
@@ -65,11 +74,11 @@ export class Board extends DurableObject<Env> {
 
   // --- chat tools ---
   openDebate(caller: App, a: OpenArgs, base: string) { return this.run(base, () => this.core.openDebate(caller, a)); }
-  join(caller: App, id: string, project: string, chat: string, base: string) { return this.run(base, () => this.core.join(caller, id, project, chat)); }
-  waitForTurn(caller: App, id: string, base: string) { return this.run(base, () => this.core.waitForTurn(caller, id)); }
-  postTurn(caller: App, id: string, content: string, base: string) { return this.run(base, () => this.core.postTurn(caller, id, content)); }
+  join(caller: App, id: string, project: string, chat: string, session: string, base: string) { return this.run(base, () => this.core.join(caller, id, project, chat, session)); }
+  waitForTurn(caller: App, id: string, handle: string, session: string, base: string) { return this.run(base, () => this.core.waitForTurn(caller, id, undefined, handle, session)); }
+  postTurn(caller: App, id: string, content: string, handle: string, session: string, base: string) { return this.run(base, () => this.core.postTurn(caller, id, content, handle, session)); }
   getStatus(id: string, base: string) { return this.run(base, () => this.core.getStatus(id)); }
-  getConclusion(id: string, base: string) { return this.run(base, () => this.core.getConclusion(id)); }
+  getConclusion(id: string, handle: string, base: string) { return this.run(base, () => this.core.getConclusion(id, handle)); }
   addComment(id: string, text: string, base: string) { return this.run(base, () => this.core.addComment(id, text)); }
   extend(id: string, rounds: number, note: string, base: string) { return this.run(base, () => this.core.extend(id, rounds, note)); }
   listDebates(status: string | undefined, base: string) { return this.run(base, () => this.core.listDebates(status)); }
@@ -82,12 +91,15 @@ export class Board extends DurableObject<Env> {
   debateView(id: string) { return this.core.debateView(id); }
   contextsView() { return this.core.contextsView(); }
   stop(id: string, base: string) { return this.run(base, () => this.core.stop(id)); }
+  pause(id: string, base: string) { return this.run(base, () => this.core.pause(id)); }
+  resume(id: string, base: string) { return this.run(base, () => this.core.resume(id)); }
+  finalizeNow(id: string, base: string) { return this.run(base, () => this.core.finalizeNow(id)); }
   decide(id: string, approve: boolean, note: string, base: string) { return this.run(base, () => this.core.decide(id, approve, note)); }
   deleteContext(id: number) { return this.core.deleteContext(id); }
   topic() { return this.core.topic(); }
-  async sendTest(base: string): Promise<void> {
+  async sendTest(base: string): Promise<boolean> {
     this.core.useBase(base);
-    await push(this.core.topic(), { subject: "Ringkeeper Board test", body: "Phone notifications work. You'll get a message when a debate finishes or needs you.", link: base, urgent: false });
+    return push(this.core.topic(), { subject: "Ringkeeper Board test", body: "Phone notifications work. You'll get a message when a debate finishes or needs you.", link: base, urgent: false });
   }
 
   // --- sign-in ---

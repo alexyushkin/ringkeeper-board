@@ -1,19 +1,28 @@
 // The board's logic over plain SQL: live debates, task sessions, saved contexts and reminders. Cloudflare runs
 // it inside the board's Durable Object; the tests run it on Node's built-in SQLite, the same engine.
+//
+// Every status change goes through transition(), which checks the shared table (transitions.json, the same
+// file the Python board uses) against the status stored at that moment, in one transaction with the change.
+// Each side's chat gets a handle from the board and passes it back; results are recorded as delivered the first
+// time they reach a seat, and phone notifications wait in a stored outbox until they go through.
 import {
   APPS, BoardError, CONCLUSION_FORMAT, DISPLAY, FormatError, LIVE_RULES, MAX_REVISIONS, MAX_TASKS_CAP, MAX_TASKS_DEFAULT,
-  RESULT_FORMAT, REVIEW_FORMAT, SIGNOFF_FORMAT, STATUS_WORDS, TASK_FORMAT, TASK_RULES, TURN_FORMAT, agreed, approvalState,
+  RESULT_FORMAT, REVIEW_FORMAT, SIGNOFF_FORMAT, TASK_FORMAT, TASK_RULES, TURN_FORMAT, agreed, approvalState,
   briefFrom, briefMarkdown, current, currentTask, debateTurns, finishedDebating, latest, nextStep, other, outcomeLine,
   parseConclusion, parseResult, parseReview, parseSignoff, parseTask, parseTurn, revisions, stopReason, taskCount, taskSummary,
   validateBrief, waitingForApproval,
 } from "./rules";
 import type { App, Brief, DebateInfo, Kind, Mode, Parsed, Settings, Status, Step, Turn } from "./rules";
+import { ENDED, STATUS_WORDS, TASK_OUTCOMES, TRIGGERS, TransitionRefused, check as checkTransition } from "./transitions";
 
 export type Value = string | number | null | ArrayBuffer;
 export type Row = Record<string, Value>;
 /** Runs one SQL statement and returns its rows. */
 export type Sql = (query: string, ...args: Value[]) => Row[];
+/** Runs `fn` in one transaction (Cloudflare: storage.transactionSync). */
+export type Tx = <T>(fn: () => T) => T;
 export type Message = { subject: string; body: string; link: string; urgent: boolean };
+export type OutboxItem = Message & { id: number; debateId: string; key: string; resultId: string; attempts: number };
 
 export const DEFAULT_ROUNDS = 3;
 export const ROUNDS_CAP = 4;
@@ -30,19 +39,30 @@ export const CONTEXT_MIN_SUMMARY = 80;
 export const CONTEXT_MAX_NAME = 80;
 export const CONTEXT_MAX_CHARS = 100_000;
 export const CONTEXTS_PER_DEBATE = 5;
+export const SCHEMA_VERSION = 2;
+/** The delivery target for the phone notification. */
+export const NOTIFY = "notify";
 
-export type Debate = DebateInfo & { id: string; mode: Mode; title: string; focus: string; brief: Brief; waitReason: string; updatedAt: number };
-export type Seat = { app: App; joinedAt: number | null; lastSeen: number | null; project: string; chat: string; link: string; nudgedFor: number | null };
+export type Debate = DebateInfo & { id: string; mode: Mode; title: string; focus: string; brief: Brief; waitReason: string; updatedAt: number; outcome: string };
+export type Seat = {
+  app: App; joinedAt: number | null; lastSeen: number | null; project: string; chat: string; link: string; nudgedFor: number | null;
+  /** The board-issued key the chat passes back on every call: neither app says which chat is calling. */
+  handle: string;
+  /** ChatGPT's x-openai-session when the side was taken: an extra check, logged on a mismatch, never relied on. */
+  openaiSession: string;
+  sessionMismatches: number;
+};
 export type Comment = { id: number; text: string; createdAt: number; usedInTurn: number | null };
 export type Doc = { name: string; content: string; kind?: "document" | "context" };
 export type SavedContext = {
   id: number; app: App | "other"; name: string; project: string; chat: string; summary: string;
   keyPoints: string[]; decisions: string[]; openQuestions: string[]; documents: Doc[]; createdAt: number; updatedAt: number;
 };
+export type Delivery = { resultId: string; target: string; deliveredAt: number };
 
 export type OpenArgs = {
   title: string; brief: Record<string, unknown>; mode?: Mode; documents?: Doc[]; focus?: string; maxRounds?: number;
-  otherChat?: string; otherChatLink?: string; savedContexts?: string[];
+  otherChat?: string; otherChatLink?: string; savedContexts?: string[]; project?: string; chat?: string; session?: string;
 };
 export type ContextArgs = {
   name: string; summary: string; project?: string; chat?: string; keyPoints?: string[]; decisions?: string[];
@@ -58,11 +78,11 @@ export type DebateView = {
 const LABEL: Record<string, string> = { claude: "Claude", gpt: "ChatGPT", other: "another app" };
 const when = (ms: number) => new Date(ms).toISOString().replace("T", " ").slice(0, 16) + " UTC";
 const oneLine = (s: string) => s.split(/\s+/).join(" ").trim();
-
-function newId(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(4));
-  return "d" + [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
+const hex = (n: number) => [...crypto.getRandomValues(new Uint8Array(n))].map((b) => b.toString(16).padStart(2, "0")).join("");
+const newId = () => "d" + hex(4);
+const newHandle = () => "h-" + hex(5);
+/** The id a finished result is delivered under: one per completion. */
+export const resultIdFor = (final: Turn) => (final.kind === "signoff" ? `conclusion:${final.id}` : `outcome:${final.id}`);
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
@@ -89,6 +109,14 @@ const SCHEMA = [
     project TEXT NOT NULL DEFAULT '', chat TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL, key_points_json TEXT NOT NULL,
     decisions_json TEXT NOT NULL, open_questions_json TEXT NOT NULL, documents_json TEXT NOT NULL,
     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE (app, key))`,
+  `CREATE TABLE IF NOT EXISTS deliveries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, debate_id TEXT NOT NULL, result_id TEXT NOT NULL, target TEXT NOT NULL,
+    content TEXT NOT NULL DEFAULT '', delivered_at INTEGER NOT NULL, UNIQUE (debate_id, result_id, target))`,
+  `CREATE TABLE IF NOT EXISTS outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, debate_id TEXT NOT NULL, key TEXT NOT NULL UNIQUE, result_id TEXT NOT NULL DEFAULT '',
+    subject TEXT NOT NULL, body TEXT NOT NULL, link TEXT NOT NULL DEFAULT '', urgent INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL, next_try_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '', sent_at INTEGER)`,
   `DROP TABLE IF EXISTS notes`,
 ];
 /** Columns added after the first cloud version; adding one that exists fails harmlessly. */
@@ -96,21 +124,80 @@ const ADDED = [
   `ALTER TABLE debates ADD COLUMN mode TEXT NOT NULL DEFAULT 'live'`,
   `ALTER TABLE seats ADD COLUMN nudged_for INTEGER`,
   `ALTER TABLE documents ADD COLUMN kind TEXT NOT NULL DEFAULT 'document'`,
+  `ALTER TABLE debates ADD COLUMN outcome TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE seats ADD COLUMN handle TEXT`,
+  `ALTER TABLE seats ADD COLUMN openai_session TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE seats ADD COLUMN session_mismatches INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE turns ADD COLUMN superseded INTEGER NOT NULL DEFAULT 0`,
 ];
+const BACKED_UP = ["debates", "turns", "seats", "comments", "documents", "contexts"];
 
 export class BoardCore {
-  /** Messages for the user's phone, sent by whoever runs the core. */
-  outbox: Message[] = [];
   private waiters = new Set<() => void>();
+  private depth = 0;
+  private txFn: Tx;
+  /** Called after every status change; the tests use it to check no forbidden change ever happens. */
+  onTransition?: (debateId: string, from: string, to: string) => void;
 
-  constructor(private sql: Sql, private clock: () => number = Date.now) {
-    for (const q of SCHEMA) this.sql(q);
-    for (const q of ADDED) {
+  constructor(private sql: Sql, private clock: () => number = Date.now, tx?: Tx) {
+    this.txFn = tx ?? (<T>(fn: () => T): T => {
+      this.sql("BEGIN");
       try {
-        this.sql(q);
-      } catch {
-        // already there
+        const r = fn();
+        this.sql("COMMIT");
+        return r;
+      } catch (e) {
+        this.sql("ROLLBACK");
+        throw e;
       }
+    });
+    for (const q of SCHEMA) this.sql(q);
+    this.migrate();
+  }
+
+  /** Runs `fn` in one transaction; nested calls join the outer one. */
+  private run<T>(fn: () => T): T {
+    if (this.depth > 0) return fn();
+    this.depth++;
+    try {
+      return this.txFn(fn);
+    } finally {
+      this.depth--;
+    }
+  }
+
+  /** Brings an older board up to this version. With data in it, a copy of every table is kept first. */
+  private migrate(): void {
+    const version = Number(this.meta("schema_version") ?? "1");
+    if (version >= SCHEMA_VERSION) {
+      for (const q of ADDED) this.tryAlter(q);
+      return;
+    }
+    this.run(() => {
+      const hasData = Number(this.sql("SELECT COUNT(*) AS n FROM debates")[0].n) > 0 || Number(this.sql("SELECT COUNT(*) AS n FROM contexts")[0].n) > 0;
+      if (hasData) {
+        for (const t of BACKED_UP) this.sql(`CREATE TABLE IF NOT EXISTS backup_v${version}_${t} AS SELECT * FROM ${t}`);
+      }
+      for (const q of ADDED) this.tryAlter(q);
+      // "failed" used to mean the user pressed Stop; now that is "stopped", and failed is kept for real errors.
+      this.sql("UPDATE debates SET status = 'stopped' WHERE status = 'failed' AND wait_reason = 'Stopped by you.'");
+      this.sql(`UPDATE debates SET status = 'waiting_approval'
+                WHERE mode = 'tasks' AND status = 'paused' AND wait_reason LIKE 'Waiting for your approval%'`);
+      for (const r of this.sql("SELECT id, settings_json FROM debates")) {
+        const restart = (JSON.parse(String(r.settings_json)) as Settings).restartAtTurn ?? 0;
+        if (!restart) continue;
+        const ids = this.sql("SELECT id FROM turns WHERE debate_id = ? ORDER BY id", String(r.id)).slice(0, restart).map((t) => Number(t.id));
+        for (const id of ids) this.sql("UPDATE turns SET superseded = 1 WHERE id = ? AND kind IN ('conclusion', 'signoff')", id);
+      }
+      this.setMeta("schema_version", String(SCHEMA_VERSION));
+    });
+  }
+
+  private tryAlter(q: string): void {
+    try {
+      this.sql(q);
+    } catch {
+      // already there
     }
   }
 
@@ -138,8 +225,7 @@ export class BoardCore {
   topic(): string {
     let t = this.meta("ntfy_topic");
     if (!t) {
-      const bytes = crypto.getRandomValues(new Uint8Array(12));
-      t = "rb-" + [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+      t = "rb-" + hex(12);
       this.setMeta("ntfy_topic", t);
     }
     return t;
@@ -149,15 +235,11 @@ export class BoardCore {
     return `${this.base}/d/${id}`;
   }
 
-  private send(subject: string, body: string, link: string, urgent = false): void {
-    this.outbox.push({ subject, body, link, urgent });
-  }
-
   private toDebate(r: Row): Debate {
     return {
       id: String(r.id), title: String(r.title), status: r.status as Status, mode: (r.mode as Mode) ?? "live", origin: r.origin as App,
       brief: JSON.parse(String(r.brief_json)), focus: String(r.focus), settings: JSON.parse(String(r.settings_json)) as Settings,
-      waitReason: String(r.wait_reason), createdAt: Number(r.created_at), updatedAt: Number(r.updated_at),
+      waitReason: String(r.wait_reason), createdAt: Number(r.created_at), updatedAt: Number(r.updated_at), outcome: String(r.outcome ?? ""),
     };
   }
 
@@ -172,12 +254,42 @@ export class BoardCore {
     return d;
   }
 
-  private update(id: string, f: { status?: Status; waitReason?: string; settings?: Settings }): void {
+  /** Change a debate's fields other than its status (that goes through transition()). */
+  private update(id: string, f: { waitReason?: string; settings?: Settings }): void {
     const d = this.mustDebate(id);
-    this.sql(
-      "UPDATE debates SET status = ?, wait_reason = ?, settings_json = ?, updated_at = ? WHERE id = ?",
-      f.status ?? d.status, f.waitReason ?? d.waitReason, JSON.stringify(f.settings ?? d.settings), this.clock(), id,
-    );
+    this.sql("UPDATE debates SET wait_reason = ?, settings_json = ?, updated_at = ? WHERE id = ?",
+      f.waitReason ?? d.waitReason, JSON.stringify(f.settings ?? d.settings), this.clock(), id);
+  }
+
+  /**
+   * Move a debate's status through the shared table, checked against the status stored right now and the
+   * trigger's guard, in one transaction with its effects and any other fields. Returns the new status; throws
+   * TransitionRefused (plain language) when the table doesn't allow it.
+   */
+  transition(id: string, trigger: string, opts: { to?: string; waitReason?: string; settings?: Settings; outcome?: string } = {}): Status {
+    return this.run(() => {
+      const d = this.mustDebate(id);
+      const target = checkTransition(trigger, d.status, d.mode, opts.to) as Status;
+      const t = TRIGGERS[trigger];
+      if (t.guard === "conclusion_and_signoff") {
+        const kinds = this.turns(id).slice(d.settings.restartAtTurn).map((x) => x.kind);
+        const lastConclusion = kinds.lastIndexOf("conclusion");
+        if (lastConclusion < 0 || !kinds.slice(lastConclusion + 1).includes("signoff")) {
+          throw new TransitionRefused("The debate can't be done before its conclusion is signed off or dissented.");
+        }
+      }
+      if (t.guard === "task_outcome" && !TASK_OUTCOMES.includes(opts.outcome ?? "")) {
+        throw new TransitionRefused("A task session can only be done when the lead accepted, stopped, or reached the task limit.");
+      }
+      if ((t.effects ?? []).includes("supersede_conclusion")) {
+        // Extending: the earlier conclusion and sign-off stop being the debate's result.
+        this.sql("UPDATE turns SET superseded = 1 WHERE debate_id = ? AND kind IN ('conclusion', 'signoff')", id);
+      }
+      this.sql("UPDATE debates SET status = ?, wait_reason = ?, settings_json = ?, outcome = ?, updated_at = ? WHERE id = ?",
+        target, opts.waitReason ?? d.waitReason, JSON.stringify(opts.settings ?? d.settings), opts.outcome ?? d.outcome, this.clock(), id);
+      this.onTransition?.(id, d.status, target);
+      return target;
+    });
   }
 
   private turns(id: string): Turn[] {
@@ -185,27 +297,37 @@ export class BoardCore {
       id: Number(r.id), round: Number(r.round), author: r.author as App, role: String(r.role), kind: r.kind as Kind,
       content: String(r.content), agree: r.agree == null ? null : Number(r.agree) === 1,
       openIssues: JSON.parse(String(r.open_issues_json)), sections: JSON.parse(String(r.sections_json)),
-      startedAt: Number(r.started_at), finishedAt: Number(r.finished_at),
+      startedAt: Number(r.started_at), finishedAt: Number(r.finished_at), superseded: Number(r.superseded ?? 0) === 1,
     }));
+  }
+
+  private turnCount(id: string): number {
+    return Number(this.sql("SELECT COUNT(*) AS n FROM turns WHERE debate_id = ?", id)[0].n);
   }
 
   private seats(id: string): Map<App, Seat> {
     const out = new Map<App, Seat>();
     for (const r of this.sql("SELECT * FROM seats WHERE debate_id = ?", id)) {
       const n = (v: Value) => (v == null ? null : Number(v));
-      out.set(r.app as App, { app: r.app as App, joinedAt: n(r.joined_at), lastSeen: n(r.last_seen), project: String(r.project), chat: String(r.chat), link: String(r.link), nudgedFor: n(r.nudged_for) });
+      out.set(r.app as App, {
+        app: r.app as App, joinedAt: n(r.joined_at), lastSeen: n(r.last_seen), project: String(r.project), chat: String(r.chat),
+        link: String(r.link), nudgedFor: n(r.nudged_for), handle: String(r.handle ?? ""), openaiSession: String(r.openai_session ?? ""),
+        sessionMismatches: Number(r.session_mismatches ?? 0),
+      });
     }
     return out;
   }
 
   private setSeat(id: string, app: App, f: Partial<Omit<Seat, "app">>): void {
-    const s = this.seats(id).get(app) ?? { app, joinedAt: null, lastSeen: null, project: "", chat: "", link: "", nudgedFor: null };
+    const s = this.seats(id).get(app) ?? { app, joinedAt: null, lastSeen: null, project: "", chat: "", link: "", nudgedFor: null, handle: "", openaiSession: "", sessionMismatches: 0 };
     const n = { ...s, ...f };
     this.sql(
-      `INSERT INTO seats (debate_id, app, joined_at, last_seen, project, chat, link, nudged_for) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO seats (debate_id, app, joined_at, last_seen, project, chat, link, nudged_for, handle, openai_session, session_mismatches)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (debate_id, app) DO UPDATE SET joined_at = excluded.joined_at, last_seen = excluded.last_seen,
-         project = excluded.project, chat = excluded.chat, link = excluded.link, nudged_for = excluded.nudged_for`,
-      id, app, n.joinedAt, n.lastSeen, n.project, n.chat, n.link, n.nudgedFor,
+         project = excluded.project, chat = excluded.chat, link = excluded.link, nudged_for = excluded.nudged_for,
+         handle = excluded.handle, openai_session = excluded.openai_session, session_mismatches = excluded.session_mismatches`,
+      id, app, n.joinedAt, n.lastSeen, n.project, n.chat, n.link, n.nudgedFor, n.handle || null, n.openaiSession, n.sessionMismatches,
     );
   }
 
@@ -241,6 +363,59 @@ export class BoardCore {
     });
   }
 
+  // --- deliveries and the outbox ----------------------------------------------------------------
+
+  /** Note that a result reached a target (a seat's handle, or NOTIFY). Only the first time counts. */
+  private recordDelivery(debateId: string, resultId: string, target: string, content: string): void {
+    this.sql("INSERT OR IGNORE INTO deliveries (debate_id, result_id, target, content, delivered_at) VALUES (?, ?, ?, ?, ?)",
+      debateId, resultId, target, content.slice(0, 20_000), this.clock());
+  }
+
+  deliveries(debateId: string): Delivery[] {
+    return this.sql("SELECT result_id, target, delivered_at FROM deliveries WHERE debate_id = ? ORDER BY id", debateId)
+      .map((r) => ({ resultId: String(r.result_id), target: String(r.target), deliveredAt: Number(r.delivered_at) }));
+  }
+
+  /** A finished debate's result reached this seat's chat. */
+  private deliver(d: Debate, seat: Seat | undefined, text: string): void {
+    if (d.status !== "done" || !seat?.handle) return;
+    const turns = this.turns(d.id);
+    const final = turns[turns.length - 1];
+    if (final) this.recordDelivery(d.id, resultIdFor(final), seat.handle, text);
+  }
+
+  /** Queue a notification once per key, in the caller's transaction. */
+  private enqueue(debateId: string, key: string, subject: string, body: string, link: string, urgent = false, resultId = ""): void {
+    const now = this.clock();
+    this.sql(`INSERT OR IGNORE INTO outbox (debate_id, key, result_id, subject, body, link, urgent, created_at, next_try_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, debateId, key, resultId, subject, body, link, urgent ? 1 : 0, now, now);
+  }
+
+  /** Notifications waiting to go out (failed ones come back after a pause). */
+  dueOutbox(): OutboxItem[] {
+    return this.sql("SELECT * FROM outbox WHERE sent_at IS NULL AND next_try_at <= ? ORDER BY id", this.clock()).map((r) => ({
+      id: Number(r.id), debateId: String(r.debate_id), key: String(r.key), resultId: String(r.result_id), subject: String(r.subject),
+      body: String(r.body), link: String(r.link), urgent: Number(r.urgent) === 1, attempts: Number(r.attempts),
+    }));
+  }
+
+  outboxSent(item: OutboxItem): void {
+    this.run(() => {
+      this.sql("UPDATE outbox SET sent_at = ?, attempts = attempts + 1, last_error = '' WHERE id = ?", this.clock(), item.id);
+      this.recordDelivery(item.debateId, item.resultId || item.key, NOTIFY, item.subject);
+    });
+  }
+
+  outboxFailed(item: OutboxItem, error: string): void {
+    this.sql("UPDATE outbox SET attempts = attempts + 1, last_error = ?, next_try_at = ? WHERE id = ?",
+      error.slice(0, 300), this.clock() + Math.min(60_000 * 2 ** item.attempts, 3_600_000), item.id);
+  }
+
+  /** Whether anything still waits to be sent, so the timer keeps running. */
+  hasUnsent(): boolean {
+    return this.sql("SELECT 1 FROM outbox WHERE sent_at IS NULL LIMIT 1").length > 0;
+  }
+
   // --- wording ----------------------------------------------------------------------------------
 
   private seatLabel(seat: Seat | undefined, app: App, mine = false): string {
@@ -258,8 +433,9 @@ export class BoardCore {
   }
 
   summaryLine(d: Debate): string {
+    if ((d.status === "waiting_limit" || d.status === "waiting_approval") && d.waitReason) return d.waitReason.replace(/\.$/, "");
     let line = this.statusWords(d);
-    if (d.waitReason && d.status !== "done" && d.status !== "failed") line += `. ${d.waitReason}`;
+    if (d.waitReason && !ENDED.includes(d.status) && d.waitReason !== "Paused by you.") line += `. ${d.waitReason}`;
     return line;
   }
 
@@ -293,9 +469,16 @@ export class BoardCore {
       return `The collaboration is over: ${taskSummary(turns, d)}\n\nStop calling wait_for_turn. Tell the user what was done and what is left, in a few sentences.`;
     }
     if (d.status === "done") {
-      return `The debate is over. ${outcomeLine(turns)}\n\n${latest(turns, "conclusion")?.content.trim() ?? ""}\n\nStop calling wait_for_turn. Tell the user the outcome as stated above, in a few sentences.`;
+      const live = turns.filter((t) => !t.superseded);
+      return `The debate is over. ${outcomeLine(live)}\n\n${latest(live, "conclusion")?.content.trim() ?? ""}\n\nStop calling wait_for_turn. Tell the user the outcome as stated above, in a few sentences.`;
     }
-    return `Debate ${d.id} is ${STATUS_WORDS[d.status].toLowerCase()} (${d.waitReason || "no reason given"}). Stop calling wait_for_turn.`;
+    if (d.status === "stopped") {
+      return `The user stopped debate ${d.id} on the board page. It is not finished and has no conclusion. Stop calling wait_for_turn and tell the user it was stopped.`;
+    }
+    if (d.status === "paused") {
+      return `Debate ${d.id} is paused (${d.waitReason || "no reason given"}). It is not finished. Tell the user it is paused and that they can resume it on the board page; stop calling wait_for_turn until they do.`;
+    }
+    return `Debate ${d.id} is ${(STATUS_WORDS[d.status] ?? d.status).toLowerCase()} (${d.waitReason || "no reason given"}). Stop calling wait_for_turn.`;
   }
 
   private approvalWaitText(d: Debate): string {
@@ -370,6 +553,46 @@ export class BoardCore {
     return parts.join("\n\n");
   }
 
+  // --- seats and handles --------------------------------------------------------------------------
+
+  private handleLine(d: Debate, seat: Seat): string {
+    return `\n\nThis chat's handle for ${d.id}: ${seat.handle}. Pass it as handle on every call for this debate, so the board knows the results are for this chat.`;
+  }
+
+  /** Give `app`'s side of `d` to the calling chat and return its new handle. */
+  private takeSeat(d: Debate, app: App, project = "", chat = "", session = ""): string {
+    const now = this.clock();
+    const seat = this.seats(d.id).get(app);
+    const handle = newHandle();
+    this.setSeat(d.id, app, {
+      joinedAt: now, lastSeen: now, handle, openaiSession: session ?? "", sessionMismatches: 0,
+      project: project.trim() || seat?.project || "", chat: chat.trim() || seat?.chat || "",
+    });
+    return handle;
+  }
+
+  /** The seat the calling chat holds: by its handle, or (a chat that doesn't pass one) by its app. */
+  private resolveSeat(d: Debate, me: App, handle = "", session = ""): Seat | undefined {
+    const seats = this.seats(d.id);
+    let seat: Seat | undefined;
+    if (handle?.trim()) {
+      seat = [...seats.values()].find((s) => s.handle === handle.trim());
+      if (!seat) throw new BoardError(`The handle ${handle.trim()} isn't for debate ${d.id}. Use the handle that open_debate or join_debate gave this chat for this debate.`);
+      if (seat.app !== me) throw new BoardError(`The handle ${handle.trim()} is for the ${DISPLAY[seat.app]} side of debate ${d.id}, not this ${DISPLAY[me]} chat.`);
+    } else {
+      seat = seats.get(me);
+      if (seat?.handle) console.log(`${d.id}: a ${DISPLAY[me]} chat called without its handle`);
+    }
+    if (seat && me === "gpt" && session) {
+      if (!seat.openaiSession) this.setSeat(d.id, me, { openaiSession: session });
+      else if (seat.openaiSession !== session) {
+        console.log(`${d.id}: the ChatGPT side was called from a different ChatGPT session than the one that took it; allowed, logged only`);
+        this.setSeat(d.id, me, { sessionMismatches: seat.sessionMismatches + 1 });
+      }
+    }
+    return seat;
+  }
+
   // --- opening and joining ----------------------------------------------------------------------
 
   openDebate(caller: App, a: OpenArgs): string {
@@ -387,32 +610,38 @@ export class BoardCore {
     }
     const id = newId();
     const now = this.clock();
-    const settings: Settings = { maxRounds: rounds, timeLimitHours: mode === "live" ? DEBATE_HOURS : null, restartAtTurn: 0, restartedAt: null };
-    this.sql(
-      "INSERT INTO debates (id, title, status, mode, origin, brief_json, focus, settings_json, wait_reason, created_at, updated_at) VALUES (?, ?, 'open', ?, ?, ?, ?, ?, '', ?, ?)",
-      id, a.title.trim().slice(0, 200), mode, caller, JSON.stringify(brief), (a.focus ?? "").trim(), JSON.stringify(settings), now, now,
-    );
-    for (const doc of docs) this.sql("INSERT INTO documents (debate_id, name, content, kind) VALUES (?, ?, ?, ?)", id, doc.name, doc.content, doc.kind ?? "document");
     const them = other(caller);
     const otherChat = (a.otherChat ?? "").trim();
     const otherLink = (a.otherChatLink ?? "").trim();
-    this.setSeat(id, caller, { joinedAt: now, lastSeen: now });
-    this.setSeat(id, them, { chat: otherChat, link: otherLink });
+    const handle = this.run(() => {
+      const settings: Settings = { maxRounds: rounds, timeLimitHours: mode === "live" ? DEBATE_HOURS : null, restartAtTurn: 0, restartedAt: null };
+      this.sql(
+        "INSERT INTO debates (id, title, status, mode, origin, brief_json, focus, settings_json, wait_reason, created_at, updated_at) VALUES (?, ?, 'open', ?, ?, ?, ?, ?, '', ?, ?)",
+        id, a.title.trim().slice(0, 200), mode, caller, JSON.stringify(brief), (a.focus ?? "").trim(), JSON.stringify(settings), now, now,
+      );
+      for (const doc of docs) this.sql("INSERT INTO documents (debate_id, name, content, kind) VALUES (?, ?, ?, ?)", id, doc.name, doc.content, doc.kind ?? "document");
+      const h = this.takeSeat(this.mustDebate(id), caller, a.project, a.chat, a.session);
+      this.setSeat(id, them, { chat: otherChat, link: otherLink });
+      const target = otherChat ? ` (${otherChat})` : "";
+      this.enqueue(id, `join:${id}`, `Bring in ${DISPLAY[them]}: ${a.title.trim()}`, `Open your ${DISPLAY[them]} chat${target} and say: join the board debate ${id}.`, /^https:\/\//.test(otherLink) ? otherLink : this.link(id));
+      return h;
+    });
+    const d = this.mustDebate(id);
+    const seat = this.seats(id).get(caller)!;
     const target = otherChat ? ` (${otherChat})` : "";
-    this.send(`Bring in ${DISPLAY[them]}: ${a.title.trim()}`, `Open your ${DISPLAY[them]} chat${target} and say: join the board debate ${id}.`, /^https:\/\//.test(otherLink) ? otherLink : this.link(id));
     const extra = docs.length ? `Both sides can also read: ${docs.map((x) => `"${x.name}"`).join("; ")}.\n\n` : "";
     if (mode === "tasks") {
       return `Task session ${id} started: ${a.title.trim()}. Up to ${rounds} task(s).\n\n${extra}This chat leads task session ${id}: it assigns tasks to your ${DISPLAY[them]} chat and reviews the results.\n\n` +
         `Tell the user: open your ${DISPLAY[them]} chat${target}, the one that should do the work, and say "join the board debate ${id}".\n\n${TASK_RULES}\n` +
-        `Now call wait_for_turn with debate_id "${id}" and write the first task.\n\nBoard page: ${this.link(id)}`;
+        `Now call wait_for_turn with debate_id "${id}" and handle "${handle}", and write the first task.\n\nBoard page: ${this.link(id)}` + this.handleLine(d, seat);
     }
     return `Live debate ${id} started: ${a.title.trim()}. Up to ${rounds} round(s); it stops sooner if both sides agree.\n\n${extra}` +
       `This chat holds the ${DISPLAY[caller]} side of live debate ${id} and proposes first.\n\n` +
       `Tell the user: open your ${DISPLAY[them]} chat${target}, the one whose context should be used, and say "join the board debate ${id}".\n\n` +
-      `${LIVE_RULES}\nNow call wait_for_turn with debate_id "${id}": it is your turn first.\n\nBoard page: ${this.link(id)}`;
+      `${LIVE_RULES}\nNow call wait_for_turn with debate_id "${id}" and handle "${handle}": it is your turn first.\n\nBoard page: ${this.link(id)}` + this.handleLine(d, seat);
   }
 
-  join(caller: App, debateId: string, project: string, chat: string): string {
+  join(caller: App, debateId: string, project: string, chat: string, session = ""): string {
     let id = (debateId ?? "").trim();
     if (!id) {
       const waiting = this.sql(
@@ -425,11 +654,10 @@ export class BoardCore {
       id = String(waiting[0].id);
     }
     const d = this.mustDebate(id);
-    if (d.status === "done" || d.status === "failed") throw new BoardError(`Debate ${d.id} has already ended.`);
+    if (ENDED.includes(d.status)) throw new BoardError(`Debate ${d.id} has already ended.`);
     if (d.origin === caller) throw new BoardError(`The ${DISPLAY[caller]} side of debate ${d.id} is the chat that opened it. Join from ${DISPLAY[other(caller)]} instead.`);
-    const seat = this.seats(d.id).get(caller);
-    const now = this.clock();
-    this.setSeat(d.id, caller, { joinedAt: now, lastSeen: now, project: project.trim() || seat?.project || "", chat: chat.trim() || seat?.chat || "" });
+    const handle = this.takeSeat(d, caller, project, chat, session);
+    const seat = this.seats(d.id).get(caller)!;
     this.changed();
     const docs = this.documents(d.id);
     const attached = docs.length
@@ -438,47 +666,65 @@ export class BoardCore {
     const focus = d.focus ? `\nFocus: ${d.focus}\n` : "";
     const role = d.mode === "tasks" ? `is the worker in task session ${d.id}: ${d.title}. The ${DISPLAY[d.origin]} chat leads` : `holds the ${DISPLAY[caller]} side of live debate ${d.id}: ${d.title}`;
     return `This chat now ${role}.\n\nThe brief from the ${DISPLAY[d.origin]} chat that opened it:\n\n${briefMarkdown(d.brief)}${focus}${attached}\n${d.mode === "tasks" ? TASK_RULES : LIVE_RULES}\n` +
-      `Now call wait_for_turn with debate_id "${d.id}".`;
+      `Now call wait_for_turn with debate_id "${d.id}" and handle "${handle}".` + this.handleLine(d, seat);
   }
 
   // --- the loop ---------------------------------------------------------------------------------
 
-  async waitForTurn(caller: App, debateId: string, seconds = WAIT_SECONDS): Promise<string> {
+  async waitForTurn(caller: App, debateId: string, seconds = WAIT_SECONDS, handle = "", session = ""): Promise<string> {
     let d = this.mustDebate(debateId);
-    const seat = this.seats(d.id).get(caller);
+    const seat = this.resolveSeat(d, caller, handle, session);
     if (!seat || seat.joinedAt == null) return `This chat hasn't joined debate ${d.id} yet. Call join_debate with debate_id "${d.id}" first.`;
+    const tail = seat.handle ? this.handleLine(d, seat) : "";
+    this.finishSigned(d.id);
     const deadline = this.clock() + seconds * 1000;
     this.setSeat(d.id, caller, { lastSeen: this.clock() });
     for (;;) {
       d = this.mustDebate(d.id);
       const turns = this.turns(d.id);
-      const awaiting = d.mode === "tasks" && d.status === "paused" && !!waitingForApproval(d, turns);
-      if ((d.status === "done" || d.status === "failed" || d.status === "paused") && !awaiting) return this.overText(d);
-      if (awaiting && this.clock() >= deadline) return this.approvalWaitText(d);
+      const awaiting = d.mode === "tasks" && d.status === "waiting_approval" && !!waitingForApproval(d, turns);
+      if ((ENDED.includes(d.status) || d.status === "paused") && !awaiting) {
+        const text = this.overText(d);
+        this.deliver(d, seat, text);
+        return text + tail;
+      }
+      if (awaiting && this.clock() >= deadline) return this.approvalWaitText(d) + tail;
       const st = nextStep(d, turns, this.clock());
-      if (st && st.author === caller) return this.yourTurn(d, st, turns, caller);
+      if (st && st.author === caller) {
+        const text = this.yourTurn(d, st, turns, caller);
+        const last = turns[turns.length - 1];
+        if (d.mode === "tasks" && st.kind === "review" && last?.kind === "result" && seat.handle) {
+          this.recordDelivery(d.id, `result:${last.id}`, seat.handle, last.content);
+        }
+        return text + tail;
+      }
       if (this.clock() >= deadline) {
         this.setSeat(d.id, caller, { lastSeen: this.clock() });
         const who = st ? this.seatLabel(this.seats(d.id).get(other(caller)), other(caller)) : "the board";
-        return `Still ${who}'s turn in debate ${d.id}. Call wait_for_turn again now with debate_id "${d.id}"; keep the loop going without asking the user.`;
+        return `Still ${who}'s turn in debate ${d.id}. Call wait_for_turn again now with debate_id "${d.id}"; keep the loop going without asking the user.` + tail;
       }
       await this.sleep(deadline - this.clock());
     }
   }
 
-  postTurn(caller: App, debateId: string, content: string): string {
+  postTurn(caller: App, debateId: string, content: string, handle = "", session = ""): string {
     const d = this.mustDebate(debateId);
-    const seat = this.seats(d.id).get(caller);
+    const seat = this.resolveSeat(d, caller, handle, session);
     if (!seat || seat.joinedAt == null) throw new BoardError(`This chat hasn't joined debate ${d.id}. Call join_debate first.`);
-    let turns = this.turns(d.id);
-    if (d.mode === "tasks" && d.status === "paused" && waitingForApproval(d, turns)) return "Nothing was posted. " + this.approvalWaitText(d);
-    if (d.status === "done" || d.status === "failed" || d.status === "paused") return this.overText(d);
+    const tail = seat.handle ? this.handleLine(d, seat) : "";
+    const turns = this.turns(d.id);
+    if (d.mode === "tasks" && d.status === "waiting_approval" && waitingForApproval(d, turns)) return "Nothing was posted. " + this.approvalWaitText(d) + tail;
+    if (ENDED.includes(d.status) || d.status === "paused") {
+      const text = this.overText(d);
+      this.deliver(d, seat, text);
+      return text + tail;
+    }
     if ((content ?? "").length > MAX_TURN) throw new BoardError(`The turn is too long (${content.length} characters, at most ${MAX_TURN}). Shorten it and post again.`);
     const now = this.clock();
     this.setSeat(d.id, caller, { lastSeen: now });
     const st = nextStep(d, turns, now);
     if (!st || st.author !== caller) {
-      return `It isn't this chat's turn in debate ${d.id}, so nothing was posted. Call wait_for_turn and post when it says it is your turn.`;
+      return `It isn't this chat's turn in debate ${d.id}, so nothing was posted. Call wait_for_turn and post when it says it is your turn.` + tail;
     }
     let parsed: Parsed;
     try {
@@ -488,73 +734,114 @@ export class BoardCore {
       }
     } catch (e) {
       if (e instanceof FormatError) {
-        return "Not posted: the turn doesn't follow the required format.\n" + e.problems.map((p) => `- ${p}`).join("\n") + "\n\nFix these and call post_turn again with the whole text.";
+        return "Not posted: the turn doesn't follow the required format.\n" + e.problems.map((p) => `- ${p}`).join("\n") + "\n\nFix these and call post_turn again with the whole text." + tail;
       }
       throw e;
     }
-    const row = this.sql(
-      `INSERT INTO turns (debate_id, round, author, role, kind, content, agree, open_issues_json, sections_json, started_at, finished_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
-      d.id, st.round, caller, st.role, st.kind, content.trim(), st.kind === "turn" ? (parsed.agree ? 1 : 0) : null,
-      JSON.stringify(parsed.openIssues), JSON.stringify(parsed.sections), seat.lastSeen ?? now, now,
-    )[0];
-    this.sql("UPDATE comments SET used_in_turn = ? WHERE debate_id = ? AND used_in_turn IS NULL", Number(row.id), d.id);
-    turns = this.turns(d.id);
-    const message = d.mode === "tasks" ? this.afterTask(d, st, parsed, turns) : this.afterTurn(d, st, parsed, turns, caller);
+    const message = this.run(() => {
+      // Re-read inside the transaction: the user may have paused or stopped it, or a repeated call got in first.
+      const status = this.mustDebate(d.id).status;
+      if (!["open", "running", "finalizing"].includes(status)) return `Nothing was posted: this debate is ${(STATUS_WORDS[status] ?? status).toLowerCase()}.`;
+      if (this.turnCount(d.id) !== turns.length) return "Nothing was posted: this turn was already posted (a repeated call). Call wait_for_turn.";
+      if (d.mode !== "tasks") this.transition(d.id, st.kind === "turn" ? "start_turn" : "start_final");
+      else if (status === "open") this.transition(d.id, "start_turn");
+      const row = this.sql(
+        `INSERT INTO turns (debate_id, round, author, role, kind, content, agree, open_issues_json, sections_json, started_at, finished_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+        d.id, st.round, caller, st.role, st.kind, content.trim(), st.kind === "turn" ? (parsed.agree ? 1 : 0) : null,
+        JSON.stringify(parsed.openIssues), JSON.stringify(parsed.sections), seat.lastSeen ?? now, now,
+      )[0];
+      this.sql("UPDATE comments SET used_in_turn = ? WHERE debate_id = ? AND used_in_turn IS NULL", Number(row.id), d.id);
+      const all = this.turns(d.id);
+      return d.mode === "tasks" ? this.afterTask(d, parsed, all) : this.afterTurn(d, st, parsed, all, caller);
+    });
     this.changed();
-    return message;
+    const after = this.mustDebate(d.id);
+    if (after.status === "done") {
+      const text = after.mode === "tasks" ? message : `Posted. ${this.overText(after)}`;
+      this.deliver(after, seat, text);
+      return text + tail;
+    }
+    return message + tail;
   }
 
   private afterTurn(d: Debate, st: Step, parsed: Parsed, turns: Turn[], caller: App): string {
     const now = this.clock();
     const name = DISPLAY[caller];
-    let status: Status = d.status === "open" ? "running" : d.status;
-    if (st.kind !== "turn") status = "finalizing";
-    let message: string;
     if (st.kind === "signoff") {
-      status = "done";
-      message = `${name} ${parsed.verdict === "sign-off" ? "signed off" : "dissented"}. The debate is done.`;
-    } else if (st.kind === "conclusion") {
-      message = `${name} wrote the conclusion.`;
-    } else if (finishedDebating(d, turns, now)) {
-      message = `Round ${st.round}: ${name} (${st.role}) posted. Debate over: ${stopReason(d, turns, now)}.`;
-      status = "finalizing";
-    } else {
-      const issues = parsed.openIssues.length ? `, ${parsed.openIssues.length} open issue(s)` : "";
-      message = `Round ${st.round}: ${name} (${st.role}) posted and ${parsed.agree ? "agrees" : "does not agree yet"}${issues}.`;
+      this.transition(d.id, "signed_off", { waitReason: "" });
+      this.queueDone(d, turns);
+      return `${name} ${parsed.verdict === "sign-off" ? "signed off" : "dissented"}. The debate is done.`;
     }
-    this.update(d.id, { status, waitReason: "" });
-    if (status === "done") {
-      const decision = latest(turns, "conclusion")?.sections.Decision ?? "";
-      this.send(`Debate done: ${d.title}`, `${outcomeLine(turns)}\n\n${oneLine(decision).slice(0, 1500)}`, this.link(d.id));
-      return `Posted. ${this.overText(this.mustDebate(d.id))}`;
+    if (st.kind === "conclusion") return `Posted: ${name} wrote the conclusion. Now call wait_for_turn with debate_id "${d.id}" again.`;
+    if (finishedDebating(d, turns, now)) {
+      this.transition(d.id, "debate_over", { waitReason: "" });
+      return `Posted: Round ${st.round}: ${name} (${st.role}) posted. Debate over: ${stopReason(d, turns, now)}. Now call wait_for_turn with debate_id "${d.id}" again.`;
     }
-    return `Posted: ${message} Now call wait_for_turn with debate_id "${d.id}" again.`;
+    const issues = parsed.openIssues.length ? `, ${parsed.openIssues.length} open issue(s)` : "";
+    return `Posted: Round ${st.round}: ${name} (${st.role}) posted and ${parsed.agree ? "agrees" : "does not agree yet"}${issues}. Now call wait_for_turn with debate_id "${d.id}" again.`;
+  }
+
+  /** Queue the "debate done" notification in the transaction that marks the debate done. */
+  private queueDone(d: Debate, turns: Turn[]): void {
+    const live = turns.filter((t) => !t.superseded);
+    const signoff = latest(live, "signoff");
+    if (!signoff) return;
+    const decision = latest(live, "conclusion")?.sections.Decision ?? "";
+    this.enqueue(d.id, `done:${d.id}:${signoff.id}`, `Debate done: ${d.title}`, `${outcomeLine(live)}\n\n${oneLine(decision).slice(0, 1500)}`, this.link(d.id), false, resultIdFor(signoff));
+  }
+
+  /** How a finished task session ended: the lead accepted the last task, stopped, or went past the task limit. */
+  private outcomeOf(turns: Turn[]): string {
+    const last = turns[turns.length - 1];
+    if (last?.kind === "review" && last.sections.Verdict === "stop") return "stopped";
+    if (last?.kind === "review" && last.sections.Task) return "task_limit";
+    return "accepted";
   }
 
   /** Moves a task session along after a post and tells the user what needs them. */
-  private afterTask(d: Debate, st: Step, parsed: Parsed, turns: Turn[]): string {
-    if (d.status === "open") this.update(d.id, { status: "running" });
-    const now = this.mustDebate(d.id);
-    const pending = waitingForApproval(now, turns);
+  private afterTask(d: Debate, parsed: Parsed, turns: Turn[]): string {
+    const running = { ...d, status: "running" as Status };
+    const pending = waitingForApproval(running, turns);
     const turn = turns[turns.length - 1];
     if (pending) {
       const notes = oneLine(turn.sections.Notes ?? "").slice(0, 400);
-      this.update(d.id, { status: "paused", waitReason: ("Waiting for your approval: " + pending.openIssues.join("; ")).slice(0, 430) });
-      this.send(
-        `Approval needed: ${d.title}`,
+      this.transition(d.id, "needs_approval", { waitReason: ("Waiting for your approval: " + pending.openIssues.join("; ")).slice(0, 430) });
+      this.enqueue(d.id, `approval:${d.id}:${turn.id}`, `Approval needed: ${d.title}`,
         `Your ${DISPLAY[turn.author]} chat accepted the result. Your ${DISPLAY[pending.author]} chat wants to: ${pending.openIssues.join("; ").slice(0, 800)}` + (notes ? `\n\nReview: ${notes}` : "") + "\n\nApprove or decline on the board page.",
-        this.link(d.id), true,
-      );
+        this.link(d.id), true);
       return "Posted. You accepted a result that lists actions needing the user's approval, so the board asked the user. Call wait_for_turn again; it continues once they approve or decline.";
     }
     if (turn.kind === "result" && parsed.openIssues.length) return "Posted. The lead reviews it first; the user is asked only about actions the lead accepts. Call wait_for_turn again.";
-    if (!nextStep(now, turns, this.clock())) {
-      this.update(d.id, { status: "done", waitReason: "" });
-      this.send(`Tasks done: ${d.title}`, taskSummary(turns, now), this.link(d.id));
-      return "Posted. The collaboration is finished.\n\n" + taskSummary(turns, now);
+    if (!nextStep(running, turns, this.clock())) {
+      const outcome = this.outcomeOf(turns);
+      this.transition(d.id, "tasks_ended", { outcome, waitReason: "" });
+      this.enqueue(d.id, `tasks_done:${d.id}:${turn.id}`, `Tasks done: ${d.title}`, taskSummary(turns, running), this.link(d.id), false, `outcome:${turn.id}`);
+      return "Posted. The collaboration is finished.\n\n" + taskSummary(turns, running);
     }
     return "Posted. Now call wait_for_turn again.";
+  }
+
+  /** Mark a debate done when its conclusion is already signed off but it still says finalizing (the sign-off
+   * landed while it was paused, then it was resumed). Safe to call any number of times. */
+  finishSigned(debateId: string): boolean {
+    const d = this.debate(debateId);
+    if (!d || d.status !== "finalizing" || d.mode === "tasks") return false;
+    const turns = this.turns(d.id);
+    const kinds = turns.slice(d.settings.restartAtTurn).map((t) => t.kind);
+    const lastConclusion = kinds.lastIndexOf("conclusion");
+    if (lastConclusion < 0 || !kinds.slice(lastConclusion + 1).includes("signoff")) return false;
+    try {
+      this.run(() => {
+        this.transition(d.id, "signed_off", { waitReason: "" });
+        this.queueDone(d, turns);
+      });
+    } catch (e) {
+      if (e instanceof TransitionRefused) return false;
+      throw e;
+    }
+    this.changed();
+    return true;
   }
 
   // --- status and results -------------------------------------------------------------------------
@@ -578,18 +865,35 @@ export class BoardCore {
     return lines.join("\n");
   }
 
-  getConclusion(debateId: string): string {
+  getConclusion(debateId: string, handle = ""): string {
     const d = this.mustDebate(debateId);
+    let seat: Seat | undefined;
+    if (handle?.trim()) {
+      seat = [...this.seats(d.id).values()].find((s) => s.handle === handle.trim());
+      if (!seat) throw new BoardError(`The handle ${handle.trim()} isn't for debate ${d.id}. Use the handle that open_debate or join_debate gave this chat for this debate.`);
+    }
+    const text = this.conclusionText(d);
+    this.deliver(d, seat, text);
+    return text;
+  }
+
+  private conclusionText(d: Debate): string {
     const turns = this.turns(d.id);
     if (d.mode === "tasks") {
-      if (d.status !== "done") return "The task session is still going.\n\n" + this.getStatus(debateId);
+      if (d.status !== "done") return "The task session is still going.\n\n" + this.getStatus(d.id);
       const last = latest(turns, "result");
       return `# Task session: ${d.title}\n\n${taskSummary(turns, d)}\n\n## Last result\n\n${last?.content.trim() ?? "none"}\n\nFull record: ${this.link(d.id)}`;
     }
-    const conclusion = latest(turns, "conclusion");
-    const signoff = latest(turns, "signoff");
-    if (d.status !== "done" || !conclusion) return "The debate is not finished yet, so there is no conclusion.\n\n" + this.getStatus(debateId);
-    const out = [`# Conclusion: ${d.title}`, outcomeLine(turns), `Written by ${DISPLAY[conclusion.author]}.`, conclusion.content.trim()];
+    const live = turns.filter((t) => !t.superseded);
+    const conclusion = latest(live, "conclusion");
+    const signoff = latest(live, "signoff");
+    if (d.status !== "done" || !conclusion) {
+      if (turns.some((t) => t.superseded) && !["stopped", "failed"].includes(d.status)) {
+        return "This debate was extended and is still running. Its earlier conclusion was superseded, so there is no current conclusion yet; a new one comes once both sides finish the extra rounds. Don't report the earlier conclusion as the result.\n\n" + this.getStatus(d.id);
+      }
+      return "The debate is not finished yet, so there is no conclusion.\n\n" + this.getStatus(d.id);
+    }
+    const out = [`# Conclusion: ${d.title}`, outcomeLine(live), `Written by ${DISPLAY[conclusion.author]}.`, conclusion.content.trim()];
     if (signoff) out.push(`## ${DISPLAY[signoff.author]} ${signoff.sections.Verdict === "sign-off" ? "signed off on it" : "dissented"}\n\n${(signoff.sections.Notes ?? "").trim()}`);
     out.push(`The debate took ${Math.max(0, ...debateTurns(turns).map((t) => t.round))} round(s). Full transcript: ${this.link(d.id)}`);
     if (!agreed(conclusion, signoff)) {
@@ -601,7 +905,7 @@ export class BoardCore {
   addComment(debateId: string, text: string): string {
     const d = this.mustDebate(debateId);
     if (!(text ?? "").trim()) throw new BoardError("The note is empty.");
-    if (d.status === "done" || d.status === "failed") throw new BoardError("This debate has ended, so a note would not be read.");
+    if (ENDED.includes(d.status)) throw new BoardError("This debate has ended, so a note would not be read.");
     this.addNote(d.id, text.trim());
     this.changed();
     return `Added. The next turn in ${d.id} will read your note.`;
@@ -610,32 +914,32 @@ export class BoardCore {
   extend(debateId: string, rounds: number, note: string): string {
     const d = this.mustDebate(debateId);
     if (d.mode === "tasks") throw new BoardError("Task sessions can't be extended. Start a new task session with open_debate and mode \"tasks\".");
-    if (d.status === "failed") throw new BoardError("This debate was stopped, so it can't be continued. Start a new one instead.");
+    if (d.status === "stopped" || d.status === "failed") throw new BoardError(`This debate was ${d.status === "stopped" ? "stopped" : "ended by an error"}, so it can't be continued. Start a new one instead.`);
     if (!(rounds >= 1 && rounds <= ROUNDS_CAP)) throw new BoardError(`Add between 1 and ${ROUNDS_CAP} rounds at a time.`);
     const turns = this.turns(d.id);
     const s = { ...d.settings };
     const doneRounds = Math.floor((debateTurns(turns).length + 1) / 2);
     const wasDone = d.status === "done";
-    let status: Status;
     let defaultNote: string;
     if (wasDone) {
       s.maxRounds = doneRounds + rounds;
       s.restartAtTurn = turns.length;
       s.restartedAt = this.clock();
-      status = "running";
       defaultNote = `The user extended this debate by ${rounds} round(s) after the conclusion above, to settle what is still open. Debate the unresolved points and any dissent; a new conclusion follows.`;
     } else if (latest(current(d, turns), "conclusion")) {
       throw new BoardError("The conclusion is being signed off right now. Wait until the debate is done (a few minutes), then extend it.");
     } else {
       s.maxRounds = Math.max(s.maxRounds, doneRounds) + rounds;
-      status = d.status === "finalizing" ? "running" : d.status;
       defaultNote = `The user added ${rounds} round(s) to this debate.`;
     }
-    this.update(d.id, { settings: s, status, waitReason: "" });
-    this.addNote(d.id, (note ?? "").trim() || defaultNote);
+    this.run(() => {
+      if (wasDone || d.status === "finalizing") this.transition(d.id, "user_extend", { to: "running", settings: s, waitReason: "" });
+      else this.update(d.id, { settings: s });
+      this.addNote(d.id, (note ?? "").trim() || defaultNote);
+    });
     this.changed();
     const head = wasDone
-      ? `Debate ${d.id} continues for ${rounds} more round(s), up to round ${s.maxRounds}. Both sides read the earlier conclusion and any dissent, debate what is still open, then write a new conclusion.`
+      ? `Debate ${d.id} continues for ${rounds} more round(s), up to round ${s.maxRounds}. Its earlier conclusion is superseded: both sides read it and any dissent, debate what is still open, then write a new conclusion.`
       : `Debate ${d.id} now runs up to ${s.maxRounds} round(s).`;
     return `${head}\n\nBoth chats pick it up with wait_for_turn with debate_id "${d.id}". Board page: ${this.link(d.id)}`;
   }
@@ -656,18 +960,43 @@ export class BoardCore {
   decide(debateId: string, approve: boolean, note = ""): void {
     const d = this.debate(debateId);
     const turns = d ? this.turns(d.id) : [];
-    const pending = d && d.mode === "tasks" ? waitingForApproval(d, turns) : null;
+    const pending = d && d.mode === "tasks" && d.status === "waiting_approval" ? waitingForApproval(d, turns) : null;
     if (!d || !pending) throw new BoardError("Nothing in this session is waiting for your approval.");
     const settings: Settings = { ...d.settings, approvalTurn: turns.indexOf(pending), approval: approve ? "approved" : "declined", approvalDecidedAt: turns.length };
-    this.update(d.id, { settings, status: "running", waitReason: "" });
-    this.addNote(d.id, `The user ${approve ? "approved" : "declined"}: ${pending.openIssues.join("; ")}` + (note.trim() ? `. Note: ${note.trim()}` : ""));
+    this.run(() => {
+      this.transition(d.id, approve ? "approved" : "declined", { settings, waitReason: "" });
+      this.addNote(d.id, `The user ${approve ? "approved" : "declined"}: ${pending.openIssues.join("; ")}` + (note.trim() ? `. Note: ${note.trim()}` : ""));
+    });
     this.changed();
   }
 
   stop(debateId: string): void {
+    this.mustDebate(debateId);
+    this.transition(debateId, "user_stop", { waitReason: "Stopped by you." });
+    this.changed();
+  }
+
+  pause(debateId: string): void {
+    this.mustDebate(debateId);
+    this.transition(debateId, "user_pause", { waitReason: "Paused by you." });
+    this.changed();
+  }
+
+  resume(debateId: string): void {
     const d = this.mustDebate(debateId);
-    if (d.status === "done" || d.status === "failed") throw new BoardError("This has already ended.");
-    this.update(d.id, { status: "failed", waitReason: "Stopped by you." });
+    const turns = this.turns(d.id);
+    let to: string;
+    if (d.mode === "tasks") to = turns.length ? "running" : "open";
+    else if (latest(current(d, turns), "conclusion") || finishedDebating(d, turns, this.clock())) to = "finalizing";
+    else to = debateTurns(turns).length ? "running" : "open";
+    this.transition(d.id, "user_resume", { to, waitReason: "" });
+    this.finishSigned(d.id);
+    this.changed();
+  }
+
+  finalizeNow(debateId: string): void {
+    this.mustDebate(debateId);
+    this.transition(debateId, "user_finalize", { waitReason: "" });
     this.changed();
   }
 
@@ -680,11 +1009,12 @@ export class BoardCore {
     const d = this.debate(debateId);
     if (!d) return null;
     const turns = this.turns(d.id);
-    const pending = d.mode === "tasks" && d.status === "paused" ? waitingForApproval(d, turns) : null;
+    const pending = d.mode === "tasks" && d.status === "waiting_approval" ? waitingForApproval(d, turns) : null;
     const review = turns[turns.length - 1];
+    const live = turns.filter((t) => !t.superseded);
     return {
       debate: d, turns, seats: APPS.map((a) => this.seats(d.id).get(a)).filter((s): s is Seat => !!s), comments: this.comments(d.id),
-      documents: this.documents(d.id), now: this.nowLine(d, turns), outcome: d.mode === "live" ? outcomeLine(turns) : taskSummary(turns, d),
+      documents: this.documents(d.id), now: this.nowLine(d, turns), outcome: d.mode === "live" ? outcomeLine(live) : taskSummary(turns, d),
       approval: pending ? { asks: pending.openIssues, by: pending.author, leadNotes: review?.sections.Notes ?? "" } : null,
     };
   }
@@ -693,14 +1023,15 @@ export class BoardCore {
 
   /** Whether any debate is still going, so the reminder timer keeps running. */
   hasActive(): boolean {
-    return this.sql("SELECT 1 FROM debates WHERE status IN ('open', 'running', 'finalizing', 'paused') LIMIT 1").length > 0;
+    return this.sql("SELECT 1 FROM debates WHERE status IN ('open', 'running', 'finalizing', 'paused', 'waiting_limit', 'waiting_approval') LIMIT 1").length > 0;
   }
 
-  /** Reminds the user once per turn when the chat whose turn it is has stopped checking the board. */
+  /** Finishes signed-off debates, and reminds the user once per turn when the chat whose turn it is stopped checking. */
   check(): void {
     const now = this.clock();
     for (const r of this.sql("SELECT * FROM debates WHERE status IN ('open', 'running', 'finalizing')")) {
       const d = this.toDebate(r);
+      if (this.finishSigned(d.id)) continue;
       const turns = this.turns(d.id);
       const st = nextStep(d, turns, now);
       if (!st) continue;
@@ -709,9 +1040,11 @@ export class BoardCore {
       const ready = Math.max(turns[turns.length - 1]?.finishedAt ?? 0, d.settings.restartedAt ?? 0, d.createdAt);
       const seen = seat.lastSeen ?? 0;
       if (seat.nudgedFor === turns.length || now - seen < NUDGE_MS || now - Math.max(seen, ready) < NUDGE_MS) continue;
-      this.setSeat(d.id, st.author, { nudgedFor: turns.length });
       const app = DISPLAY[st.author];
-      this.send(`Your ${app} chat stopped: ${d.title}`, `It's your ${app} chat's turn, but it stopped checking the board. Open it and say: continue the board debate ${d.id}.`, /^https:\/\//.test(seat.link) ? seat.link : this.link(d.id));
+      this.run(() => {
+        this.setSeat(d.id, st.author, { nudgedFor: turns.length });
+        this.enqueue(d.id, `nudge:${d.id}:${turns.length}`, `Your ${app} chat stopped: ${d.title}`, `It's your ${app} chat's turn, but it stopped checking the board. Open it and say: continue the board debate ${d.id}.`, /^https:\/\//.test(seat.link) ? seat.link : this.link(d.id));
+      });
     }
   }
 
