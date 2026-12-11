@@ -70,7 +70,7 @@ def stop_reason(debate: Debate, turns: list[Turn], now: float | None = None) -> 
 
 def next_step(debate: Debate, turns: list[Turn], force_finalize: bool = False,
               now: float | None = None) -> Step | None:
-    if debate.status in ("done", "failed", "paused", "waiting_approval"):
+    if debate.status in ("done", "stopped", "failed", "paused", "waiting_approval"):
         return None
     if debate.mode == "tasks":
         return task_step(debate, turns)

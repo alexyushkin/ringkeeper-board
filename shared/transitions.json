@@ -8,7 +8,12 @@
     "paused": "Paused",
     "finalizing": "Writing the conclusion",
     "done": "Done",
-    "failed": "Stopped"
+    "stopped": "Stopped by you",
+    "failed": "Failed"
+  },
+  "status_notes": {
+    "stopped": "Only the user's Stop leads here. A stopped debate is never reported as failed.",
+    "failed": "Kept for real errors that can't be resumed. Nothing leads here yet: repeated errors pause the debate instead, so the user can fix the problem and resume."
   },
   "modes": ["handoff", "live", "tasks"],
   "outcomes": {
@@ -64,7 +69,7 @@
       "why": "The user pressed Resume."
     },
     "user_stop": {
-      "from": ["open", "running", "waiting_limit", "waiting_approval", "paused", "finalizing"], "to": ["failed"], "modes": ["handoff", "live", "tasks"],
+      "from": ["open", "running", "waiting_limit", "waiting_approval", "paused", "finalizing"], "to": ["stopped"], "modes": ["handoff", "live", "tasks"],
       "why": "The user pressed Stop."
     },
     "user_finalize": {
@@ -73,13 +78,15 @@
     },
     "user_extend": {
       "from": ["done", "finalizing"], "to": ["running"], "modes": ["handoff", "live"],
-      "why": "The user gave a finished or finishing debate more rounds."
+      "effects": ["supersede_conclusion"],
+      "why": "The user gave a finished or finishing debate more rounds. The earlier conclusion and sign-off are marked superseded: get_conclusion says the debate was extended and is still running until a new sign-off lands, and the new conclusion is a new result, delivered and notified once on its own."
     }
   },
   "never": [
     ["paused", "done"],
     ["waiting_limit", "done"],
     ["waiting_approval", "done"],
+    ["stopped", "*"],
     ["failed", "*"]
   ]
 }

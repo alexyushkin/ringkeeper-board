@@ -197,7 +197,7 @@ def join(store: Store, s: Settings, caller_app: str | None, debate_id: str = "",
                     "join_debate with its id:\n" + "\n".join(f"- {d.id}: {d.title}" for d in open_[:10]))
         debate_id = open_[0].id
     d = _debate(store, debate_id)
-    if d.status in ("done", "failed"):
+    if d.status in ("done", "stopped", "failed"):
         raise LiveError(f"Debate {d.id} has already ended.")
     seats = store.seats(d.id)
     seat = seats.get(me)
@@ -277,6 +277,9 @@ def _over(store: Store, d: Debate) -> str:
         return (f"The debate is over. {outcome_line(turns)}\n\n{text}\n\nStop calling wait_for_turn. Tell the "
                 f"user the outcome as stated above, in a few sentences.")
     word = STATUS_WORDS.get(d.status, d.status).lower()
+    if d.status == "stopped":
+        return (f"The user stopped debate {d.id} on the board page. It is not finished and has no conclusion. Stop "
+                f"calling wait_for_turn and tell the user it was stopped.")
     if d.status == "paused":
         return (f"Debate {d.id} is paused ({d.wait_reason or 'no reason given'}). It is not finished. Tell the user it "
                 f"is paused and that they can resume it on the board page; stop calling wait_for_turn until they do.")
@@ -301,7 +304,7 @@ async def wait_for_turn(store: Store, s: Settings, caller_app: str | None, debat
         d = store.get_debate(d.id)
         turns = store.turns(d.id)
         awaiting = d.mode == "tasks" and d.status == "waiting_approval" and waiting_for_approval(d, turns)
-        if d.status in ("done", "failed", "paused") and not awaiting:
+        if d.status in ("done", "stopped", "failed", "paused") and not awaiting:
             text = _over(store, d)
             deliver_outcome(store, d, seat, text)
             return text + tail
@@ -335,7 +338,7 @@ def post_turn(store: Store, s: Settings, runner, caller_app: str | None, debate_
     tail = handle_line(d, seat) if seat.handle else ""
     if d.mode == "tasks" and d.status == "waiting_approval" and waiting_for_approval(d, store.turns(d.id)):
         return "Nothing was posted. " + tasks.approval_wait_text(d) + tail
-    if d.status in ("done", "failed", "paused"):
+    if d.status in ("done", "stopped", "failed", "paused"):
         text = _over(store, d)
         deliver_outcome(store, d, seat, text)
         return text + tail

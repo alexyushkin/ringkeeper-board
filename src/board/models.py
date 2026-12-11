@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 Author = Literal["claude", "gpt"]
-Status = Literal["open", "running", "waiting_limit", "waiting_approval", "paused", "finalizing", "done", "failed"]
+Status = Literal["open", "running", "waiting_limit", "waiting_approval", "paused", "finalizing", "done", "stopped", "failed"]
 TurnKind = Literal["turn", "conclusion", "signoff", "task", "result", "review"]
 
 AUTHORS: tuple[Author, Author] = ("claude", "gpt")
@@ -107,6 +107,7 @@ class Turn:
     log_path: str | None = None
     started_at: float = 0.0
     finished_at: float = 0.0
+    superseded: bool = False  # an earlier conclusion or sign-off, replaced when the user extended the debate
     id: int | None = None
 
 

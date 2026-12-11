@@ -92,7 +92,7 @@ class Runner:
         announced = 0.0
         while True:
             d = self.store.get_debate(debate_id)
-            if d.status in ("done", "failed", "paused", "waiting_approval"):
+            if d.status in ("done", "stopped", "failed", "paused", "waiting_approval"):
                 return d
             wait = d.next_run_at - self.clock()
             if wait > 0:
@@ -217,7 +217,7 @@ class Runner:
         common = dict(failures=0, limit_waits=0, last_error="", wait_reason="")
         with self.store.tx() as c:
             status = self.store.status_of(d.id, c)
-            if status in ("failed", "done"):
+            if status in ("stopped", "failed", "done"):
                 return StepOutcome("idle", f"{name} finished after the debate had ended; its answer was not used.")
             if self.store.turn_count(d.id, c) != len(before):
                 # Another post got in first (a retried call, a second runner thread): this turn is already taken.
@@ -280,7 +280,7 @@ class Runner:
             at = now + self.s.failure_retry_delay
             reason = f"{name}'s last try failed ({error}). Trying again at {_clock(at)}."
             with self.store.tx() as c:
-                if self.store.status_of(d.id, c) in ("failed", "done", "paused"):
+                if self.store.status_of(d.id, c) in ("stopped", "failed", "done", "paused"):
                     return StepOutcome("idle", "")
                 self.store.update_debate(d.id, c=c, failures=failures, last_error=error, next_run_at=at,
                                          wait_reason=reason)

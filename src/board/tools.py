@@ -59,7 +59,7 @@ def _get(store: Store, debate_id: str) -> Debate:
 
 def now_line(store: Store, d: Debate, turns: list[Turn], now: float) -> str:
     """One sentence on what is happening right now."""
-    if d.status in ("done", "failed", "paused", "waiting_approval", "waiting_limit"):
+    if d.status in ("done", "stopped", "failed", "paused", "waiting_approval", "waiting_limit"):
         return summary_line(d) + "."
     st = next_step(d, turns, now=now)
     if st is None:
@@ -207,7 +207,7 @@ async def follow_debate(store: Store, s: Settings, debate_id: str, after_turn: i
     while True:
         turns = store.turns(d.id)
         d = store.get_debate(d.id)
-        if len(turns) > after or d.status in ("done", "failed", "paused") or time.time() >= deadline:
+        if len(turns) > after or d.status in ("done", "stopped", "failed", "paused") or time.time() >= deadline:
             break
         await asyncio.sleep(poll)
     new = turns[after:]
@@ -216,7 +216,7 @@ async def follow_debate(store: Store, s: Settings, debate_id: str, after_turn: i
     if d.status == "done":
         parts.append(f"The debate is done. {outcome_line(turns)} Call get_conclusion with debate_id \"{d.id}\" "
                      f"for the final answer, and report this outcome to the user as stated.")
-    elif d.status in ("failed", "paused", "waiting_limit", "waiting_approval"):
+    elif d.status in ("stopped", "failed", "paused", "waiting_limit", "waiting_approval"):
         parts.append(f"{summary_line(d)}. Board page: {board_link(s, d.id)}")
     else:
         if not new:
@@ -246,9 +246,14 @@ def _conclusion_text(store: Store, s: Settings, d: Debate) -> str:
         last = next((t for t in reversed(turns) if t.kind == "result"), None)
         return (f"# Task session: {d.title}\n\n{tasks.summary(turns)}\n\n## Last result\n\n"
                 f"{last.content.strip() if last else 'none'}\n\nFull record: {board_link(s, d.id)}")
-    conclusion = latest(turns, "conclusion")
-    signoff = latest(turns, "signoff")
+    current_turns = [t for t in turns if not t.superseded]
+    conclusion = latest(current_turns, "conclusion")
+    signoff = latest(current_turns, "signoff")
     if d.status != "done" or not conclusion:
+        if any(t.superseded for t in turns) and d.status not in ("stopped", "failed"):
+            return ("This debate was extended and is still running. Its earlier conclusion was superseded, so there "
+                    "is no current conclusion yet; a new one comes once both sides finish the extra rounds. Don't "
+                    "report the earlier conclusion as the result.\n\n" + get_status(store, s, debate_id))
         return ("The debate is not finished yet, so there is no conclusion.\n\n"
                 + get_status(store, s, debate_id))
     out = [f"# Conclusion: {d.title}", outcome_line(turns), f"Written by {DISPLAY[conclusion.author]}.",

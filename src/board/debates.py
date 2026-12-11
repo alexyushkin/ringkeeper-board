@@ -7,7 +7,7 @@ from board.config import Settings
 from board.engine import current, debate_turns, finished_debating, latest
 from board.models import AUTHORS, Debate, DebateSettings, Document
 from board.store import Store, new_id
-from board.transitions import BoardError
+from board.transitions import ENDED, BoardError
 
 
 DebateError = BoardError  # a plain-language problem the caller shows as is; refused status changes are one too
@@ -56,7 +56,7 @@ def add_comment(store: Store, debate_id: str, text: str) -> None:
     d = _get(store, debate_id)
     if not text.strip():
         raise DebateError("The comment is empty.")
-    if d.status in ("done", "failed"):
+    if d.status in ENDED:
         raise DebateError("This debate has ended, so a comment would not be read.")
     store.add_comment(debate_id, text.strip())
 
@@ -94,8 +94,9 @@ def extend(store: Store, settings: Settings, debate_id: str, rounds: int = 1, no
     earlier conclusion and any dissent, debate the extra rounds, and write a new conclusion. A debate that is
     still going just gets a higher round limit."""
     d = _get(store, debate_id)
-    if d.status == "failed":
-        raise DebateError("This debate was stopped, so it can't be continued. Start a new one instead.")
+    if d.status in ("stopped", "failed"):
+        raise DebateError(f"This debate was {'stopped' if d.status == 'stopped' else 'ended by an error'}, so it can't "
+                          f"be continued. Start a new one instead.")
     if d.mode == "tasks":
         raise DebateError("Task sessions can't be extended. Start a new task session instead.")
     if not 1 <= rounds <= settings.rounds_cap:

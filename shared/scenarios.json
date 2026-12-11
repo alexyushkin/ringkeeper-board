@@ -92,7 +92,33 @@
         {"stop": "A"},
         {"post": "B", "text": "signoff"},
         {"wait": "A", "expect": "stopped"},
-        {"expect": {"debate": "A", "status": "failed", "turns": 3, "delivered": {"A": 0, "notify": 0}, "notifications": {"Debate done": 0}}}
+        {"get_conclusion": "A", "expect_not": "after one month"},
+        {"expect": {"debate": "A", "status": "stopped", "status_text": "Stopped by you", "status_text_not": "Failed", "turns": 3, "delivered": {"A": 0, "notify": 0}, "notifications": {"Debate done": 0}}}
+      ]
+    },
+    {
+      "name": "extend a done debate: the old conclusion is superseded, and the new one is delivered and notified once as a new result",
+      "boards": ["python", "cloud"], "repeat": 20,
+      "steps": [
+        {"open": "A", "app": "claude", "mode": "live", "rounds": 1},
+        {"join": "B", "app": "gpt", "debate": "A"},
+        {"post": "A", "text": "agree"},
+        {"post": "B", "text": "agree"},
+        {"post": "A", "text": "conclusion"},
+        {"post": "B", "text": "signoff"},
+        {"get_conclusion": "A", "expect": "after one month"},
+        {"expect": {"debate": "A", "status": "done", "delivered": {"A": 1, "B": 1, "notify": 1}, "notifications": {"Debate done": 1}}},
+        {"extend": "A", "rounds": 1},
+        {"expect": {"debate": "A", "status": "running", "superseded": 2}},
+        {"parallel": [{"get_conclusion": "A", "expect": "extended and is still running", "expect_not": "after one month"}, {"get_conclusion": "B", "expect": "extended and is still running"}]},
+        {"wait": "A", "expect": "Still"},
+        {"post": "B", "text": "agree"},
+        {"get_conclusion": "A", "expect": "extended and is still running", "expect_not": "after one month"},
+        {"post": "A", "text": "agree"},
+        {"post": "B", "text": "conclusion"},
+        {"post": "A", "text": "signoff"},
+        {"parallel": [{"get_conclusion": "A", "expect": "after one month"}, {"get_conclusion": "A", "expect": "after one month"}, {"wait": "B", "expect": "OUTCOME: AGREED"}]},
+        {"expect": {"debate": "A", "status": "done", "superseded": 2, "final_results": 2, "delivered": {"A": 2, "B": 2, "notify": 2}, "notifications": {"Debate done": 2}}}
       ]
     },
     {
@@ -243,7 +269,7 @@
         {"tick": 3},
         {"parallel": [{"tick": 1}, {"stop": "A", "delay_ms": 300}]},
         {"tick": 3},
-        {"expect": {"debate": "A", "status": "failed", "signoffs": 0, "notifications": {"Debate done": 0}}}
+        {"expect": {"debate": "A", "status": "stopped", "status_text": "Stopped by you", "status_text_not": "Failed", "signoffs": 0, "notifications": {"Debate done": 0}}}
       ]
     },
     {

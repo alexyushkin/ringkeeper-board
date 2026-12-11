@@ -126,7 +126,7 @@ def review_note(turns) -> str:
 def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4, turns=None) -> str:
     from board.engine import waiting_for_approval
 
-    ended = d.status in ("done", "failed")
+    ended = d.status in ("done", "stopped", "failed")
     controls = ""
     pending = waiting_for_approval(d, turns or []) if d.mode == "tasks" and d.status == "waiting_approval" else None
     if pending is not None:

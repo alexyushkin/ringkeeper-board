@@ -197,6 +197,19 @@ def _add_v4(conn: sqlite3.Connection, now: float) -> None:
         if col not in seat_cols:
             conn.execute(f"ALTER TABLE live_seats ADD COLUMN {col} {decl}")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS live_seats_handle ON live_seats (handle) WHERE handle IS NOT NULL")
+    turn_cols = {r[1] for r in conn.execute("PRAGMA table_info(turns)")}
+    if "superseded" not in turn_cols:
+        conn.execute("ALTER TABLE turns ADD COLUMN superseded INTEGER NOT NULL DEFAULT 0")
+        # Debates extended before this: their earlier conclusions and sign-offs are superseded.
+        for row in conn.execute("SELECT id, settings_json FROM debates").fetchall():
+            restart = json.loads(row[1] or "{}").get("restart_at_turn", 0)
+            if restart:
+                ids = [r[0] for r in conn.execute("SELECT id, kind FROM turns WHERE debate_id = ? ORDER BY id",
+                                                   (row[0],)).fetchall()][:restart]
+                conn.executemany("UPDATE turns SET superseded = 1 WHERE id = ? AND kind IN ('conclusion', 'signoff')",
+                                 [(i,) for i in ids])
+    # "failed" used to mean the user pressed Stop; now that is "stopped", and failed is kept for real errors.
+    conn.execute("UPDATE debates SET status = 'stopped' WHERE status = 'failed' AND wait_reason = 'Stopped by you.'")
     # Task sessions used "paused" for waiting on the user's approval; usage-limit waits kept the status.
     conn.execute("""UPDATE debates SET status = 'waiting_approval'
                     WHERE mode = 'tasks' AND status = 'paused' AND wait_reason LIKE 'Waiting for your approval%'""")
@@ -454,6 +467,10 @@ class Store:
             if guard == "task_outcome" and outcome not in transitions.TASK_OUTCOMES:
                 raise TransitionRefused("A task session can only be done when the lead accepted, stopped, or reached "
                                         "the task limit.")
+            if "supersede_conclusion" in transitions.TRIGGERS[trigger].get("effects", []):
+                # Extending: the earlier conclusion and sign-off stop being the debate's result.
+                c.execute("UPDATE turns SET superseded = 1 WHERE debate_id = ? AND kind IN ('conclusion', 'signoff')",
+                          (debate_id,))
             self.update_debate(debate_id, c=c, **fields)
             c.execute("UPDATE debates SET status = ?" + (", outcome = ?" if outcome is not None else "") +
                       " WHERE id = ?", (target, *([outcome] if outcome is not None else []), debate_id))
@@ -519,7 +536,8 @@ class Store:
                  agree=None if r["agree"] is None else bool(r["agree"]),
                  open_issues=json.loads(r["open_issues_json"]), sections=json.loads(r["sections_json"]),
                  tool_log=json.loads(r["tool_log_json"]), log_path=r["log_path"],
-                 started_at=r["started_at"], finished_at=r["finished_at"], id=r["id"])
+                 started_at=r["started_at"], finished_at=r["finished_at"], id=r["id"],
+                 superseded=bool(r["superseded"]))
             for r in rows
         ]
 

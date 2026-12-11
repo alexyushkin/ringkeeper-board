@@ -157,7 +157,7 @@ def test_pause_stop_and_finalize_now(env):
     assert "Claude dissented" in env.notifier.sent[-1][1]
     d2 = start(env)
     debates.stop(env.store, d2.id)
-    assert env.store.get_debate(d2.id).status == "failed"
+    assert env.store.get_debate(d2.id).status == "stopped"
 
 
 def test_parse_reset_text():

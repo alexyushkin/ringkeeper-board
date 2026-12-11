@@ -54,9 +54,11 @@ Each person runs their own board. The owner does not host boards for other peopl
 
 ### Statuses
 
-`open`, `running`, `waiting_limit` (a CLI hit its usage limit; shown as "Waiting for the Claude usage limit, next try at 14:30"), `waiting_approval` (a task session waits for the user's Approve or Decline), `paused`, `finalizing`, `done`, `failed` (stopped).
+`open`, `running`, `waiting_limit` (a CLI hit its usage limit; shown as "Waiting for the Claude usage limit, next try at 14:30"), `waiting_approval` (a task session waits for the user's Approve or Decline), `paused`, `finalizing`, `done`, `stopped` (the user pressed Stop; shown as "Stopped by you", never as failed), `failed` (kept for real errors that can't be resumed; nothing leads there yet, because repeated errors pause the debate so the user can fix and resume).
 
-Every change goes through one function that checks the table in `shared/transitions.json` against the status stored at that moment, in the same transaction as the change. Done requires a stored conclusion with a sign-off or dissent, or in a task session the lead's last review, with `outcome` = `accepted`, `stopped` or `task_limit`. Paused, limit-waiting and approval-waiting never go straight to done, and nothing leaves `failed`. Resume, Pause and Finalize now refuse `waiting_approval`; only Approve or Decline moves it on.
+Every change goes through one function that checks the table in `shared/transitions.json` against the status stored at that moment, in the same transaction as the change. Done requires a stored conclusion with a sign-off or dissent, or in a task session the lead's last review, with `outcome` = `accepted`, `stopped` or `task_limit`. Paused, limit-waiting and approval-waiting never go straight to done, and nothing leaves `stopped` or `failed`.
+
+Extending a done (or finishing) debate marks its conclusion and sign-off superseded, in the same change. Until a new sign-off lands, `get_conclusion` says the debate was extended and is still running instead of returning the old conclusion; the new conclusion is a new result, delivered to each chat and notified once on its own. Resume, Pause and Finalize now refuse `waiting_approval`; only Approve or Decline moves it on.
 
 ## MCP tools
 

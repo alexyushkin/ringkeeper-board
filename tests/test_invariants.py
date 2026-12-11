@@ -126,6 +126,8 @@ class Board:
             raise AssertionError(f"{step} was refused: {error}")
         if "expect" in step and isinstance(step["expect"], str):
             assert text and step["expect"] in text, (step, text)
+        if "expect_not" in step:
+            assert text is not None and step["expect_not"] not in text, (step, text)
 
     def act(self, step: dict) -> str | None:
         s, store = self.settings, self.store
@@ -160,6 +162,8 @@ class Board:
                 return asyncio.run(live.wait_for_turn(store, s, seat["app"], debate_id, wait=0, poll=0.01,
                                                       handle=seat["handle"]))
             return tools.get_conclusion(store, s, debate_id, seat["handle"])
+        if "extend" in step:
+            return tools.extend_debate(store, s, self.debates[step["extend"]], step.get("rounds", 1), step.get("note", ""))
         for name, fn in (("pause", debates.pause), ("resume", debates.resume), ("stop", debates.stop),
                          ("finalize_now", debates.finalize_now)):
             if name in step:
@@ -220,6 +224,10 @@ class Board:
             assert d.outcome == want["outcome"], (want, d.outcome)
         if "status_text" in want:
             assert want["status_text"] in tools.get_status(self.store, self.settings, debate_id), want
+        if "status_text_not" in want:
+            assert want["status_text_not"] not in tools.get_status(self.store, self.settings, debate_id), want
+        if "superseded" in want:
+            assert sum(t.superseded for t in turns) == want["superseded"], (want, [(t.kind, t.superseded) for t in turns])
         if "turns" in want:
             assert len(turns) == want["turns"], (want, [t.kind for t in turns])
         for kind in ("conclusions", "signoffs"):
@@ -229,6 +237,8 @@ class Board:
             got = sum(words in subject and f"Debate {want['debate']}" in subject for subject, _ in self.sent)
             assert got == n, (want, words, self.sent)
         finals = self.finals(debate_id)
+        if "final_results" in want:
+            assert len({x["result_id"] for x in finals}) == want["final_results"], (want, finals)
         for label, n in want.get("delivered", {}).items():
             got = sum(x["target"] == self.target(label) for x in finals)
             assert got == n, (want, label, finals)

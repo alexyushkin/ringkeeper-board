@@ -34,6 +34,10 @@ def test_the_table_never_allows_a_forbidden_change():
     assert into_done == {"signed_off", "tasks_ended"}
     assert table["triggers"]["signed_off"]["guard"] == "conclusion_and_signoff"
     assert table["triggers"]["tasks_ended"]["guard"] == "task_outcome"
+    # Effects the code carries out with the change; an unknown one would silently do nothing.
+    effects = {e for t in table["triggers"].values() for e in t.get("effects", [])}
+    assert effects <= {"supersede_conclusion"}
+    assert table["triggers"]["user_stop"]["to"] == ["stopped"]  # a stopped debate is never "failed"
 
 
 def test_status_can_only_change_through_the_table(env):
@@ -75,7 +79,7 @@ def test_waiting_for_approval_only_moves_on_with_approve_or_decline(env):
     with pytest.raises(debates.DebateError, match="Nothing in this session"):
         tasks.decide(env.store, d.id, approve=True)  # nothing pending in the turns, so nothing to approve
     debates.stop(env.store, d.id)  # Stop still works
-    assert env.store.get_debate(d.id).status == "failed"
+    assert env.store.get_debate(d.id).status == "stopped"
 
 
 def test_an_old_board_file_moves_to_the_new_statuses(tmp_path):
