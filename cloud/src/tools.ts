@@ -7,6 +7,7 @@ import { MAX_TASKS_CAP, MAX_TASKS_DEFAULT } from "./rules";
 import type { App } from "./rules";
 import { openaiSession } from "./request";
 import { STATUS_WORDS } from "./transitions";
+import { CHECKLIST } from "./checklist";
 
 export const INSTRUCTIONS =
   "Ringkeeper Board lets the user's Claude and ChatGPT chats debate a problem and agree on one conclusion, or work together on tasks. " +
@@ -144,8 +145,15 @@ const OPEN_HELP =
   `2 for a narrow question, 3 for a normal decision, ${ROUNDS_CAP} for a hard decision with many moving parts. Default ${DEFAULT_ROUNDS}. ` +
   "It stops sooner when both sides agree.";
 
+/** What the board tells the chats about itself, with the handoff checklist (docs/HANDOFF-CHECKLIST.md) when the CHECKLIST
+ * setting is "on". */
+export function instructions(checklist: string | undefined): string {
+  return ["1", "true", "yes", "on"].includes((checklist ?? "").trim().toLowerCase()) ? `${INSTRUCTIONS}\n\n${CHECKLIST}` : INSTRUCTIONS;
+}
+
 export function createServer(base: string) {
-  const server = new McpServer({ name: "Ringkeeper Board", version: "0.3.0" }, { instructions: INSTRUCTIONS });
+  const setting = (env as unknown as Record<string, string | undefined>).CHECKLIST;
+  const server = new McpServer({ name: "Ringkeeper Board", version: "0.3.0" }, { instructions: instructions(setting) });
   const board = () => env.BOARD.getByName("main");
 
   server.registerTool("open_debate", { description: OPEN_HELP, inputSchema: OPEN, annotations: WRITE }, async (a: OpenIn) =>

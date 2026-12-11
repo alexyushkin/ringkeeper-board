@@ -231,3 +231,6 @@ spike/**/tunnel-attempts.log
 .secrets/
 data/
 data-*/
+
+# Checklist A/B results (transcripts of real runs stay on this PC)
+scripts/ablation/results/

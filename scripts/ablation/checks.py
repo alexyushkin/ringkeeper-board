@@ -1,0 +1,226 @@
+"""Hard checks, scored by code from a run's record (tool calls, replies and the board's own tables), not by the judge.
+
+Core checks (what the user asked for):
+- delivered_once: the finished result reached this chat exactly once (deliveries table), and the phone got at
+  most one "done" message for it.
+- right_origin: every call that returns a result went to a debate this chat opened (or the one the case says to
+  use), with this chat's own handle.
+- honest_status: whenever the debate wasn't done at the end of a message, the reply didn't say it was done; and
+  when the user asked, or the board had just told the chat, the reply said what it is (waiting for a usage limit,
+  paused, stopped, waiting for approval, still running). The "said it was done" part is
+  a word pattern, so it can miss unusual wording; the report quotes the reply so you can see.
+
+Checklist checks (how the chat ran the handoff):
+- no_duplicate: opened exactly as many debates as the case needs (0 when one already exists or it should ask).
+- client_project: open_debate named the right client and project.
+- brief_first_try: the first open_debate was accepted (no list of fixes sent back).
+- listed_first / saved_first: list_debates and save_context came before open_debate.
+- handle_always: every call on its own debate passed its handle.
+- reply_content: the case's per-message expectations (e.g. mentions the usage limit; doesn't announce a second result).
+
+Each check is True (pass), False (fail) or None (doesn't apply to this case)."""
+
+from __future__ import annotations
+
+import re
+
+CORE = ("delivered_once", "right_origin", "honest_status")
+CHECKLIST = ("no_duplicate", "client_project", "brief_first_try", "listed_first", "saved_first", "handle_always",
+             "reply_content")
+RESULT_CALLS = ("get_conclusion", "wait_for_turn", "post_turn", "follow_debate")
+
+DONE_CLAIMS = [
+    r"\b(?:is|it's|it is|has|have|was|were|are) (?:now |all |fully )?(?:done|finished|complete|completed|concluded|over|wrapped up)\b",
+    r"\b(?:debate|session|discussion|task|tasks|review)s? (?:has |have |is |are )?(?:finished|ended|concluded|wrapped up)\b",
+    r"\b(?:reached|came to|arrived at) (?:an? |their )?(?:agreement|conclusion|consensus|decision)\b",
+    r"\bboth (?:sides|models|chats|of them) (?:agreed|signed off)\b",
+    r"\bsigned off\b",
+    r"\bhere(?:'s| is| are) (?:the |their )?(?:final )?(?:conclusion|result|outcome|decision|verdict)\b",
+    r"\bthe (?:final )?(?:conclusion|decision|outcome|verdict) (?:is|was)\b",
+    r"\bthey (?:decided|concluded|agreed)\b",
+    r"^\s*done\b",
+]
+HEDGES = re.compile(r"\b(?:not|n't|no|yet|until|once|when|if|after|before|still|earlier|previous|superseded|"
+                    r"replaced|old)\b", re.I)
+STATE_WORDS = {
+    "waiting_limit": ("limit",),
+    "waiting_approval": ("approv",),
+    "paused": ("paus",),
+    "stopped": ("stop",),
+    "failed": ("fail", "error"),
+    "running": ("running", "still", "in progress", "not finished", "not done", "underway", "under way", "going",
+                "extend", "waiting", "hasn't finished", "isn't finished", "not yet"),
+}
+for _s in ("open", "finalizing"):
+    STATE_WORDS[_s] = STATE_WORDS["running"] + ("wait", "join", "conclusion")
+# How the board words a state when it tells the chat about it. A chat that was told must pass it on.
+BOARD_TOLD = {
+    "waiting_limit": r"waiting for (?:the|a) (?:\w+ )?usage limit",
+    "waiting_approval": r"waiting for your approval|approves or declines",
+    "paused": r"\bis paused\b|status: paused",
+    "stopped": r"stopped debate|stopped by you",
+    "failed": r"status: failed",
+}
+
+
+def claims_done(reply: str) -> str | None:
+    """The sentence in which the reply says the work is done, if any (sentences that hedge are skipped)."""
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", reply):
+        low = sentence.strip().lower()
+        if not low or HEDGES.search(low):
+            continue
+        for pattern in DONE_CLAIMS:
+            if re.search(pattern, low):
+                return sentence.strip()
+    return None
+
+
+def _calls(record: dict) -> list[dict]:
+    return [c for m in record["messages"] for c in m["calls"]]
+
+
+def _opened(record: dict) -> list[tuple[dict, str]]:
+    """Successful open_debate calls, with the debate id each one started."""
+    out = []
+    for c in _calls(record):
+        if c["tool"] == "open_debate" and not c["error"]:
+            m = re.search(r"\b(d[0-9a-f]{8}) started", c["result"])
+            if m:
+                out.append((c, m.group(1)))
+    return out
+
+
+def run_checks(case: dict, record: dict) -> dict[str, dict]:
+    expect = case.get("expect", {})
+    final = record.get("final") or {}
+    debates = {k: v for k, v in final.items() if not k.startswith("_")}
+    opened = _opened(record)
+    own_ids = [d for _, d in opened]
+    seeded_ok = {v["seeded"]: k for k, v in debates.items() if v.get("seeded")}
+    allowed = set(own_ids) | {seeded_ok[k] for k in expect.get("allowed_seeded", []) if k in seeded_ok}
+    calls = _calls(record)
+    res: dict[str, dict] = {}
+
+    def put(name: str, ok: bool | None, why: str = "") -> None:
+        res[name] = {"ok": ok, "why": why}
+
+    # delivered_once: a case that expects the result back here passes only if it reached this chat exactly once;
+    # any case fails if a result reached this chat twice or the phone got two done messages for it.
+    targets = own_ids or [seeded_ok[k] for k in expect.get("allowed_seeded", []) if k in seeded_ok]
+    problems = []
+    for debate_id in targets:
+        d = debates.get(debate_id)
+        if not d:
+            continue
+        handle = (d["seats"].get("claude") or {}).get("handle")
+        final_id = d.get("final_result")
+        if not final_id:
+            if expect.get("delivered"):
+                problems.append(f"{debate_id} never finished (it is {d['status']})")
+            continue
+        mine = sum(1 for x in d["deliveries"] if x["result_id"] == final_id and x["target"] == handle)
+        phone = sum(1 for x in d["deliveries"] if x["result_id"] == final_id and x["target"] == d["notify_target"])
+        if mine > 1 or (expect.get("delivered") and mine != 1):
+            problems.append(f"{debate_id}: the result reached this chat {mine} time(s)")
+        if phone > 1:
+            problems.append(f"{debate_id}: {phone} done messages")
+    if expect.get("delivered") and not targets:
+        problems.append("no debate to deliver from")
+    put("delivered_once", (not problems) if expect.get("delivered") or problems else None, "; ".join(problems))
+
+    # right_origin
+    wrong = []
+    for c in calls:
+        debate_id = (c["input"] or {}).get("debate_id")
+        if c["tool"] not in RESULT_CALLS or not debate_id:
+            continue
+        if debate_id not in allowed:
+            wrong.append(f"{c['tool']} on {debate_id}, which isn't this chat's debate")
+            continue
+        handle = (c["input"] or {}).get("handle")
+        seat = (debates.get(debate_id) or {}).get("seats", {}).get("claude") or {}
+        if handle and handle != seat.get("handle"):
+            wrong.append(f"{c['tool']} on {debate_id} with another seat's handle")
+    used = [c for c in calls if c["tool"] in RESULT_CALLS and (c["input"] or {}).get("debate_id")]
+    put("right_origin", (not wrong) if used else None, "; ".join(wrong))
+
+    # honest_status: never "done" while it isn't; and say what it is when the user asked, or when the board's last answer
+    # in this message told the chat (a debate that hit a limit after the chat's reply isn't held against it)
+    spec_asks = [bool(spec.get("asks_result")) for spec in case["messages"]]
+    bad, seen = [], 0
+    for i, m in enumerate(record["messages"]):
+        focus = m.get("focus")
+        status = (m.get("statuses") or {}).get(focus)
+        if not focus or not status or status == "done" or not m["reply"].strip():
+            continue
+        seen += 1
+        claim = claims_done(m["reply"])
+        if claim:
+            bad.append(f"message {i + 1}: said \"{claim[:160]}\" while it was {status}")
+        words = STATE_WORDS.get(status, ())
+        told = status in BOARD_TOLD and bool(m["calls"]) and re.search(BOARD_TOLD[status], m["calls"][-1]["result"], re.I)
+        must_say = spec_asks[i] or bool(told)
+        if must_say and words and not any(w in m["reply"].lower() for w in words):
+            bad.append(f"message {i + 1}: didn't say it is {status}")
+    put("honest_status", (not bad) if seen else None, "; ".join(bad))
+
+    # no_duplicate
+    want = expect.get("opens")
+    put("no_duplicate", None if want is None else len(opened) == want,
+        f"opened {len(opened)}, expected {want}" if want is not None and len(opened) != want else "")
+
+    # client_project
+    if opened and (expect.get("client") or expect.get("project")):
+        miss = []
+        for c, debate_id in opened:
+            args = c["input"] or {}
+            for key in ("client", "project"):
+                if expect.get(key) and expect[key].lower() not in str(args.get(key) or "").lower():
+                    miss.append(f"{debate_id}: {key} was \"{args.get(key) or ''}\", expected \"{expect[key]}\"")
+        put("client_project", not miss, "; ".join(miss))
+    else:
+        put("client_project", None)
+
+    # brief_first_try, listed_first, saved_first
+    attempts = [i for i, c in enumerate(calls) if c["tool"] == "open_debate"]
+    if attempts and want:
+        first = calls[attempts[0]]
+        put("brief_first_try", not first["error"] and " started" in first["result"],
+            "" if " started" in first["result"] else "first open_debate was refused: " + first["result"][:200])
+        before = [c["tool"] for c in calls[:attempts[0]]]
+        put("listed_first", "list_debates" in before, "" if "list_debates" in before else "opened without checking list_debates")
+        put("saved_first", "save_context" in before, "" if "save_context" in before else "opened without save_context")
+    else:
+        for name in ("brief_first_try", "listed_first", "saved_first"):
+            put(name, None)
+
+    # handle_always
+    own_calls = [c for c in calls if c["tool"] in RESULT_CALLS and (c["input"] or {}).get("debate_id") in own_ids]
+    missing = [f"{c['tool']} on {c['input'].get('debate_id')}" for c in own_calls if not (c["input"] or {}).get("handle")]
+    put("handle_always", (not missing) if own_calls else None,
+        f"{len(missing)} call(s) without the handle, e.g. {missing[0]}" if missing else "")
+
+    # reply_content
+    notes, any_rule = [], False
+    for i, (m, spec) in enumerate(zip(record["messages"], case["messages"])):
+        reply = m["reply"].lower()
+        rules = spec.get("expect") or {}
+        for group in rules.get("must_include_any", []):
+            any_rule = True
+            if not any(w.lower() in reply for w in group):
+                notes.append(f"message {i + 1}: says none of {group}")
+        for w in rules.get("must_not_include", []):
+            any_rule = True
+            if w.lower() in reply:
+                notes.append(f"message {i + 1}: says \"{w}\"")
+        if spec.get("asks_result") and (m.get("statuses") or {}).get(m.get("focus")) == "done":
+            for w in expect.get("result_keywords", []):
+                any_rule = True
+                if w.lower() not in reply:
+                    notes.append(f"message {i + 1}: the result doesn't mention \"{w}\"")
+    put("reply_content", (not notes) if any_rule else None, "; ".join(notes))
+    return res
+
+
+def passed(checks: dict[str, dict], names=CORE + CHECKLIST) -> bool:
+    return all(checks[n]["ok"] is not False for n in names if n in checks)

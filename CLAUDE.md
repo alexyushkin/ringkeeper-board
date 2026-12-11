@@ -43,6 +43,7 @@ Every string a user can see is plain language, as in all Ringkeeper apps: say "c
 
 - Runner state machine, stop rules, brief validation, turn parsing and rate-limit backoff all need tests.
 - Tests use fake CLI scripts that return canned turns. A test must never call the real `claude` or `codex`, so it never spends subscription usage.
+- The checklist A/B harness (`scripts/ablation/`) is the only thing that runs a real `claude -p`, and only on cases the user approved, with `--max-calls`, after the user OKs that run. Its dry run and tests use `fake_claude.py`.
 - Tests, docs, examples and commit messages use made-up client names only, never names from the owner's real install.
 - Cloud board: `npm test` in `cloud/` runs the rules and board-logic tests on Node's built-in SQLite. `npm run smoke` (with `BOARD_URL` and `BOARD_PASSWORD`) runs a full debate and task session against a local `wrangler dev` board; put `NTFY_OFF=1` in `.dev.vars` so tests don't send phone messages.
 
