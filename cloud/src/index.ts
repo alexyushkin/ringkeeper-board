@@ -3,6 +3,7 @@ import type { OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import { createMcpHandler } from "agents/mcp/server";
 import { SCOPE, authorize } from "./signin";
 import { createServer } from "./tools";
+import { requestInfo } from "./request";
 import { APP_JS, contextsPage, debatePage, html, listPage, signInPage, thread } from "./web";
 import { COOKIE, clearCookie, cookieValue, makeSession, sameOrigin, samePassword, setCookie, validSession } from "./session";
 
@@ -20,7 +21,10 @@ function providerFor(origin: string): OAuthProvider<Env> {
     const mcp = createMcpHandler(() => createServer(origin));
     provider = new OAuthProvider<Env>({
       apiRoute: "/mcp",
-      apiHandler: { fetch: (request, env, ctx) => mcp(request, env, ctx) },
+      apiHandler: {
+        fetch: (request, env, ctx) =>
+          requestInfo.run({ openaiSession: (request.headers.get("x-openai-session") ?? "").slice(0, 200) }, () => mcp(request, env, ctx)),
+      },
       defaultHandler: { fetch: (request, env) => site(request, env as Ctx["env"]) },
       authorizeEndpoint: "/authorize",
       tokenEndpoint: "/oauth/token",
@@ -86,12 +90,15 @@ async function site(request: Request, env: Ctx["env"]): Promise<Response> {
     return redirect("/contexts?done=deleted");
   }
 
-  const m = path.match(/^\/d\/(d[0-9a-f]{8})(\/live|\/stop|\/note|\/approve|\/decline)?$/);
+  const m = path.match(/^\/d\/(d[0-9a-f]{8})(\/live|\/stop|\/pause|\/resume|\/finalize|\/note|\/approve|\/decline)?$/);
   if (!m) return html("Not found", `<p>There is no such page. <a href="/">Back to your debates</a>.</p>`, { signedIn: true, status: 404 });
   const [, id, action] = m;
   if (request.method === "POST" && action && action !== "/live") {
     try {
       if (action === "/stop") await b.stop(id, url.origin);
+      else if (action === "/pause") await b.pause(id, url.origin);
+      else if (action === "/resume") await b.resume(id, url.origin);
+      else if (action === "/finalize") await b.finalizeNow(id, url.origin);
       else if (action === "/note") await b.addComment(id, String((await request.formData()).get("text") ?? ""), url.origin);
       else await b.decide(id, action === "/approve", String((await request.formData()).get("note") ?? ""), url.origin);
     } catch (e) {

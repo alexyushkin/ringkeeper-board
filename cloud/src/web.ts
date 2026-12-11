@@ -1,4 +1,5 @@
-import { DISPLAY, STATUS_WORDS } from "./rules";
+import { DISPLAY } from "./rules";
+import { ENDED, STATUS_WORDS, offered } from "./transitions";
 import type { DebateView, SavedContext } from "./board";
 
 export const escape = (value: string) => String(value).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -101,7 +102,7 @@ function heading(t: { kind: string; round: number; author: "claude" | "gpt"; rol
 export function thread(v: DebateView): string {
   const d = v.debate;
   const turns = v.turns.map((t) => {
-    const head = heading(t);
+    const head = heading(t) + (t.superseded ? " (superseded: the debate was extended after it)" : "");
     return { at: t.finishedAt, html: `<div class="card"><h2 style="font-size:1.05rem;margin-top:0">${escape(head)} <span class="muted" style="font-weight:normal">· ${time(t.finishedAt)}</span></h2><div class="turn">${body(t.content)}</div></div>` };
   });
   const notes = v.comments.map((c) => ({ at: c.createdAt, html: `<div class="card"><strong>Your note</strong> <span class="muted">· ${time(c.createdAt)}</span><div class="turn">${escape(c.text)}</div></div>` }));
@@ -111,8 +112,8 @@ export function thread(v: DebateView): string {
     const state = s.joinedAt == null ? "not joined yet" : s.lastSeen ? `last checked ${time(s.lastSeen)}` : "joined";
     return `<li>${escape(DISPLAY[s.app])}${where ? ` (${escape(where)})` : ""}: ${state}</li>`;
   }).join("");
-  const ended = d.status === "done" || d.status === "failed";
-  const reason = d.status === "failed" ? d.waitReason : d.status === "done" ? "" : v.now;
+  const ended = ENDED.includes(d.status);
+  const reason = d.status === "failed" ? d.waitReason : ended ? "" : v.now;
   const approval = v.approval
     ? `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">Your approval is needed</h2>
 <p>Your ${escape(DISPLAY[v.approval.by])} chat wants to:</p><ul>${v.approval.asks.map((x) => `<li>${escape(x)}</li>`).join("")}</ul>
@@ -122,23 +123,34 @@ ${v.approval.leadNotes ? `<p class="muted">Your ${escape(DISPLAY[d.origin])} cha
     : "";
   const word = d.mode === "tasks" && d.status === "running" ? "Working" : STATUS_WORDS[d.status];
   return `${approval}<div class="card"><p style="margin-top:0"><span class="pill">${escape(word)}</span> ${escape(reason)}</p>
-${v.outcome && (d.status === "done" || d.mode === "tasks") ? `<p><strong>${escape(v.outcome)}</strong></p>` : ""}
+${v.outcome && d.status === "done" ? `<p><strong>${escape(v.outcome)}</strong></p>` : ""}
 <ul>${seats}</ul><p class="muted">${d.mode === "tasks" ? `Task session, up to ${d.settings.maxRounds} task(s)` : `Up to ${d.settings.maxRounds} round(s)`}. Started ${time(d.createdAt)} from ${escape(DISPLAY[d.origin])}.</p>
 ${ended ? "" : `<p class="muted">If a chat stopped (its reply ended or you closed it), open it and say "continue the board debate ${escape(d.id)}".</p>`}</div>
 ${events || `<p class="muted">No turns yet.</p>`}`;
+}
+
+/** Only the buttons the shared status table allows right now. */
+function buttons(d: DebateView["debate"]): string {
+  const all: [string, string, string, string][] = [
+    ["user_resume", "resume", "Resume", ""], ["user_pause", "pause", "Pause", "secondary"],
+    ["user_finalize", "finalize", "Finalize now", "secondary"], ["user_stop", "stop", "Stop", "secondary"],
+  ];
+  const shown = all.filter(([trigger]) => offered(trigger, d.status, d.mode));
+  if (!shown.length) return "";
+  return `<p class="row" style="margin:0">${shown.map(([, action, label, cls]) => `<form method="post" action="/d/${escape(d.id)}/${action}" style="margin:0"><button class="${cls}">${label}</button></form>`).join("")}<span class="muted">Stop ends it for good; both chats are told.</span></p>`;
 }
 
 export function debatePage(v: DebateView, error = ""): Response {
   const d = v.debate;
   const b = d.brief;
   const list = (xs: string[]) => (xs.length ? `<ul>${xs.map((x) => `<li>${escape(x)}</li>`).join("")}</ul>` : "<p>none</p>");
-  const ended = d.status === "done" || d.status === "failed";
+  const ended = ENDED.includes(d.status);
   const docs = v.documents.length
     ? `<details><summary>Documents (${v.documents.length})</summary>${v.documents.map((x) => `<h3 style="font-size:1rem">${escape(x.name)}</h3><div class="turn">${escape(x.content)}</div>`).join("")}</details>`
     : "";
   const controls = ended ? "" : `<div class="card"><form method="post" action="/d/${escape(d.id)}/note"><label>Add a note for the next turn<textarea name="text" maxlength="4000" required></textarea></label>
 <p class="row"><button>Add note</button></p></form>
-<form method="post" action="/d/${escape(d.id)}/stop"><p class="row" style="margin:0"><button class="secondary">Stop</button> <span class="muted">Both chats are told it ended.</span></p></form></div>`;
+${buttons(d)}</div>`;
   return html(d.title, `<h1 style="font-size:1.4rem">${escape(d.title)}</h1>
 ${error ? `<p class="error">${escape(error)}</p>` : ""}
 <div id="live" data-src="/d/${escape(d.id)}/live">${thread(v)}</div>

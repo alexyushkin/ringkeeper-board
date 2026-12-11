@@ -6,18 +6,11 @@ export const APPS: App[] = ["claude", "gpt"];
 export const DISPLAY: Record<App, string> = { claude: "Claude", gpt: "ChatGPT" };
 export const other = (a: App): App => (a === "claude" ? "gpt" : "claude");
 
-export type Status = "open" | "running" | "paused" | "finalizing" | "done" | "failed";
+export type Status = "open" | "running" | "waiting_limit" | "waiting_approval" | "paused" | "finalizing" | "done" | "stopped" | "failed";
 export type Kind = "turn" | "conclusion" | "signoff" | "task" | "result" | "review";
 export type Mode = "live" | "tasks";
 
-export const STATUS_WORDS: Record<Status, string> = {
-  open: "Waiting to start",
-  running: "Debating",
-  paused: "Waiting for you",
-  finalizing: "Writing the conclusion",
-  done: "Done",
-  failed: "Stopped",
-};
+// The words for each status live in transitions.json (transitions.ts), shared with the Python board.
 
 /** Plain-language problem the chat or page shows as is. */
 export class BoardError extends Error {}
@@ -298,6 +291,8 @@ export type Turn = {
   sections: Record<string, string>;
   startedAt: number;
   finishedAt: number;
+  /** An earlier conclusion or sign-off, replaced when the user extended the debate. */
+  superseded?: boolean;
 };
 
 export type Step = { kind: Kind; author: App; round: number; role: "proposer" | "critic" | "writer" | "reviewer" | "lead" | "worker" };
@@ -337,7 +332,7 @@ export function stopReason(d: DebateInfo, turns: Turn[], now: number): string {
 }
 
 export function nextStep(d: DebateInfo, turns: Turn[], now: number): Step | null {
-  if (d.status === "done" || d.status === "failed" || d.status === "paused") return null;
+  if (["done", "stopped", "failed", "paused", "waiting_approval"].includes(d.status)) return null;
   if (d.mode === "tasks") return taskStep(d, turns);
   const ts = debateTurns(turns);
   const conclusion = latest(current(d, turns), "conclusion");
