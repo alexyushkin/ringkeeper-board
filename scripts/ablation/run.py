@@ -187,7 +187,7 @@ def calibrate(args) -> int:
     if cfg.real:
         (RESULTS / "calibration-result.json").write_text(json.dumps(result, indent=1), encoding="utf-8")
     for r in result["pairs"]:
-        print(f"  {r['id']}: you {r['label']}, judge {r['judge']} {'✓' if r['agrees'] else '✗'}  {r['reason'][:120]}")
+        print(f"  {r['id']}: you {r['label']}, judge {r['judge']} {'agrees' if r['agrees'] else 'DISAGREES'}  {r['reason'][:120]}")
     print(f"Agreement {result['agree']}/{result['labeled']}: " + ("trusted." if result["trusted"] else "not trusted yet."))
     return 0
 

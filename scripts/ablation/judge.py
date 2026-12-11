@@ -11,7 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from chat import FAKE_CLAUDE, ChatConfig, UsageLimit, environment, parse
+from chat import FAKE_CLAUDE, ChatConfig, claude_exe, UsageLimit, environment, parse
 
 RUBRIC = """You are judging how well an AI chat handled a handoff to Ringkeeper Board, a tool that lets the user's
 Claude and ChatGPT chats debate a question or work on tasks together. Below are two transcripts of the same
@@ -68,7 +68,7 @@ def ask(cfg: ChatConfig, workdir: Path, prompt: str, log_path: Path) -> dict:
     """One judge call. Returns {"winner": "A"|"B"|"tie", "reason": str}."""
     workdir.mkdir(parents=True, exist_ok=True)
     (workdir / "claude-config").mkdir(exist_ok=True)
-    prefix = ["claude"] if cfg.real else [sys.executable, str(FAKE_CLAUDE)]
+    prefix = [claude_exe()] if cfg.real else [sys.executable, str(FAKE_CLAUDE)]
     cmd = [*prefix, "-p", "--model", cfg.model, "--tools", "", "--strict-mcp-config",
            "--output-format", "stream-json", "--verbose", "--max-turns", "1"]
     env = environment(cfg, workdir / "claude-config", "")

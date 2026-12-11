@@ -43,7 +43,8 @@ def test_a_usage_limit_stops_the_run_and_an_api_key_is_refused():
         chat.parse(stream({"type": "system", "subtype": "init", "apiKeySource": "ANTHROPIC_API_KEY"}), "")
 
 
-def test_the_real_command_is_clean_and_only_reaches_the_board(tmp_path):
+def test_the_real_command_is_clean_and_only_reaches_the_board(tmp_path, monkeypatch):
+    monkeypatch.setattr(chat, "claude_exe", lambda: "claude")
     cmd = chat.command(chat.ChatConfig(real=True), "hi", chat.mcp_config("http://127.0.0.1:1/mcp"), None)
     assert cmd[0] == "claude" and cmd[cmd.index("--tools") + 1] == "" and "--strict-mcp-config" in cmd
     assert cmd[cmd.index("--allowedTools") + 1] == "mcp__board__*"
@@ -118,3 +119,14 @@ def test_the_cap_stops_a_run_and_the_same_name_continues_it(tmp_path, capsys):
     assert run.main(args) == 0
     saved = json.loads((tmp_path / "capped" / "existing-debate.json").read_text(encoding="utf-8"))
     assert {"on", "off", "judge"} <= set(saved)
+
+
+def test_the_windows_npm_wrapper_is_swapped_for_the_real_exe(tmp_path, monkeypatch):
+    exe = tmp_path / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_text("")
+    monkeypatch.setattr(chat.shutil, "which", lambda name: str(tmp_path / "claude.CMD"))
+    assert chat.claude_exe() == str(exe)
+    monkeypatch.setattr(chat.shutil, "which", lambda name: None)
+    with pytest.raises(SystemExit, match="Install Claude Code"):
+        chat.claude_exe()

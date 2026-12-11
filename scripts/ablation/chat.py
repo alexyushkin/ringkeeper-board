@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -17,6 +18,20 @@ HERE = Path(__file__).resolve().parent
 FAKE_CLAUDE = HERE / "fake_claude.py"
 API_KEY_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY")
 SERVER = "board"
+
+
+def claude_exe() -> str:
+    """The real `claude` program. On Windows npm installs a .cmd wrapper that Python can't start without a
+    shell, so use the claude.exe it points to."""
+    found = shutil.which("claude")
+    if not found:
+        raise SystemExit("Can't find the claude command. Install Claude Code and sign in first.")
+    if found.lower().endswith((".cmd", ".bat")):
+        exe = Path(found).parent / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
+        if exe.exists():
+            return str(exe)
+        raise SystemExit(f"Found {found}, but not the claude.exe it runs. Reinstall Claude Code.")
+    return found
 
 
 class UsageLimit(Exception):
@@ -48,7 +63,7 @@ class ChatConfig:
 
 
 def command(cfg: ChatConfig, message: str, mcp_config: str, resume: str | None) -> list[str]:
-    prefix = ["claude"] if cfg.real else [sys.executable, str(FAKE_CLAUDE)]
+    prefix = [claude_exe()] if cfg.real else [sys.executable, str(FAKE_CLAUDE)]
     return [
         *prefix, "-p", message,
         *(["--resume", resume] if resume else []),
