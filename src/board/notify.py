@@ -78,14 +78,20 @@ class Notifiers:
         return self.log.sent if self.log else []
 
     def send(self, subject: str, body: str, link: str | None = None, urgent: bool = False) -> None:
+        """Send to every notifier; one failing never stops the others. Raises afterwards if a phone push failed,
+        so the board's outbox keeps the message and tries again later."""
+        problems = []
         for n in self.notifiers:
             try:
                 n.send(subject, body, link, urgent)
             except Exception as e:
                 problem = f"Could not send the notification '{subject}' ({type(n).__name__}): {e}"
                 print(problem, flush=True)
+                problems.append(problem)
                 if self.log and n is not self.log:
                     self.log.send("Notification not sent", problem)
+        if problems:
+            raise RuntimeError("; ".join(problems))
 
 
 def build(s: Settings, echo: bool = True) -> Notifiers:

@@ -59,7 +59,7 @@ def _get(store: Store, debate_id: str) -> Debate:
 
 def now_line(store: Store, d: Debate, turns: list[Turn], now: float) -> str:
     """One sentence on what is happening right now."""
-    if d.status in ("done", "failed", "paused"):
+    if d.status in ("done", "stopped", "failed", "paused", "waiting_approval", "waiting_limit"):
         return summary_line(d) + "."
     st = next_step(d, turns, now=now)
     if st is None:
@@ -100,7 +100,7 @@ def open_debate(store: Store, s: Settings, *, title: str, brief: dict, documents
                 invite: str | None, focus: str, max_rounds: int | None, mode: str, client: str | None,
                 caller_app: str | None, saved_contexts: list[str] | None = None,
                 notes: list[str] | None = None, other_chat: str = "", other_chat_link: str = "",
-                notifier=None) -> str:
+                notifier=None, project: str = "", chat: str = "", session: str = "") -> str:
     mode = mode or ("live" if s.live_only else "handoff")
     if mode == "handoff" and s.live_only:
         raise debates.DebateError("This board runs debates between your own chats only. Use mode 'live' (this "
@@ -128,7 +128,7 @@ def open_debate(store: Store, s: Settings, *, title: str, brief: dict, documents
     except BriefError as e:
         raise debates.DebateError(str(e)) from e
     if mode in ("live", "tasks"):
-        seats = live.open_seats(store, s, d, other_chat, other_chat_link, notifier)
+        seats = live.open_seats(store, s, d, other_chat, other_chat_link, notifier, project, chat, session)
         vault.sync_debate(store, s, d.id)
         extra = ""
         if docs:
@@ -138,6 +138,7 @@ def open_debate(store: Store, s: Settings, *, title: str, brief: dict, documents
         kind = "Task session" if mode == "tasks" else "Live debate"
         return f"{kind} {d.id} started: {d.title}. {size}\n\n{extra}{seats}\n\nBoard page: {board_link(s, d.id)}"
     vault.sync_debate(store, s, d.id)
+    handle = live.take_seat(store, d, caller_app if caller_app in ("claude", "gpt") else d.origin, project, chat, session)
     me, them = DISPLAY[d.origin], DISPLAY[other(d.origin)]
     capped = (f" (you asked for {max_rounds}; this board allows at most {s.rounds_cap})"
               if max_rounds and max_rounds > d.settings.max_rounds else "")
@@ -157,7 +158,8 @@ def open_debate(store: Store, s: Settings, *, title: str, brief: dict, documents
         f"minutes, and a model may wait for its usage limit to reset.\n\n"
         f"To watch it here, call follow_debate with debate_id \"{d.id}\"; each call waits up to "
         f"{s.follow_wait} seconds for the next turn. For the result, call get_conclusion with debate_id "
-        f"\"{d.id}\". Board page: {board_link(s, d.id)}"
+        f"\"{d.id}\" and handle \"{handle}\". Board page: {board_link(s, d.id)}"
+        + live.handle_line(d, store.seats(d.id)[caller_app if caller_app in ("claude", "gpt") else d.origin])
     )
 
 
@@ -184,16 +186,28 @@ def get_status(store: Store, s: Settings, debate_id: str, now: float | None = No
     return "\n".join(lines)
 
 
+def seat_for(store: Store, d: Debate, handle: str):
+    """The seat a handle belongs to in this debate, or a plain error when it isn't one of its handles."""
+    if not (handle or "").strip():
+        return None
+    seat = next((x for x in store.seats(d.id).values() if x.handle == handle.strip()), None)
+    if seat is None:
+        raise debates.DebateError(f"The handle {handle.strip()} isn't for debate {d.id}. Use the handle that "
+                                  f"open_debate or join_debate gave this chat for this debate.")
+    return seat
+
+
 async def follow_debate(store: Store, s: Settings, debate_id: str, after_turn: int = 0,
-                        wait: float | None = None, poll: float = 2.0) -> str:
+                        wait: float | None = None, poll: float = 2.0, handle: str = "") -> str:
     wait = s.follow_wait if wait is None else wait
     d = _get(store, debate_id)
+    seat = seat_for(store, d, handle)
     deadline = time.time() + wait
     after = max(int(after_turn or 0), 0)
     while True:
         turns = store.turns(d.id)
         d = store.get_debate(d.id)
-        if len(turns) > after or d.status in ("done", "failed", "paused") or time.time() >= deadline:
+        if len(turns) > after or d.status in ("done", "stopped", "failed", "paused") or time.time() >= deadline:
             break
         await asyncio.sleep(poll)
     new = turns[after:]
@@ -202,17 +216,27 @@ async def follow_debate(store: Store, s: Settings, debate_id: str, after_turn: i
     if d.status == "done":
         parts.append(f"The debate is done. {outcome_line(turns)} Call get_conclusion with debate_id \"{d.id}\" "
                      f"for the final answer, and report this outcome to the user as stated.")
-    elif d.status in ("failed", "paused"):
+    elif d.status in ("stopped", "failed", "paused", "waiting_limit", "waiting_approval"):
         parts.append(f"{summary_line(d)}. Board page: {board_link(s, d.id)}")
     else:
         if not new:
             parts.append(f"Still in progress. {now_line(store, d, turns, time.time())}")
         parts.append(f"To keep watching, call follow_debate again with debate_id \"{d.id}\" and after_turn {last}.")
-    return "\n\n".join(parts)
+    text = "\n\n".join(parts)
+    live.deliver_outcome(store, d, seat, text)
+    return text
 
 
-def get_conclusion(store: Store, s: Settings, debate_id: str) -> str:
+def get_conclusion(store: Store, s: Settings, debate_id: str, handle: str = "") -> str:
     d = _get(store, debate_id)
+    seat = seat_for(store, d, handle)
+    text = _conclusion_text(store, s, d)
+    live.deliver_outcome(store, d, seat, text)
+    return text
+
+
+def _conclusion_text(store: Store, s: Settings, d: Debate) -> str:
+    debate_id = d.id
     turns = store.turns(d.id)
     if d.mode == "tasks":
         from board import tasks
@@ -222,9 +246,14 @@ def get_conclusion(store: Store, s: Settings, debate_id: str) -> str:
         last = next((t for t in reversed(turns) if t.kind == "result"), None)
         return (f"# Task session: {d.title}\n\n{tasks.summary(turns)}\n\n## Last result\n\n"
                 f"{last.content.strip() if last else 'none'}\n\nFull record: {board_link(s, d.id)}")
-    conclusion = latest(turns, "conclusion")
-    signoff = latest(turns, "signoff")
+    current_turns = [t for t in turns if not t.superseded]
+    conclusion = latest(current_turns, "conclusion")
+    signoff = latest(current_turns, "signoff")
     if d.status != "done" or not conclusion:
+        if any(t.superseded for t in turns) and d.status not in ("stopped", "failed"):
+            return ("This debate was extended and is still running. Its earlier conclusion was superseded, so there "
+                    "is no current conclusion yet; a new one comes once both sides finish the extra rounds. Don't "
+                    "report the earlier conclusion as the result.\n\n" + get_status(store, s, debate_id))
         return ("The debate is not finished yet, so there is no conclusion.\n\n"
                 + get_status(store, s, debate_id))
     out = [f"# Conclusion: {d.title}", outcome_line(turns), f"Written by {DISPLAY[conclusion.author]}.",
@@ -289,7 +318,9 @@ def add_comment(store: Store, s: Settings, debate_id: str, text: str) -> str:
 
 
 def list_debates(store: Store, s: Settings, status: str | None = None) -> str:
-    allowed = {"open", "running", "paused", "finalizing", "done", "failed"}
+    from board.transitions import STATUS_WORDS
+
+    allowed = set(STATUS_WORDS)
     if status and status not in allowed:
         return "status must be one of: " + ", ".join(sorted(allowed)) + ", or left empty for all."
     ds = store.list_debates(status or None)

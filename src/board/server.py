@@ -100,6 +100,19 @@ def _caller_app(ctx: Context | None) -> str | None:
         return None
 
 
+def _session(ctx: Context | None) -> str:
+    """ChatGPT's x-openai-session header, seen in our logs to differ per chat. Only an extra check: never relied on."""
+    try:
+        req = ctx.request_context.request
+        return (req.headers.get("x-openai-session", "") if req is not None else "")[:200]
+    except Exception:
+        return ""
+
+
+HANDLE = Annotated[str, Field(description="This chat's handle for the debate, from open_debate or join_debate. "
+                                          "Always pass it, so the board knows the results are for this chat.")]
+
+
 def _run_tool(fn, *args, **kwargs) -> str:
     try:
         return fn(*args, **kwargs)
@@ -181,13 +194,16 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
         notes: Annotated[list[str] | None, Field(
             description="Optional: Obsidian note paths (from search_notes) both debaters read as background. "
                         "At most 5.")] = None,
+        project: Annotated[str, Field(description="This chat's project, if any.")] = "",
+        chat: Annotated[str, Field(description="This chat's title, if it has one.")] = "",
         ctx: Context | None = None,
     ) -> str:
         return _run_tool(tools.open_debate, mine(), s, title=title, brief=brief.model_dump(),
                          documents=[d.model_dump() for d in documents or []], invite=invite, focus=focus,
                          max_rounds=max_rounds, mode=mode, client=client, caller_app=_caller_app(ctx),
                          saved_contexts=saved_contexts, notes=notes, other_chat=other_chat,
-                         other_chat_link=other_chat_link, notifier=runner.notifier if runner else None)
+                         other_chat_link=other_chat_link, notifier=runner.notifier if runner else None,
+                         project=project, chat=chat, session=_session(ctx))
 
     @mcp.tool(annotations=WRITE)
     def join_debate(
@@ -198,19 +214,22 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
         ctx: Context | None = None,
     ) -> str:
         """Join a live debate as this app's side, when the user says "join the board debate". This chat then
-        debates from its own context: call wait_for_turn next and keep the loop going."""
-        return _run_tool(live.join, mine(), s, _caller_app(ctx), debate_id, project, chat)
+        debates from its own context: call wait_for_turn next and keep the loop going. Keep the handle it gives
+        and pass it on every call."""
+        return _run_tool(live.join, mine(), s, _caller_app(ctx), debate_id, project, chat, _session(ctx))
 
     @mcp.tool(annotations=READ)
     async def wait_for_turn(
         debate_id: Annotated[str, Field(description="The live debate's id.")],
+        handle: HANDLE = "",
         ctx: Context | None = None,
     ) -> str:
         """In a live debate this chat has joined: waits up to about 50 seconds. When it is this chat's turn it
         returns the other side's new turn and what to write; otherwise it says to call again. Keep calling it
         without asking the user until the board says the debate is over."""
         try:
-            return await live.wait_for_turn(mine(), s, _caller_app(ctx), debate_id)
+            return await live.wait_for_turn(mine(), s, _caller_app(ctx), debate_id, handle=handle,
+                                            session=_session(ctx))
         except (debates.DebateError, NotYours) as e:
             raise ToolError(str(e)) from e
 
@@ -218,23 +237,26 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
     def post_turn(
         debate_id: Annotated[str, Field(description="The live debate's id.")],
         content: Annotated[str, Field(description="Your whole turn, in the exact format wait_for_turn gave.")],
+        handle: HANDLE = "",
         ctx: Context | None = None,
     ) -> str:
         """Post this chat's turn in a live debate, after wait_for_turn said it is your turn. Then call
         wait_for_turn again."""
         if runner is None:
             raise ToolError("This board isn't running debates right now. Try again in a minute.")
-        return _run_tool(live.post_turn, mine(), s, runner, _caller_app(ctx), debate_id, content)
+        return _run_tool(live.post_turn, mine(), s, runner, _caller_app(ctx), debate_id, content, handle=handle,
+                         session=_session(ctx))
 
     @mcp.tool(annotations=READ)
     async def follow_debate(
         debate_id: Annotated[str, Field(description="The id open_debate returned, e.g. d1a2b3c4.")],
         after_turn: Annotated[int, Field(ge=0, description="How many turns you have already shown; 0 at first.")] = 0,
+        handle: HANDLE = "",
     ) -> str:
         """Watch a debate as it happens. Waits up to about 50 seconds for the next turn and returns any new
         turns in full. Show them to the user, then call again with the after_turn number it gives you."""
         try:
-            return await tools.follow_debate(mine(), s, debate_id, after_turn)
+            return await tools.follow_debate(mine(), s, debate_id, after_turn, handle=handle)
         except (debates.DebateError, NotYours) as e:
             raise ToolError(str(e)) from e
 
@@ -244,10 +266,10 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
         return _run_tool(tools.get_status, mine(), s, debate_id)
 
     @mcp.tool(annotations=READ)
-    def get_conclusion(debate_id: Annotated[str, Field(description="The debate id.")]) -> str:
+    def get_conclusion(debate_id: Annotated[str, Field(description="The debate id.")], handle: HANDLE = "") -> str:
         """The debate's final conclusion with the other model's sign-off or dissent, once it is done.
         If it is not done yet, says so and gives the status."""
-        return _run_tool(tools.get_conclusion, mine(), s, debate_id)
+        return _run_tool(tools.get_conclusion, mine(), s, debate_id, handle)
 
     @mcp.tool(annotations=WRITE)
     def add_comment(debate_id: Annotated[str, Field(description="The debate id.")],
@@ -269,7 +291,8 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
 
     @mcp.tool(annotations=READ)
     def list_debates(status: Annotated[str | None, Field(
-            description="Optional filter: open, running, paused, finalizing, done or failed.")] = None) -> str:
+            description="Optional filter: open, running, waiting_limit, waiting_approval, paused, finalizing, done "
+                        "or failed.")] = None) -> str:
         """List debates, newest first, with their ids and status."""
         return _run_tool(tools.list_debates, mine(), s, status)
 
@@ -596,11 +619,16 @@ class RunnerLoop:
                             continue
                         self.active.add(debate_id)
                     self.pool.submit(self._run, debate_id)
+                self.runner.flush_outbox()  # notifications that failed earlier, or were queued before a restart
             except Exception as e:
                 print(f"runner loop error: {e!r}", flush=True)
             time.sleep(self.poll)
 
     def start(self) -> None:
+        try:
+            self.runner.on_start()
+        except Exception as e:
+            print(f"Could not send queued notifications at start: {e!r}", flush=True)
         threading.Thread(target=self.loop, daemon=True, name="runner-loop").start()
 
 

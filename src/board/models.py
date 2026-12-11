@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 Author = Literal["claude", "gpt"]
-Status = Literal["open", "running", "paused", "finalizing", "done", "failed"]
+Status = Literal["open", "running", "waiting_limit", "waiting_approval", "paused", "finalizing", "done", "stopped", "failed"]
 TurnKind = Literal["turn", "conclusion", "signoff", "task", "result", "review"]
 
 AUTHORS: tuple[Author, Author] = ("claude", "gpt")
@@ -70,7 +70,9 @@ class SavedContext:
 
 @dataclass
 class Seat:
-    """In a live debate, the user's own chat that holds one side."""
+    """One side of a debate and the chat holding it: the opening chat (every mode) or the chat that joined
+    (live debates and task sessions). The handle is the board-issued key the chat passes back on every call;
+    it is what identifies the chat, since neither app tells the board which chat is calling."""
 
     debate_id: str
     author: str  # claude | gpt
@@ -81,6 +83,9 @@ class Seat:
     link: str = ""
     stand_in: bool = False  # a fresh copy is taking this side's turns while the chat is away
     nudged_for: int = -1  # turn count when the user was last reminded about this chat
+    handle: str = ""  # board-issued key for this chat; empty until the side is taken
+    openai_session: str = ""  # ChatGPT's x-openai-session when the side was taken: an extra check only
+    session_mismatches: int = 0  # calls whose x-openai-session differed (logged, never refused)
 
     @property
     def joined(self) -> bool:
@@ -102,6 +107,7 @@ class Turn:
     log_path: str | None = None
     started_at: float = 0.0
     finished_at: float = 0.0
+    superseded: bool = False  # an earlier conclusion or sign-off, replaced when the user extended the debate
     id: int | None = None
 
 
@@ -134,7 +140,7 @@ class Debate:
     title: str
     status: Status
     origin: Author
-    mode: str  # handoff | live
+    mode: str  # handoff | live | tasks
     brief: dict
     focus: str = ""
     client: str | None = None
@@ -147,3 +153,4 @@ class Debate:
     last_error: str = ""
     created_at: float = 0.0
     updated_at: float = 0.0
+    outcome: str = ""  # task sessions, once done: accepted | stopped | task_limit

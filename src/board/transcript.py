@@ -7,15 +7,7 @@ from datetime import datetime
 
 from board.brief import Brief
 from board.models import DISPLAY, Comment, Debate, ToolCall, Turn
-
-STATUS_WORDS = {
-    "open": "Waiting to start",
-    "running": "Debating",
-    "paused": "Paused",
-    "finalizing": "Writing the conclusion",
-    "done": "Done",
-    "failed": "Stopped",
-}
+from board.transitions import STATUS_WORDS  # one list of status words, shared with the cloud board
 
 
 def _when(ts: float) -> str:
@@ -23,8 +15,10 @@ def _when(ts: float) -> str:
 
 
 def summary_line(debate: Debate) -> str:
+    if debate.status in ("waiting_limit", "waiting_approval") and debate.wait_reason:
+        return debate.wait_reason.rstrip(".")  # e.g. "Waiting for the Claude usage limit, next try at 14:30"
     line = STATUS_WORDS.get(debate.status, debate.status)
-    if debate.wait_reason and debate.status in ("open", "running", "finalizing", "paused"):
+    if debate.wait_reason and debate.status not in ("done", "stopped", "failed"):
         line += f". {debate.wait_reason}"
     return line
 
@@ -55,6 +49,8 @@ def render(debate: Debate, turns: list[Turn], comments: list[Comment], calls: li
             head = f"## {DISPLAY[t.author]}'s result for task {t.round}"
         else:
             head = f"## {DISPLAY[t.author]}'s review of task {t.round}: {t.sections.get('Verdict', '')}"
+        if t.superseded:
+            head += " (superseded: the debate was extended after it)"
         body = [head, f"_{_when(t.finished_at)}_\n", t.content.strip()]
         mine = [c for c in calls if c.round == t.round and c.author == t.author
                 and t.started_at <= c.created_at <= t.finished_at + 1]

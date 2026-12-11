@@ -57,7 +57,8 @@ def test_every_turn_updates_the_note_and_the_decision_goes_on_top(env, vt):
                             sections={"Decision": "Go flat at $149."}, started_at=now, finished_at=now))
     env.store.add_turn(Turn(d.id, 3, "gpt", "reviewer", "signoff", "## Verdict\nsign-off\n",
                             sections={"Verdict": "sign-off"}, started_at=now, finished_at=now))
-    env.store.update_debate(d.id, status="done")
+    env.store.transition(d.id, "start_final")
+    env.store.transition(d.id, "signed_off")
     env.runner.write_transcript(d.id)
     body = debate_note(vt).read_text(encoding="utf-8")
     assert "> [!summary] Decision\n> Go flat at $149.\n>\n> Both sides agree." in body

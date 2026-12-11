@@ -7,10 +7,10 @@ from board.config import Settings
 from board.engine import current, debate_turns, finished_debating, latest
 from board.models import AUTHORS, Debate, DebateSettings, Document
 from board.store import Store, new_id
+from board.transitions import ENDED, BoardError
 
 
-class DebateError(ValueError):
-    """A plain-language problem the caller should show as is."""
+DebateError = BoardError  # a plain-language problem the caller shows as is; refused status changes are one too
 
 
 def start_debate(store: Store, settings: Settings, *, title: str, brief: Brief | dict, origin: str = "claude",
@@ -56,43 +56,37 @@ def add_comment(store: Store, debate_id: str, text: str) -> None:
     d = _get(store, debate_id)
     if not text.strip():
         raise DebateError("The comment is empty.")
-    if d.status in ("done", "failed"):
+    if d.status in ENDED:
         raise DebateError("This debate has ended, so a comment would not be read.")
     store.add_comment(debate_id, text.strip())
 
 
 def pause(store: Store, debate_id: str) -> None:
-    d = _get(store, debate_id)
-    if d.status in ("done", "failed"):
-        raise DebateError("This debate has already ended.")
-    store.update_debate(debate_id, status="paused", wait_reason="Paused by you.")
+    _get(store, debate_id)
+    store.transition(debate_id, "user_pause", wait_reason="Paused by you.")
 
 
 def resume(store: Store, debate_id: str) -> None:
     d = _get(store, debate_id)
-    if d.status != "paused":
-        raise DebateError("Only a paused debate can be resumed.")
     turns = store.turns(debate_id)
-    if latest(current(d, turns), "conclusion") or finished_debating(d, turns, store.clock()):
-        status = "finalizing"
+    if d.mode == "tasks":
+        target = "running" if turns else "open"
+    elif latest(current(d, turns), "conclusion") or finished_debating(d, turns, store.clock()):
+        target = "finalizing"
     else:
-        status = "running" if debate_turns(turns) else "open"
-    store.update_debate(debate_id, status=status, failures=0, limit_waits=0, last_error="",
-                        wait_reason="", next_run_at=store.clock())
+        target = "running" if debate_turns(turns) else "open"
+    store.transition(debate_id, "user_resume", target, failures=0, limit_waits=0, last_error="", wait_reason="",
+                     next_run_at=store.clock())
 
 
 def stop(store: Store, debate_id: str) -> None:
-    d = _get(store, debate_id)
-    if d.status in ("done", "failed"):
-        raise DebateError("This debate has already ended.")
-    store.update_debate(debate_id, status="failed", wait_reason="Stopped by you.")
+    _get(store, debate_id)
+    store.transition(debate_id, "user_stop", wait_reason="Stopped by you.")
 
 
 def finalize_now(store: Store, debate_id: str) -> None:
-    d = _get(store, debate_id)
-    if d.status in ("done", "failed"):
-        raise DebateError("This debate has already ended.")
-    store.update_debate(debate_id, status="finalizing", wait_reason="", next_run_at=store.clock())
+    _get(store, debate_id)
+    store.transition(debate_id, "user_finalize", wait_reason="", next_run_at=store.clock())
 
 
 def extend(store: Store, settings: Settings, debate_id: str, rounds: int = 1, note: str = "") -> Debate:
@@ -100,8 +94,11 @@ def extend(store: Store, settings: Settings, debate_id: str, rounds: int = 1, no
     earlier conclusion and any dissent, debate the extra rounds, and write a new conclusion. A debate that is
     still going just gets a higher round limit."""
     d = _get(store, debate_id)
-    if d.status == "failed":
-        raise DebateError("This debate was stopped, so it can't be continued. Start a new one instead.")
+    if d.status in ("stopped", "failed"):
+        raise DebateError(f"This debate was {'stopped' if d.status == 'stopped' else 'ended by an error'}, so it can't "
+                          f"be continued. Start a new one instead.")
+    if d.mode == "tasks":
+        raise DebateError("Task sessions can't be extended. Start a new task session instead.")
     if not 1 <= rounds <= settings.rounds_cap:
         raise DebateError(f"Add between 1 and {settings.rounds_cap} rounds at a time.")
     turns = store.turns(debate_id)
@@ -123,8 +120,11 @@ def extend(store: Store, settings: Settings, debate_id: str, rounds: int = 1, no
         s.max_rounds = max(s.max_rounds, done_rounds) + rounds
         status = "running" if d.status == "finalizing" else d.status
         default_note = f"The user added {rounds} round(s) to this debate."
-    store.update_debate(debate_id, settings=s, status=status, failures=0, last_error="",
-                        wait_reason="" if status != "paused" else d.wait_reason,
-                        next_run_at=store.clock())
-    store.add_comment(debate_id, note.strip() or default_note)
+    fields = dict(settings=s, failures=0, last_error="", next_run_at=store.clock())
+    with store.tx() as c:
+        if status != d.status:  # a finished or finishing debate starts debating again
+            store.transition(debate_id, "user_extend", status, c=c, wait_reason="", **fields)
+        else:
+            store.update_debate(debate_id, c=c, **fields)
+        store.add_comment(debate_id, note.strip() or default_note, c=c)
     return store.get_debate(debate_id)

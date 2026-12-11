@@ -1,0 +1,92 @@
+{
+  "about": "The one table of allowed status changes, shared by the Python board (src/board/transitions.json) and the cloud board (cloud/src/transitions.json). Edit this file, then run scripts/sync_shared.py; a test fails when a copy differs. Each trigger names the statuses it may start from, the status (or statuses) it leads to, the modes it applies to, and an optional guard checked against stored data.",
+  "statuses": {
+    "open": "Waiting to start",
+    "running": "Debating",
+    "waiting_limit": "Waiting for the usage limit",
+    "waiting_approval": "Waiting for your approval",
+    "paused": "Paused",
+    "finalizing": "Writing the conclusion",
+    "done": "Done",
+    "stopped": "Stopped by you",
+    "failed": "Failed"
+  },
+  "status_notes": {
+    "stopped": "Only the user's Stop leads here. A stopped debate is never reported as failed.",
+    "failed": "Kept for real errors that can't be resumed. Nothing leads here yet: repeated errors pause the debate instead, so the user can fix the problem and resume."
+  },
+  "modes": ["handoff", "live", "tasks"],
+  "outcomes": {
+    "tasks": ["accepted", "stopped", "task_limit"]
+  },
+  "triggers": {
+    "start_turn": {
+      "from": ["open", "running", "waiting_limit"], "to": ["running"], "modes": ["handoff", "live", "tasks"],
+      "why": "A debate turn or task step starts (the runner, or a chat posting)."
+    },
+    "start_final": {
+      "from": ["open", "running", "waiting_limit", "finalizing"], "to": ["finalizing"], "modes": ["handoff", "live"],
+      "why": "The conclusion or sign-off step starts."
+    },
+    "debate_over": {
+      "from": ["running"], "to": ["finalizing"], "modes": ["handoff", "live"],
+      "why": "A posted turn met the stop rule, the round limit or the time limit."
+    },
+    "limit_hit": {
+      "from": ["open", "running", "finalizing", "waiting_limit"], "to": ["waiting_limit"], "modes": ["handoff", "live"],
+      "why": "claude -p or codex exec reported a usage or rate limit; the runner tries again later."
+    },
+    "signed_off": {
+      "from": ["finalizing"], "to": ["done"], "modes": ["handoff", "live"], "guard": "conclusion_and_signoff",
+      "why": "The sign-off or dissent on the conclusion is stored."
+    },
+    "tasks_ended": {
+      "from": ["running"], "to": ["done"], "modes": ["tasks"], "guard": "task_outcome",
+      "why": "The lead accepted the last task, stopped, or reached the task limit."
+    },
+    "needs_approval": {
+      "from": ["running"], "to": ["waiting_approval"], "modes": ["tasks"],
+      "why": "The lead accepted a result that lists actions needing the user's approval."
+    },
+    "approved": {
+      "from": ["waiting_approval"], "to": ["running"], "modes": ["tasks"],
+      "why": "The user pressed Approve on the board page."
+    },
+    "declined": {
+      "from": ["waiting_approval"], "to": ["running"], "modes": ["tasks"],
+      "why": "The user pressed Decline on the board page."
+    },
+    "failures": {
+      "from": ["open", "running", "finalizing", "waiting_limit"], "to": ["paused"], "modes": ["handoff", "live"],
+      "why": "Three real failures in a row."
+    },
+    "user_pause": {
+      "from": ["open", "running", "finalizing", "waiting_limit"], "to": ["paused"], "modes": ["handoff", "live", "tasks"],
+      "why": "The user pressed Pause."
+    },
+    "user_resume": {
+      "from": ["paused"], "to": ["open", "running", "finalizing"], "modes": ["handoff", "live", "tasks"],
+      "why": "The user pressed Resume."
+    },
+    "user_stop": {
+      "from": ["open", "running", "waiting_limit", "waiting_approval", "paused", "finalizing"], "to": ["stopped"], "modes": ["handoff", "live", "tasks"],
+      "why": "The user pressed Stop."
+    },
+    "user_finalize": {
+      "from": ["open", "running", "paused", "waiting_limit"], "to": ["finalizing"], "modes": ["handoff", "live"],
+      "why": "The user pressed Finalize now."
+    },
+    "user_extend": {
+      "from": ["done", "finalizing"], "to": ["running"], "modes": ["handoff", "live"],
+      "effects": ["supersede_conclusion"],
+      "why": "The user gave a finished or finishing debate more rounds. The earlier conclusion and sign-off are marked superseded: get_conclusion says the debate was extended and is still running until a new sign-off lands, and the new conclusion is a new result, delivered and notified once on its own."
+    }
+  },
+  "never": [
+    ["paused", "done"],
+    ["waiting_limit", "done"],
+    ["waiting_approval", "done"],
+    ["stopped", "*"],
+    ["failed", "*"]
+  ]
+}

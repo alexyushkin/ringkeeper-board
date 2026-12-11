@@ -43,7 +43,7 @@ def test_a_user_never_sees_another_users_debate(env):
         with pytest.raises(NotYours):
             read(d.id)
     with pytest.raises(NotYours):
-        sam.update_debate(d.id, status="done")
+        sam.transition(d.id, "user_stop")
     with pytest.raises(NotYours):
         sam.set_seat(d.id, "claude", last_seen=1)
     assert env.store.get_debate(d.id).status != "done"  # untouched
