@@ -99,6 +99,13 @@ def test_an_old_board_file_moves_to_the_new_statuses(tmp_path):
     conn.close()
     store = Store(path)
     assert [store.get_debate(f"d0000000{i}").status for i in (1, 2, 3)] == ["waiting_approval", "waiting_limit", "paused"]
+    # It kept a copy of the old file first, untouched by the migration.
+    assert store.backup is not None and store.backup.name.startswith("board.before-v4-")
+    old = sqlite3.connect(store.backup)
+    assert old.execute("SELECT status FROM debates ORDER BY id").fetchall() == [("paused",), ("running",), ("paused",)]
+    assert old.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone() == ("3",)
+    old.close()
+    assert Store(path).backup is None  # already up to date: no second copy
 
 
 def codex_read(tmp_path, events: list[dict], stderr: str, code: int, answer: str | None):

@@ -205,6 +205,35 @@ def _add_v4(conn: sqlite3.Connection, now: float) -> None:
                     AND wait_reason LIKE '%usage limit%'""", (now,))
 
 
+def stored_version(path: Path) -> int | None:
+    """The schema version a board file was written with: None for a new or empty file, 0 for one older than
+    the version marker."""
+    if not path.exists() or path.stat().st_size == 0:
+        return None
+    conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=30)
+    try:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'").fetchone():
+            return 0
+        row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+        return int(row[0]) if row else 0
+    finally:
+        conn.close()
+
+
+def backup_board(path: Path, label: str, now: float) -> Path:
+    """A consistent copy of the board file (SQLite's own backup, so it includes what's still in the WAL), next
+    to it, named for why it was taken."""
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+    dest = path.with_name(f"{path.stem}.{label}-{stamp}{path.suffix}")
+    src, dst = sqlite3.connect(path, timeout=30), sqlite3.connect(dest)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    return dest
+
+
 def new_id() -> str:
     return "d" + secrets.token_hex(4)
 
@@ -223,7 +252,14 @@ class Store:
         self.path = Path(path)
         self.clock = clock
         self.user_id: int | None = None
+        self.backup: Path | None = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        version = stored_version(self.path)
+        if version is not None and version < SCHEMA_VERSION:
+            # Changing an existing board file: keep a copy of it first, so nothing can be lost.
+            self.backup = backup_board(self.path, f"before-v{SCHEMA_VERSION}", clock())
+            print(f"Updating the board file to version {SCHEMA_VERSION}. A copy of the old file is at {self.backup}",
+                  flush=True)
         conn = sqlite3.connect(self.path, timeout=30)
         try:
             conn.execute("PRAGMA journal_mode=WAL")
