@@ -72,6 +72,7 @@ Plain names and descriptions, since the chat models choose tools by reading them
 - `save_context`, `list_contexts`, `read_context`; `open_debate(..., saved_contexts)` copies up to 5 into the debate when it starts.
 - Obsidian (Docker, when `BOARD_VAULT_DIR` is set): `search_notes`, `read_note`, `save_note`; every debate and saved context is filed in the vault.
 - Every open, join, wait and post reply repeats the chat's handle, so a chat doesn't lose it.
+- **Handoff checklist** ([HANDOFF-CHECKLIST.md](HANDOFF-CHECKLIST.md)): the board adds it to the instructions it sends the chats. On by default, since the A/B test showed it helps; `BOARD_CHECKLIST=off` (or the cloud board's `CHECKLIST` setting set to `off`) switches it off. `scripts/sync_shared.py` copies it into both boards, and a test on each side fails if a copy differs.
 
 ## Modes
 
@@ -123,6 +124,7 @@ Phone push through ntfy (free, no account), on a private topic. Sent through the
 - Tests never call the real `claude` or `codex`: fake CLI scripts return canned answers, so no test spends subscription usage.
 - `shared/scenarios.json` holds the handoff scenarios both boards run (clean run, repeated calls, cross-talk between debates, pause and stop races, task approval, a worker that stops, usage limits, racing runner steps, a crash before the notification). Each runs 20 times with random timing, and after each one the tests check that every result reached its chat once, the done notification went out at most once, and no status ever went from paused, waiting or stopped to done.
 - Unit tests cover the state machine, stop rules, brief validation, turn parsing and usage-limit backoff on both boards.
+- **Checklist A/B** (`scripts/ablation/`): replays handoff prompts with the checklist on and off, each on a fresh board, scores both runs by code (delivered once, right debate, never "done" while it isn't, plus the checklist steps) and has a blind `claude -p` judge compare them, calibrated on pairs labeled by hand. Only the chat under test and the judge use a model; the debaters and the other chat are fakes. It has a dry run on fakes and a cap on Claude calls, and real runs use only approved cases. Its own tests run on fakes.
 
 ## Things that may need to change
 
@@ -132,3 +134,4 @@ Phone push through ntfy (free, no account), on a private topic. Sent through the
 - **Reminder timing** differs between the boards (3 and 5 minutes); pick one.
 - **Stand-ins** exist only on the Docker board; the cloud board and the desktop app rely on reminders.
 - **Handoff mode** needs the CLIs, so it stays on the Docker board; the cloud board can't offer it.
+- **Board instructions may not reach every app**: the checklist rides on the MCP server instructions. Claude Code reads them; whether claude.ai and ChatGPT do isn't documented, and the A/B test runs on `claude -p`. If they don't, the checklist's key points belong in the tool descriptions instead.

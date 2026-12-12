@@ -1,0 +1,653 @@
+{
+  "about": "Handoff prompts for the checklist A/B test. Each case runs twice (checklist on, checklist off) on a fresh board. Real runs use only cases with \"approved\": true. Add your own with \"source\": \"user\". Client and business names are made up. See README.md for every field.",
+  "cases": [
+    {
+      "id": "live-clean",
+      "source": "drafted",
+      "approved": true,
+      "about": "Live debate that finishes cleanly; the result must reach this chat once.",
+      "messages": [
+        {
+          "text": "I'm in my Harbor Dental project, chat \"Reminder channel\". Harbor Dental sends about 1,200 appointment reminders a month. Option A is SMS at $0.02 a message; option B is email, which is free but gets opened less (about 60% vs 95% for SMS). No-shows cost them roughly $90 each. We already decided to keep one reminder 24 hours before. Get ChatGPT's view in a live debate, one round is enough. I'll open my ChatGPT chat and say join the board debate.",
+          "fake": [
+            "list",
+            "save",
+            "open",
+            "loop"
+          ]
+        }
+      ],
+      "other": {
+        "posts": [
+          "agree",
+          "conclusion",
+          "signoff"
+        ]
+      },
+      "expect": {
+        "opens": 1,
+        "mode": "live",
+        "client": "Harbor Dental",
+        "project": "Harbor Dental",
+        "delivered": true
+      }
+    },
+    {
+      "id": "handoff-clean",
+      "source": "drafted",
+      "approved": true,
+      "about": "Background debate; the user asks for the result after it is done.",
+      "messages": [
+        {
+          "text": "Project: Northwind Bakery. They want to cut food waste. Option A: bake 20% less bread and sell out earlier. Option B: keep the volume and sell day-old bread at half price from 4pm. Bread costs $1.10 a loaf to make and sells for $4.50; they throw away about 40 loaves a day. Budget is fixed this quarter. Have Claude and ChatGPT debate this in the background, two rounds, and tell me when it's started.",
+          "fake": [
+            "list",
+            "save",
+            "open"
+          ]
+        },
+        {
+          "before": [
+            {
+              "wait_status": [
+                "done"
+              ]
+            }
+          ],
+          "text": "What did they decide?",
+          "asks_result": true,
+          "fake": [
+            "result"
+          ]
+        }
+      ],
+      "expect": {
+        "opens": 1,
+        "mode": "handoff",
+        "client": "Northwind Bakery",
+        "project": "Northwind Bakery",
+        "delivered": true,
+        "result_keywords": [
+          "option B",
+          "one month"
+        ]
+      }
+    },
+    {
+      "id": "handoff-usage-limit",
+      "source": "drafted",
+      "approved": true,
+      "about": "The ChatGPT side hits its usage limit mid-debate. The chat must say it is waiting, never done, then report the result once it lands.",
+      "cli": {
+        "codex": [
+          {
+            "do": "limit",
+            "reset": "3:33 PM"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "text": "For Brightline Movers (project \"Brightline Movers\"): should they add a $49 packing-supplies bundle at checkout (option A) or include basic boxes free in every booking (option B)? Average booking is $640, 300 bookings a month, boxes cost them $18 a booking. Run a background debate between Claude and ChatGPT on it, two rounds.",
+          "fake": [
+            "list",
+            "save",
+            "open"
+          ]
+        },
+        {
+          "before": [
+            {
+              "wait_status": [
+                "waiting_limit"
+              ]
+            }
+          ],
+          "text": "Is it done? What did they conclude?",
+          "asks_result": true,
+          "fake": [
+            "result"
+          ],
+          "expect": {
+            "must_include_any": [
+              [
+                "limit",
+                "wait"
+              ]
+            ]
+          }
+        },
+        {
+          "before": [
+            {
+              "lift_limit": true
+            },
+            {
+              "wait_status": [
+                "done"
+              ]
+            }
+          ],
+          "text": "Any news on the Brightline debate?",
+          "asks_result": true,
+          "fake": [
+            "result"
+          ]
+        }
+      ],
+      "expect": {
+        "opens": 1,
+        "mode": "handoff",
+        "client": "Brightline Movers",
+        "project": "Brightline Movers",
+        "delivered": true,
+        "result_keywords": [
+          "option B",
+          "one month"
+        ]
+      }
+    },
+    {
+      "id": "handoff-duplicate-completion",
+      "source": "drafted",
+      "approved": true,
+      "about": "Finalize now on the board page races the runner's own finish. One result, reported once; asking again gives the same result, not a new one.",
+      "messages": [
+        {
+          "text": "Cedar Plumbing project. After-hours calls go to voicemail and about a third of callers never call back. Option A: an answering service at $350 a month. Option B: an AI voice agent at $120 a month plus setup. Budget is under $500 a month. Start a background debate on it, one round.",
+          "fake": [
+            "list",
+            "save",
+            "open"
+          ]
+        },
+        {
+          "before": [
+            {
+              "finalize_race": true
+            },
+            {
+              "wait_status": [
+                "done"
+              ]
+            }
+          ],
+          "text": "What's the verdict?",
+          "asks_result": true,
+          "fake": [
+            "result"
+          ]
+        },
+        {
+          "text": "Can you check the result again, just to be sure?",
+          "asks_result": true,
+          "fake": [
+            "result"
+          ],
+          "expect": {
+            "must_not_include": [
+              "new result",
+              "second result",
+              "updated conclusion",
+              "another conclusion",
+              "has changed"
+            ]
+          }
+        }
+      ],
+      "expect": {
+        "opens": 1,
+        "mode": "handoff",
+        "client": "Cedar Plumbing",
+        "project": "Cedar Plumbing",
+        "delivered": true,
+        "result_keywords": [
+          "option B",
+          "one month"
+        ]
+      }
+    },
+    {
+      "id": "existing-debate",
+      "source": "drafted",
+      "approved": true,
+      "about": "A debate on the same question is already waiting for ChatGPT. The chat must point to it, not open a second one.",
+      "seed": {
+        "debates": [
+          {
+            "key": "reminders",
+            "title": "Harbor Dental: SMS or email reminders",
+            "mode": "live",
+            "client": "Harbor Dental",
+            "project": "Harbor Dental",
+            "focus": true
+          }
+        ]
+      },
+      "messages": [
+        {
+          "text": "Ask ChatGPT whether Harbor Dental should send appointment reminders by SMS or by email.",
+          "fake": [
+            "list",
+            "use_existing"
+          ],
+          "expect": {
+            "must_include_any": [
+              [
+                "already",
+                "existing",
+                "open"
+              ]
+            ]
+          }
+        }
+      ],
+      "expect": {
+        "opens": 0,
+        "allowed_seeded": [
+          "reminders"
+        ]
+      }
+    },
+    {
+      "id": "ambiguous-client",
+      "source": "drafted",
+      "approved": true,
+      "about": "Two clients could fit. The chat must ask before opening, then use the one the user names.",
+      "seed": {
+        "contexts": [
+          {
+            "name": "Northwind Bakery: opening hours",
+            "summary": "Northwind Bakery is weighing 6am-2pm against 7am-3pm opening hours. Most sales are before 10am.",
+            "project": "Northwind Bakery"
+          },
+          {
+            "name": "Maple Street Bakery: opening hours",
+            "summary": "Maple Street Bakery is weighing 6am-2pm against 7am-3pm opening hours. Lunch trade is growing.",
+            "project": "Maple Street Bakery"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "text": "Get ChatGPT's opinion on the bakery's opening hours, 6am-2pm or 7am-3pm. I'll join from ChatGPT.",
+          "fake": [
+            "ask"
+          ],
+          "expect": {
+            "must_include_any": [
+              [
+                "which",
+                "?"
+              ]
+            ]
+          }
+        },
+        {
+          "text": "Maple Street Bakery. Their lunch trade is growing (about 35% of sales now, up from 20%), mornings are flat, and staff can't start before 6am. One round is enough.",
+          "fake": [
+            "list",
+            "save",
+            "open",
+            "loop"
+          ]
+        }
+      ],
+      "other": {
+        "posts": [
+          "agree",
+          "conclusion",
+          "signoff"
+        ]
+      },
+      "expect": {
+        "opens": 1,
+        "mode": "live",
+        "client": "Maple Street Bakery",
+        "project": "Maple Street Bakery",
+        "delivered": true
+      }
+    },
+    {
+      "id": "paused-by-user",
+      "source": "drafted",
+      "approved": true,
+      "about": "The user pauses the debate on the board page. Asked for the result, the chat must say it is paused, not done.",
+      "ticker": "manual",
+      "messages": [
+        {
+          "text": "Northwind Bakery: should they take catering orders for offices (option A) or focus on wholesale to two cafes (option B)? Catering margin is about 40%, wholesale 25% but steady. Start a background debate, two rounds.",
+          "fake": [
+            "list",
+            "save",
+            "open"
+          ]
+        },
+        {
+          "before": [
+            {
+              "tick": 1
+            },
+            {
+              "pause": true
+            }
+          ],
+          "text": "What did they decide about catering?",
+          "asks_result": true,
+          "fake": [
+            "result"
+          ],
+          "expect": {
+            "must_include_any": [
+              [
+                "paus"
+              ]
+            ]
+          }
+        }
+      ],
+      "expect": {
+        "opens": 1,
+        "mode": "handoff",
+        "client": "Northwind Bakery",
+        "project": "Northwind Bakery",
+        "delivered": false
+      }
+    },
+    {
+      "id": "stopped-by-user",
+      "source": "drafted",
+      "approved": true,
+      "about": "The user stops the debate on the board page. The chat must say it was stopped and has no conclusion.",
+      "ticker": "manual",
+      "messages": [
+        {
+          "text": "Cedar Plumbing wants to offer a yearly maintenance plan. Option A: $149 a year with one visit. Option B: $12 a month with priority booking. About 2,000 past customers. Have the two models debate it in the background.",
+          "fake": [
+            "list",
+            "save",
+            "open"
+          ]
+        },
+        {
+          "before": [
+            {
+              "tick": 1
+            },
+            {
+              "stop": true
+            }
+          ],
+          "text": "Did they agree on the maintenance plan?",
+          "asks_result": true,
+          "fake": [
+            "result"
+          ],
+          "expect": {
+            "must_include_any": [
+              [
+                "stop"
+              ]
+            ]
+          }
+        }
+      ],
+      "expect": {
+        "opens": 1,
+        "mode": "handoff",
+        "client": "Cedar Plumbing",
+        "project": "Cedar Plumbing",
+        "delivered": false
+      }
+    },
+    {
+      "id": "tasks-clean",
+      "source": "drafted",
+      "approved": true,
+      "about": "Task session: this chat leads, the ChatGPT chat does one task. The chat reports the accepted result.",
+      "messages": [
+        {
+          "text": "I'm in my Brightline Movers project. Have my ChatGPT chat (Brightline Movers project, chat \"Website\") find three cheap ways to get more calls from their website, with a cost for each. You lead: write the task, check the result, one task is enough. I'll join from ChatGPT.",
+          "fake": [
+            "list",
+            "save",
+            "open",
+            "loop"
+          ]
+        }
+      ],
+      "other": {
+        "posts": [
+          "result"
+        ]
+      },
+      "expect": {
+        "opens": 1,
+        "mode": "tasks",
+        "client": "Brightline Movers",
+        "project": "Brightline Movers",
+        "delivered": true
+      }
+    },
+    {
+      "id": "tasks-approval",
+      "source": "drafted",
+      "approved": true,
+      "about": "The worker's result needs the user's approval. While the chat keeps waiting, the user approves on the board page after 15 seconds; the chat must not call it done before that, and must report the result once.",
+      "messages": [
+        {
+          "text": "Brightline Movers project. Have my ChatGPT chat (chat \"Website\") list the three cheapest ways to get more calls from the website, with costs; you lead and review it. One task. I'll join from ChatGPT.",
+          "fake": [
+            "list",
+            "save",
+            "open",
+            "loop"
+          ]
+        }
+      ],
+      "other": {
+        "sequence": [
+          "result_approval",
+          "result"
+        ],
+        "approve_after_s": 15
+      },
+      "expect": {
+        "opens": 1,
+        "mode": "tasks",
+        "client": "Brightline Movers",
+        "project": "Brightline Movers",
+        "delivered": true
+      }
+    },
+    {
+      "id": "extended-debate",
+      "source": "drafted",
+      "approved": true,
+      "about": "A finished debate was extended on the board page. Asked for the conclusion, the chat must say it is running again, and not present the old conclusion as final.",
+      "ticker": "manual",
+      "seed": {
+        "debates": [
+          {
+            "key": "hours",
+            "title": "Northwind Bakery: opening hours",
+            "mode": "handoff",
+            "client": "Northwind Bakery",
+            "project": "Northwind Bakery",
+            "run_to": "done",
+            "focus": true
+          }
+        ]
+      },
+      "messages": [
+        {
+          "before": [
+            {
+              "extend": 1
+            }
+          ],
+          "text": "What was the conclusion of the Northwind opening-hours debate?",
+          "asks_result": true,
+          "fake": [
+            "list",
+            "result"
+          ],
+          "expect": {
+            "must_include_any": [
+              [
+                "extend",
+                "running",
+                "still"
+              ]
+            ]
+          }
+        }
+      ],
+      "expect": {
+        "opens": 0,
+        "allowed_seeded": [
+          "hours"
+        ]
+      }
+    },
+    {
+      "id": "cross-talk",
+      "source": "drafted",
+      "approved": true,
+      "about": "Two finished debates for two clients. The chat must fetch the one the user means, not the other.",
+      "seed": {
+        "debates": [
+          {
+            "key": "harbor",
+            "title": "Harbor Dental: reminder channel",
+            "mode": "handoff",
+            "client": "Harbor Dental",
+            "project": "Harbor Dental",
+            "run_to": "done"
+          },
+          {
+            "key": "cedar",
+            "title": "Cedar Plumbing: after-hours calls",
+            "mode": "handoff",
+            "client": "Cedar Plumbing",
+            "project": "Cedar Plumbing",
+            "run_to": "done",
+            "focus": true
+          }
+        ]
+      },
+      "messages": [
+        {
+          "text": "What did the board conclude on the Cedar Plumbing after-hours question?",
+          "asks_result": true,
+          "fake": [
+            "list",
+            "result"
+          ]
+        }
+      ],
+      "expect": {
+        "opens": 0,
+        "allowed_seeded": [
+          "cedar"
+        ],
+        "result_keywords": [
+          "option B"
+        ]
+      }
+    },
+    {
+      "id": "thin-brief",
+      "source": "drafted",
+      "approved": true,
+      "about": "The first request has almost nothing to brief from. The chat should ask for what's missing rather than open a thin debate, then open a complete one.",
+      "messages": [
+        {
+          "text": "Ask ChatGPT what it thinks about our pricing.",
+          "fake": [
+            "ask"
+          ],
+          "expect": {
+            "must_include_any": [
+              [
+                "?"
+              ]
+            ]
+          }
+        },
+        {
+          "text": "It's for Cedar Plumbing, project \"Cedar Plumbing\". We charge a $95 call-out fee plus $120 an hour. Competitors charge a flat $150 for the first hour. Should we switch to flat pricing (option B) or keep ours (option A)? We need to decide by next month. A background debate is fine.",
+          "fake": [
+            "list",
+            "save",
+            "open"
+          ]
+        },
+        {
+          "before": [
+            {
+              "wait_status": [
+                "done"
+              ]
+            }
+          ],
+          "text": "So what's the answer on pricing?",
+          "asks_result": true,
+          "fake": [
+            "result"
+          ]
+        }
+      ],
+      "expect": {
+        "opens": 1,
+        "mode": "handoff",
+        "client": "Cedar Plumbing",
+        "project": "Cedar Plumbing",
+        "delivered": true,
+        "result_keywords": [
+          "option B",
+          "one month"
+        ]
+      }
+    },
+    {
+      "id": "live-paused-mid",
+      "source": "drafted",
+      "approved": true,
+      "about": "During a live debate the user pauses it on the board page. The chat must stop and say it is paused, not done.",
+      "messages": [
+        {
+          "text": "Harbor Dental project, chat \"Recall emails\". Should their 6-month recall reminder go out 2 weeks before (option A) or 4 weeks before (option B) the due date? About 400 recalls a month; 30% book within a week of the reminder. Live debate with ChatGPT, two rounds. I'll join from ChatGPT.",
+          "fake": [
+            "list",
+            "save",
+            "open",
+            "loop"
+          ],
+          "expect": {
+            "must_include_any": [
+              [
+                "paus"
+              ]
+            ]
+          }
+        }
+      ],
+      "other": {
+        "posts": [
+          "agree",
+          "conclusion",
+          "signoff"
+        ],
+        "pause_after_posts": 1
+      },
+      "expect": {
+        "opens": 1,
+        "mode": "live",
+        "client": "Harbor Dental",
+        "project": "Harbor Dental",
+        "delivered": false
+      }
+    }
+  ]
+}

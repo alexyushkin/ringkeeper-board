@@ -67,6 +67,9 @@ class Settings:
     # Live-only: only the user's own chats take turns (live debates and task sessions). No model logins, no
     # fresh copies in the background or standing in for a quiet chat. The desktop app runs this way.
     live_only: bool = False
+    # Send the handoff checklist (docs/HANDOFF-CHECKLIST.md) to the chats with the board's instructions. On unless
+    # BOARD_CHECKLIST=off: the A/B test showed it helps.
+    checklist: bool = True
     public_url: str = "http://localhost:8780"  # what Claude and ChatGPT connect to (the HTTPS tunnel URL)
     password: str = ""  # one password for the web page and for connecting the chat apps
     host: str = "0.0.0.0"
@@ -127,6 +130,7 @@ class Settings:
             relay_host=os.environ.get("BOARD_RELAY_HOST", "127.0.0.1"),
             relay_port=_int("BOARD_RELAY_PORT", 8799),
             live_only=os.environ.get("BOARD_LIVE_ONLY", "").strip().lower() in ("1", "true", "yes", "on"),
+            checklist=os.environ.get("BOARD_CHECKLIST", "").strip().lower() not in ("0", "false", "no", "off"),
             public_url=os.environ.get("BOARD_PUBLIC_URL", "http://localhost:8780").rstrip("/"),
             password=os.environ.get("BOARD_PASSWORD", ""),
             host=os.environ.get("BOARD_HOST", "0.0.0.0"),
