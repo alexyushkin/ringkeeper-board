@@ -4,6 +4,7 @@ comment, pause, resume, stop and finalize controls. Plain server-rendered HTML."
 from __future__ import annotations
 
 import html
+import re
 from datetime import datetime
 
 import markdown as md
@@ -123,6 +124,16 @@ def review_note(turns) -> str:
     return f'<p class="muted">Your {who} chat reviewed the result and accepted it: {notes}</p>'
 
 
+def full_report(text: str) -> str:
+    """The worker's whole result, so the user reads what will change before approving. Escaped, never run as
+    markdown or HTML: it comes from a chat."""
+    body = re.sub(r"^#{1,4}\s+(.+)$", r"<strong>\1</strong>", html.escape(text), flags=re.M)
+    return ('<details open><summary><strong>What it did and what it will change</strong> '
+            '<span class="muted">(its full report)</span></summary>'
+            f'<div style="white-space:pre-wrap;overflow-wrap:anywhere;border-left:3px solid var(--line);'
+            f'padding-left:.75rem">{body}</div></details>')
+
+
 def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4, turns=None) -> str:
     from board.engine import waiting_for_approval
 
@@ -133,7 +144,7 @@ def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4, tu
         items = "".join(f"<li>{html.escape(x)}</li>" for x in pending.open_issues)
         controls += f"""<div class="card"><strong>Your approval is needed</strong>
 <p>Your {html.escape({'claude': 'Claude', 'gpt': 'ChatGPT'}.get(pending.author, pending.author))} chat wants to:</p>
-<ul>{items}</ul>{review_note(turns)}<form method="post" action="/d/{d.id}/approve"><label>Note (optional)
+<ul>{items}</ul>{review_note(turns)}{full_report(pending.content)}<form method="post" action="/d/{d.id}/approve"><label>Note (optional)
 <textarea name="text"></textarea></label><div class="row"><button>Approve</button>
 <button class="secondary" formaction="/d/{d.id}/decline">Decline</button></div></form>
 <p class="muted">Only you can approve these. The other chat cannot.</p></div>"""

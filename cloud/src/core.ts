@@ -72,7 +72,7 @@ export type ContextArgs = {
 /** What the board page shows for one debate. */
 export type DebateView = {
   debate: Debate; turns: Turn[]; seats: Seat[]; comments: Comment[]; documents: Doc[]; now: string; outcome: string;
-  approval: { asks: string[]; by: App; leadNotes: string } | null;
+  approval: { asks: string[]; by: App; leadNotes: string; result: string } | null;
 };
 
 const LABEL: Record<string, string> = { claude: "Claude", gpt: "ChatGPT", other: "another app" };
@@ -1015,7 +1015,7 @@ export class BoardCore {
     return {
       debate: d, turns, seats: APPS.map((a) => this.seats(d.id).get(a)).filter((s): s is Seat => !!s), comments: this.comments(d.id),
       documents: this.documents(d.id), now: this.nowLine(d, turns), outcome: d.mode === "live" ? outcomeLine(live) : taskSummary(turns, d),
-      approval: pending ? { asks: pending.openIssues, by: pending.author, leadNotes: review?.sections.Notes ?? "" } : null,
+      approval: pending ? { asks: pending.openIssues, by: pending.author, leadNotes: review?.sections.Notes ?? "", result: pending.content } : null,
     };
   }
 

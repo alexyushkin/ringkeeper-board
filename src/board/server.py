@@ -3,12 +3,13 @@ pages, the web page, the background runner and the read-only tool relay."""
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Annotated, Literal
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
@@ -407,15 +408,27 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
                                          signed_in=False), status_code=400)
         return with_session(RedirectResponse(target, status_code=302))
 
+    def to_login(request: Request) -> Response:
+        """Signed out: sign in, then come back to this page (a phone message links straight to a debate)."""
+        path = safe_next(request.url.path)
+        where = f"/login?next={quote(path, safe='/')}" if path and path != "/" else "/login"
+        return RedirectResponse(where, status_code=303)
+
     @mcp.custom_route("/login", methods=["GET", "POST"])
     async def login(request: Request) -> Response:
         if request.method == "GET":
-            return HTMLResponse(web.login_page("/login", "Enter your board password."))
-        form = await request.form()
+            nxt = safe_next(request.query_params.get("next")) or "/"
+        else:
+            form = await request.form()
+            nxt = safe_next(form.get("next")) or "/"
+        hidden = {"next": nxt} if nxt != "/" else None
+        message = "Enter your board password to open this page." if hidden else "Enter your board password."
+        if request.method == "GET":
+            return HTMLResponse(web.login_page("/login", message, hidden))
         if not check_password(str(form.get("password", "")), s.password):
-            return HTMLResponse(web.login_page("/login", "Enter your board password.",
+            return HTMLResponse(web.login_page("/login", message, hidden,
                                                error="That password is not right. Try again."), status_code=401)
-        return with_session(RedirectResponse(str(form.get("next") or "/"), status_code=303))
+        return with_session(RedirectResponse(nxt, status_code=303))
 
     @mcp.custom_route("/logout", methods=["GET"])
     async def logout(request: Request) -> Response:
@@ -427,7 +440,7 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
     async def home(request: Request) -> Response:
         uid = who(request)
         if uid is None:
-            return RedirectResponse("/login", status_code=303)
+            return to_login(request)
         st = store.scoped(uid)
         sent = {"ok": "Test sent. Check your phone.", "failed": "The test did not go through. Check the board's log."}
         phone = web.phone_card(s.ntfy_server, s.ntfy_topic, sent.get(request.query_params.get("test", ""), ""))
@@ -463,7 +476,7 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
     async def thread(request: Request) -> Response:
         uid = who(request)
         if uid is None:
-            return RedirectResponse("/login", status_code=303)
+            return to_login(request)
         st = store.scoped(uid)
         d, text, status = _thread(st, request.path_params["debate_id"])
         if d is None:
@@ -516,7 +529,7 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
     async def contexts_list(request: Request) -> Response:
         uid = who(request)
         if uid is None:
-            return RedirectResponse("/login", status_code=303)
+            return to_login(request)
         st = store.scoped(uid)
         return HTMLResponse(web.contexts_page(st.list_contexts()))
 
@@ -528,7 +541,7 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
     async def context_view(request: Request) -> Response:
         uid = who(request)
         if uid is None:
-            return RedirectResponse("/login", status_code=303)
+            return to_login(request)
         st = store.scoped(uid)
         cid = _context_id(request)
         c = st.get_context(cid) if cid is not None else None
@@ -573,6 +586,15 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
     @mcp.custom_route("/healthz", methods=["GET"])
     async def healthz(request: Request) -> Response:
         return PlainTextResponse("ok")
+
+
+NEXT_PAGE = re.compile(r"/(?:d/d[0-9a-f]{8}|contexts(?:/\d+)?)?")
+
+
+def safe_next(raw: object) -> str | None:
+    """Where to go after signing in: only the board's own pages, so a crafted link can't send the browser
+    elsewhere."""
+    return raw if isinstance(raw, str) and NEXT_PAGE.fullmatch(raw) else None
 
 
 def build_app(store: Store, s: Settings, runner: Runner):

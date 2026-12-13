@@ -44,11 +44,12 @@ const body = (text: string) => escape(text).replace(/^#{1,4}\s+(.+)$/gm, "<stron
 
 const time = (ms: number) => `<time datetime="${new Date(ms).toISOString()}">${new Date(ms).toISOString().replace("T", " ").slice(0, 16)} UTC</time>`;
 
-export function signInPage(error = "", status = 200): Response {
+/** The board page's sign-in. next is the page to open afterwards (already checked with safeNext). */
+export function signInPage(error = "", status = 200, next = ""): Response {
   return html("Sign in", `<div class="card" style="max-width:26rem;margin:3rem auto">
-<h1 style="font-size:1.3rem;margin-top:0">Sign in</h1><p>Type your board password to see your debates.</p>
+<h1 style="font-size:1.3rem;margin-top:0">Sign in</h1><p>Type your board password to ${next && next !== "/" ? "open this page" : "see your debates"}.</p>
 ${error ? `<p class="error">${escape(error)}</p>` : ""}
-<form method="post" action="/signin"><input type="password" name="password" autocomplete="current-password" autofocus required style="width:100%">
+<form method="post" action="/signin">${next && next !== "/" ? `<input type="hidden" name="next" value="${escape(next)}">` : ""}<input type="password" name="password" autocomplete="current-password" autofocus required style="width:100%">
 <p><button>Sign in</button></p></form></div>`, { status });
 }
 
@@ -118,6 +119,7 @@ export function thread(v: DebateView): string {
     ? `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">Your approval is needed</h2>
 <p>Your ${escape(DISPLAY[v.approval.by])} chat wants to:</p><ul>${v.approval.asks.map((x) => `<li>${escape(x)}</li>`).join("")}</ul>
 ${v.approval.leadNotes ? `<p class="muted">Your ${escape(DISPLAY[d.origin])} chat reviewed the result and accepted it: ${escape(v.approval.leadNotes)}</p>` : ""}
+<details open><summary><strong>What it did and what it will change</strong> <span class="muted">(its full report)</span></summary><div class="turn" style="border-left:3px solid var(--line);padding-left:.75rem">${body(v.approval.result)}</div></details>
 <form method="post" action="/d/${escape(d.id)}/approve"><label>Optional note for the chats<textarea name="note" maxlength="1000"></textarea></label>
 <p class="row"><button>Approve</button> <button class="secondary" formaction="/d/${escape(d.id)}/decline">Decline</button></p></form></div>`
     : "";

@@ -45,6 +45,12 @@ export function cookieValue(request: Request, name = COOKIE): string | null {
 export const setCookie = (value: string) => `${COOKIE}=${value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${DAYS * 86400}`;
 export const clearCookie = () => `${COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0`;
 
+/** Where to go after signing in: only the board's own pages, so a crafted link can't send the browser elsewhere. */
+export function safeNext(raw: unknown): string | null {
+  const path = typeof raw === "string" ? raw : "";
+  return /^\/(?:d\/d[0-9a-f]{8}|contexts)?$/.test(path) ? path : null;
+}
+
 /** A form post must come from the board's own pages. */
 export function sameOrigin(request: Request): boolean {
   // Browsers say where a form was sent from in Sec-Fetch-Site; older ones only send Origin.

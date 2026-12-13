@@ -84,6 +84,8 @@ def test_the_lead_reviews_first_then_only_accepted_risky_steps_go_to_the_user(en
     page = web.thread_page(e, "", "", 4, env.store.turns(d.id))
     assert "Your approval is needed" in page and "Send the 12 drafts" in page and "/approve" in page
     assert "reviewed the result and accepted it: Drafts meet the criteria" in page
+    report = page[:page.index("Approve</button>")]  # the whole report sits above the Approve button
+    assert "What it did and what it will change" in report and "34 firms" in report
     tasks.decide(env.store, d.id, approve=True, note="Only the first 5.")
     assert env.store.get_debate(d.id).status == "running"
     go = wait(env, "claude", d)
