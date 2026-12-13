@@ -5,7 +5,7 @@ import { SCOPE, authorize } from "./signin";
 import { createServer } from "./tools";
 import { requestInfo } from "./request";
 import { APP_JS, contextsPage, debatePage, html, listPage, signInPage, thread } from "./web";
-import { COOKIE, clearCookie, cookieValue, makeSession, sameOrigin, samePassword, setCookie, validSession } from "./session";
+import { COOKIE, clearCookie, cookieValue, makeSession, safeNext, sameOrigin, samePassword, setCookie, validSession } from "./session";
 
 export { Board } from "./board";
 
@@ -64,17 +64,22 @@ async function site(request: Request, env: Ctx["env"]): Promise<Response> {
     const b = board(env);
     if (await b.signInLocked()) return signInPage("Too many wrong passwords. Wait 15 minutes, then try again.", 429);
     const form = await request.formData();
+    const next = safeNext(form.get("next")) ?? "/";
     if (!(await samePassword(String(form.get("password") ?? ""), env.BOARD_PASSWORD))) {
       await b.wrongPassword();
-      return signInPage("That password is wrong. Try again.", 400);
+      return signInPage("That password is wrong. Try again.", 400, next);
     }
     await b.rightPassword();
-    return redirect("/", new Headers({ "Set-Cookie": setCookie(await makeSession(env.BOARD_PASSWORD)) }));
+    return redirect(next, new Headers({ "Set-Cookie": setCookie(await makeSession(env.BOARD_PASSWORD)) }));
   }
   if (path === "/signout") return redirect("/", new Headers({ "Set-Cookie": clearCookie() }));
 
   const signedIn = await validSession(cookieValue(request, COOKIE), env.BOARD_PASSWORD);
-  if (!signedIn) return path === "/" ? signInPage() : redirect("/");
+  if (!signedIn) {
+    // A phone message links straight to a debate: sign in right there, then open that page.
+    const next = request.method === "GET" ? safeNext(path) : null;
+    return next ? signInPage("", 200, next) : redirect("/");
+  }
 
   const b = board(env);
   const notice = url.searchParams.get("done") === "test" ? "Test message sent. If your phone didn't get it, check the topic in the ntfy app." : url.searchParams.get("done") === "deleted" ? "Deleted." : "";

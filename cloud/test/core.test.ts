@@ -162,6 +162,8 @@ describe("task sessions", () => {
     expect(view.debate.status).toBe("waiting_approval");
     expect(view.approval?.asks).toEqual(["Send the 12 drafts through the mailer"]);
     expect(view.approval?.leadNotes).toContain("sending is the user's call");
+    expect(view.approval?.result).toContain("34 firms, 12 CLEAR and 22 HOLD"); // the page shows the whole report
+    expect(view.approval?.result).toContain("queue.csv");
     expect(sent().at(-1)).toBe("Approval needed: Garage queue");
     expect(drain().at(-1)!.urgent).toBe(true);
     expect(await wait("gpt", id)).toContain("approves or declines on the board page"); // keeps waiting, doesn't stop

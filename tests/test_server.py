@@ -164,6 +164,31 @@ def test_web_page_needs_the_password(board):
     assert "No debates yet" in c.get(f"{base}/").text
 
 
+def test_a_phone_link_signs_in_then_opens_that_page(board):
+    base, _ = board
+    c = httpx2.Client(timeout=10, follow_redirects=False)
+    r = c.get(f"{base}/d/d0a1b2c3d")
+    assert r.status_code == 303 and r.headers["location"] == "/login?next=/d/d0a1b2c3d"
+    form = c.get(f"{base}{r.headers['location']}").text
+    assert '<input type="hidden" name="next" value="/d/d0a1b2c3d">' in form and "open this page" in form
+    wrong = c.post(f"{base}/login", data={"password": "wrong", "next": "/d/d0a1b2c3d"})
+    assert wrong.status_code == 401 and 'value="/d/d0a1b2c3d"' in wrong.text  # a typo keeps the link
+    r = c.post(f"{base}/login", data={"password": PASSWORD, "next": "/d/d0a1b2c3d"})
+    assert r.status_code == 303 and r.headers["location"] == "/d/d0a1b2c3d"
+    assert "There is no such debate" in c.get(f"{base}/d/d0a1b2c3d").text  # signed in: the page itself
+
+
+def test_sign_in_never_sends_the_browser_off_the_board(board):
+    base, _ = board
+    for bad in ("https://evil.example/", "//evil.example", "/\\evil.example", "/d/d0a1b2c3d/approve", "/logout"):
+        c = httpx2.Client(timeout=10, follow_redirects=False)
+        assert 'name="next"' not in c.get(f"{base}/login", params={"next": bad}).text
+        r = c.post(f"{base}/login", data={"password": PASSWORD, "next": bad})
+        assert r.status_code == 303 and r.headers["location"] == "/"
+    r = httpx2.Client(timeout=10, follow_redirects=False).get(f"{base}/contexts/7")
+    assert r.headers["location"] == "/login?next=/contexts/7"
+
+
 def test_phone_card_shows_the_topic_only_after_signing_in(board, env):
     base, _ = board
     env.settings.ntfy_topic = "rb-private-topic"
