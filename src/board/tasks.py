@@ -9,6 +9,7 @@ It runs on the live-debate machinery (seats, join_debate, wait_for_turn, post_tu
 
 from __future__ import annotations
 
+from board import approvals
 from board.config import Settings
 from board.engine import Step, approval_state, revisions, task_count, waiting_for_approval
 from board.models import DISPLAY, Debate, Turn, other
@@ -107,10 +108,13 @@ def task_text(store: Store, d: Debate, st: Step, turns: list[Turn], me: str) -> 
             parts.append(f"The {them} chat sent your result back. Change exactly this:\n\n"
                          f"{last.sections.get('Notes', '')}")
         if last.kind == "review" and approval_state(d, turns, len(turns) - 1) == "approved":
-            res = turns[d.settings.approval_turn]
+            res = next(t for t in turns if d.decision and t.id == d.decision.result_turn_id)
             parts.append(f"The {them} chat accepted your result and the user APPROVED these actions on the "
                          "board page. Do them now, then report what you did:\n"
                          + "\n".join(f"- {x}" for x in res.open_issues))
+        writes = approvals.write_note(store, d, turns)
+        if writes:
+            parts.append(writes)
         parts.append("Do the work now in this chat, with your own tools and access. Never spend money, contact "
                      "anyone outside, or change production systems unless the user approved it on the board; "
                      "list such steps under Needs approval instead. The lead reviews your result first, then the "
@@ -184,8 +188,8 @@ def post(store: Store, s: Settings, d: Debate, st: Step, me: str, content: str, 
         pending = waiting_for_approval(running, turns)
         if pending is not None:
             notes = " ".join(turn.sections.get("Notes", "").split())[:400]
-            store.transition(d.id, "needs_approval", c=c,
-                             wait_reason=("Waiting for your approval: " + "; ".join(pending.open_issues))[:430])
+            approvals.ask_for_steps(store, d.id, pending, c)
+            store.transition(d.id, "needs_approval", c=c, wait_reason=approvals.wait_reason_for(store, d.id, c))
             store.enqueue(d.id, f"approval:{d.id}:{turn.id}", f"Approval needed: {d.title}",
                           f"Your {DISPLAY[turn.author]} chat accepted the result. Your {DISPLAY[pending.author]} chat "
                           f"wants to: " + "; ".join(pending.open_issues)[:800] + (f"\n\nReview: {notes}" if notes else "")
@@ -233,14 +237,12 @@ def decide(store: Store, debate_id: str, approve: bool, note: str = "") -> None:
     pending = waiting_for_approval(d, turns) if d and d.mode == "tasks" and d.status == "waiting_approval" else None
     if pending is None:
         raise DebateError("Nothing in this session is waiting for your approval.")
-    d.settings.approval_turn = turns.index(pending)
-    d.settings.approval = "approved" if approve else "declined"
-    d.settings.approval_decided_at = len(turns)
     word = "approved" if approve else "declined"
     with store.tx() as c:
-        store.transition(debate_id, "approved" if approve else "declined", c=c, settings=d.settings, wait_reason="")
+        store.decide_steps(debate_id, pending.id, approve, " ".join(note.split())[:1000], len(turns), c=c)
         store.add_comment(debate_id, f"The user {word}: " + "; ".join(pending.open_issues)
                           + (f". Note: {note.strip()}" if note.strip() else ""), c=c)
+        approvals.after_decision(store, debate_id, approve, c)
 
 
 def _send(notifier, subject: str, body: str, link: str, urgent: bool = False) -> None:

@@ -13,10 +13,11 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from board import transitions
-from board.models import Comment, Debate, DebateSettings, Document, SavedContext, Seat, ToolCall, Turn
+from board.grants import Check, Grant
+from board.models import Comment, Debate, DebateSettings, Decision, Document, SavedContext, Seat, ToolCall, Turn
 from board.transitions import TransitionRefused
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 # Every row belongs to one user. A self-hosted board has a single user, the owner, with id 1; rows from
 # before accounts existed belong to the owner too.
@@ -65,7 +66,6 @@ CREATE TABLE IF NOT EXISTS debates (
     focus TEXT NOT NULL DEFAULT '',
     client TEXT,
     settings_json TEXT NOT NULL DEFAULT '{}',
-    allow_writes INTEGER NOT NULL DEFAULT 0,
     next_run_at REAL NOT NULL DEFAULT 0,
     wait_reason TEXT NOT NULL DEFAULT '',
     failures INTEGER NOT NULL DEFAULT 0,
@@ -166,6 +166,48 @@ CREATE TABLE IF NOT EXISTS outbox (
     sent_at REAL
 );
 CREATE INDEX IF NOT EXISTS outbox_due ON outbox (sent_at, next_try_at);
+CREATE TABLE IF NOT EXISTS grants (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL DEFAULT 1,
+    debate_id TEXT NOT NULL DEFAULT '',
+    client TEXT NOT NULL DEFAULT '',
+    connection TEXT NOT NULL DEFAULT '',
+    connection_name TEXT NOT NULL DEFAULT '',
+    environment TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT 'once',
+    state TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    request_text TEXT NOT NULL DEFAULT '',
+    requested_at REAL NOT NULL,
+    granted_by TEXT NOT NULL DEFAULT '',
+    granted_at REAL,
+    note TEXT NOT NULL DEFAULT '',
+    decided_turns INTEGER,
+    revoked_at REAL,
+    revoked_by TEXT NOT NULL DEFAULT '',
+    used_at REAL
+);
+CREATE INDEX IF NOT EXISTS grants_debate ON grants (debate_id, id);
+CREATE TABLE IF NOT EXISTS grant_checks (
+    id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL DEFAULT 1,
+    debate_id TEXT NOT NULL DEFAULT '',
+    grant_id INTEGER,
+    client TEXT NOT NULL,
+    connection TEXT NOT NULL,
+    environment TEXT NOT NULL,
+    action TEXT NOT NULL,
+    allowed INTEGER NOT NULL,
+    message TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS grant_checks_debate ON grant_checks (debate_id, created_at);
+CREATE TABLE IF NOT EXISTS check_keys (
+    user_id INTEGER PRIMARY KEY,
+    key_hash TEXT NOT NULL UNIQUE,
+    made_at REAL NOT NULL
+);
 """
 
 DELIVERY_NOTIFY = "notify"  # the delivery target for the phone notification
@@ -216,6 +258,47 @@ def _add_v4(conn: sqlite3.Connection, now: float) -> None:
     conn.execute("""UPDATE debates SET status = 'waiting_limit'
                     WHERE status IN ('open', 'running', 'finalizing') AND limit_waits > 0 AND next_run_at > ?
                     AND wait_reason LIKE '%usage limit%'""", (now,))
+
+
+def _add_v5(conn: sqlite3.Connection) -> None:
+    """Files from schema version 4 and older: a task session's approval was three fields in its settings. Each
+    decision becomes grant rows (one per step the user decided on), a session still waiting gets pending rows, the
+    fields go, and so does the never-used allow_writes column."""
+    from board.engine import waiting_for_approval
+
+    conn.row_factory = sqlite3.Row
+    for row in conn.execute("SELECT * FROM debates WHERE mode = 'tasks'").fetchall():
+        raw = json.loads(row["settings_json"] or "{}")
+        turns = [Turn(debate_id=r["debate_id"], round=r["round"], author=r["author"], role=r["role"], kind=r["kind"],
+                      content=r["content"], open_issues=json.loads(r["open_issues_json"]),
+                      sections=json.loads(r["sections_json"]), started_at=r["started_at"],
+                      finished_at=r["finished_at"], id=r["id"])
+                 for r in conn.execute("SELECT * FROM turns WHERE debate_id = ? ORDER BY id", (row["id"],))]
+        idx, word = raw.pop("approval_turn", -1), raw.pop("approval", "")
+        decided_at = raw.pop("approval_decided_at", len(turns))
+        decision = None
+        if word in ("approved", "declined") and 0 <= idx < len(turns):
+            res = turns[idx]
+            for ask in res.open_issues:
+                conn.execute("""INSERT INTO grants (user_id, debate_id, action, state, source, request_text, requested_at,
+                                granted_by, granted_at, decided_turns) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                             (row["user_id"], row["id"], ask, "granted" if word == "approved" else "declined",
+                              f"turn:{res.id}", ask, res.finished_at, "you on the board page (before grants)",
+                              row["updated_at"], decided_at))
+            decision = Decision(res.id, word, decided_at)
+        if row["status"] == "waiting_approval":
+            d = Debate(id=row["id"], title=row["title"], status=row["status"], origin=row["origin"], mode=row["mode"],
+                       brief={}, settings=DebateSettings.from_dict(raw), decision=decision)
+            pending = waiting_for_approval(d, turns)
+            if pending is not None:
+                for ask in pending.open_issues:
+                    conn.execute("""INSERT INTO grants (user_id, debate_id, action, state, source, request_text,
+                                    requested_at) VALUES (?,?,?,'pending',?,?,?)""",
+                                 (row["user_id"], row["id"], ask, f"turn:{pending.id}", ask, pending.finished_at))
+        conn.execute("UPDATE debates SET settings_json = ? WHERE id = ?", (json.dumps(raw), row["id"]))
+    if "allow_writes" in {r[1] for r in conn.execute("PRAGMA table_info(debates)")}:
+        conn.execute("ALTER TABLE debates DROP COLUMN allow_writes")
+    conn.row_factory = None
 
 
 def stored_version(path: Path) -> int | None:
@@ -282,6 +365,8 @@ class Store:
                 conn.execute("ALTER TABLE documents ADD COLUMN kind TEXT NOT NULL DEFAULT 'document'")
             _add_users(conn)
             _add_v4(conn, clock())
+            if version is not None and version < 5:
+                _add_v5(conn)
             conn.execute("INSERT OR IGNORE INTO users (id, email, name, created_at) VALUES (?, NULL, 'Owner', ?)",
                          (OWNER_ID, clock()))
             conn.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
@@ -368,11 +453,11 @@ class Store:
         with self._conn() as c:
             c.execute(
                 """INSERT INTO debates (id, title, status, origin, mode, brief_json, focus, client,
-                   settings_json, allow_writes, next_run_at, created_at, updated_at, user_id)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   settings_json, next_run_at, created_at, updated_at, user_id)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (debate.id, debate.title, debate.status, debate.origin, debate.mode,
                  json.dumps(debate.brief), debate.focus, debate.client,
-                 json.dumps(debate.settings.to_dict()), int(debate.allow_writes),
+                 json.dumps(debate.settings.to_dict()),
                  debate.next_run_at, now, now, self.owner_id),
             )
             for doc in documents or []:
@@ -386,17 +471,22 @@ class Store:
             id=row["id"], title=row["title"], status=row["status"], origin=row["origin"],
             mode=row["mode"], brief=json.loads(row["brief_json"]), focus=row["focus"],
             client=row["client"], settings=DebateSettings.from_dict(json.loads(row["settings_json"])),
-            allow_writes=bool(row["allow_writes"]), next_run_at=row["next_run_at"],
+            next_run_at=row["next_run_at"],
             wait_reason=row["wait_reason"], failures=row["failures"], limit_waits=row["limit_waits"],
             last_error=row["last_error"], created_at=row["created_at"], updated_at=row["updated_at"],
             outcome=row["outcome"],
         )
 
-    def get_debate(self, debate_id: str) -> Debate | None:
-        with self._conn() as c:
+    def _with_decision(self, c: sqlite3.Connection, d: Debate) -> Debate:
+        if d.mode == "tasks":
+            d.decision = self.decision(d.id, c)
+        return d
+
+    def get_debate(self, debate_id: str, c: sqlite3.Connection | None = None) -> Debate | None:
+        with self._use(c) as c:
             where, args = self._mine()
             row = c.execute("SELECT * FROM debates WHERE id = ?" + where, (debate_id, *args)).fetchone()
-        return self._debate(row) if row else None
+            return self._with_decision(c, self._debate(row)) if row else None
 
     def list_debates(self, status: str | None = None) -> list[Debate]:
         where, args = self._mine()
@@ -406,7 +496,7 @@ class Store:
                                  (status, *args))
             else:
                 rows = c.execute("SELECT * FROM debates WHERE 1" + where + " ORDER BY created_at DESC", args)
-            return [self._debate(r) for r in rows.fetchall()]
+            return [self._with_decision(c, self._debate(r)) for r in rows.fetchall()]
 
     def due_debates(self, now: float) -> list[str]:
         with self._conn() as c:
@@ -418,7 +508,7 @@ class Store:
         return [r["id"] for r in rows]
 
     # Status and outcome are not here on purpose: they change only through transition().
-    _UPDATABLE = {"title", "mode", "focus", "client", "allow_writes", "next_run_at",
+    _UPDATABLE = {"title", "mode", "focus", "client", "next_run_at",
                   "wait_reason", "failures", "limit_waits", "last_error"}
 
     def update_debate(self, debate_id: str, c: sqlite3.Connection | None = None, **fields) -> None:
@@ -599,6 +689,98 @@ class Store:
             row = c.execute("SELECT * FROM relay_tokens WHERE token = ? AND expires_at >= ?",
                             (token, self.clock())).fetchone()
         return (row["debate_id"], row["round"], row["author"]) if row else None
+
+    # --- grants and write checks -----------------------------------------------------------
+
+    @staticmethod
+    def _grant(r: sqlite3.Row) -> Grant:
+        return Grant(id=r["id"], debate_id=r["debate_id"], client=r["client"], connection=r["connection"],
+                     connection_name=r["connection_name"], environment=r["environment"], action=r["action"],
+                     scope="until_revoked" if r["scope"] == "until_revoked" else "once", state=r["state"],
+                     source=r["source"], request_text=r["request_text"], requested_at=r["requested_at"],
+                     granted_at=r["granted_at"], granted_by=r["granted_by"], note=r["note"],
+                     decided_turns=r["decided_turns"], revoked_at=r["revoked_at"], revoked_by=r["revoked_by"],
+                     used_at=r["used_at"])
+
+    def add_grant(self, c: sqlite3.Connection | None = None, **f) -> int:
+        f.setdefault("requested_at", self.clock())
+        cols = ["user_id", *f]
+        with self._use(c) as c:
+            return c.execute(f"INSERT INTO grants ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                             (self.owner_id, *f.values())).lastrowid
+
+    def grant(self, grant_id: int, c: sqlite3.Connection | None = None) -> Grant | None:
+        where, args = self._mine()
+        with self._use(c) as c:
+            row = c.execute("SELECT * FROM grants WHERE id = ?" + where, (grant_id, *args)).fetchone()
+        return self._grant(row) if row else None
+
+    def grants(self, debate_id: str | None = None, writes: bool = False, c: sqlite3.Connection | None = None) -> list[Grant]:
+        """This user's grants, oldest first: one debate's, or all; writes only (a task step has no connection)."""
+        where, args = self._mine()
+        q = "SELECT * FROM grants WHERE 1" + where
+        if debate_id is not None:
+            q, args = q + " AND debate_id = ?", (*args, debate_id)
+        if writes:
+            q += " AND connection != ''"
+        with self._use(c) as c:
+            return [self._grant(r) for r in c.execute(q + " ORDER BY id", args).fetchall()]
+
+    def update_grant(self, grant_id: int, c: sqlite3.Connection | None = None, **f) -> None:
+        with self._use(c) as c:
+            c.execute(f"UPDATE grants SET {', '.join(f'{k} = ?' for k in f)} WHERE id = ?", (*f.values(), grant_id))
+
+    def decide_steps(self, debate_id: str, result_turn_id: int, approve: bool, note: str, turns: int,
+                     c: sqlite3.Connection | None = None) -> None:
+        with self._use(c) as c:
+            c.execute("""UPDATE grants SET state = ?, granted_by = 'you on the board page', granted_at = ?, note = ?,
+                         decided_turns = ? WHERE debate_id = ? AND source = ? AND state = 'pending'""",
+                      ("granted" if approve else "declined", self.clock(), note, turns, debate_id,
+                       f"turn:{result_turn_id}"))
+
+    def decision(self, debate_id: str, c: sqlite3.Connection | None = None) -> Decision | None:
+        """The user's latest decision on the steps a task result asked for."""
+        with self._use(c) as c:
+            r = c.execute("""SELECT source, state, decided_turns FROM grants WHERE debate_id = ? AND source LIKE 'turn:%'
+                             AND state != 'pending' ORDER BY granted_at DESC, id DESC LIMIT 1""", (debate_id,)).fetchone()
+        if r is None:
+            return None
+        return Decision(int(r["source"][5:]), "approved" if r["state"] == "granted" else "declined",
+                        r["decided_turns"] or 0)
+
+    def add_check(self, check: Check, c: sqlite3.Connection | None = None) -> None:
+        with self._use(c) as c:
+            c.execute("INSERT INTO grant_checks VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                      (check.id, self.owner_id, check.debate_id, check.grant_id, check.client, check.connection,
+                       check.environment, check.action, int(check.allowed), check.message, check.created_at))
+
+    def checks(self, debate_id: str | None = None, limit: int = 200) -> list[Check]:
+        """One debate's checks, oldest first, or this user's latest checks, newest first."""
+        where, args = self._mine()
+        with self._conn() as c:
+            if debate_id is not None:
+                rows = c.execute("SELECT * FROM grant_checks WHERE debate_id = ?" + where +
+                                 " ORDER BY created_at, rowid LIMIT ?", (debate_id, *args, limit)).fetchall()
+            else:
+                rows = c.execute("SELECT * FROM grant_checks WHERE 1" + where +
+                                 " ORDER BY created_at DESC, rowid DESC LIMIT ?", (*args, limit)).fetchall()
+        return [Check(id=r["id"], debate_id=r["debate_id"], grant_id=r["grant_id"], client=r["client"],
+                      connection=r["connection"], environment=r["environment"], action=r["action"],
+                      allowed=bool(r["allowed"]), message=r["message"], created_at=r["created_at"]) for r in rows]
+
+    def set_check_key(self, key_hash: str) -> None:
+        with self._conn() as c:
+            c.execute("INSERT OR REPLACE INTO check_keys VALUES (?,?,?)", (self.owner_id, key_hash, self.clock()))
+
+    def check_key_made(self) -> float | None:
+        with self._conn() as c:
+            row = c.execute("SELECT made_at FROM check_keys WHERE user_id = ?", (self.owner_id,)).fetchone()
+        return row["made_at"] if row else None
+
+    def user_for_check_key(self, key_hash: str) -> int | None:
+        with self._conn() as c:
+            row = c.execute("SELECT user_id FROM check_keys WHERE key_hash = ?", (key_hash,)).fetchone()
+        return row["user_id"] if row else None
 
     # --- saved contexts ------------------------------------------------------------------
 

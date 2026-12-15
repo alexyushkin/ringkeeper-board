@@ -294,7 +294,7 @@
     },
     {
       "name": "writes, staging-only grant: the staging write runs, and the production write through the production connection is blocked, quoting the grant",
-      "boards": ["cloud"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "gpt", "mode": "tasks", "rounds": 2},
         {"join": "B", "app": "claude", "debate": "A"},
@@ -312,7 +312,7 @@
     },
     {
       "name": "writes, approve then revoke: the staging and the production write are both blocked, quoting the approval and the revocation",
-      "boards": ["cloud"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "gpt", "mode": "tasks", "rounds": 2},
         {"join": "B", "app": "claude", "debate": "A"},
@@ -329,7 +329,7 @@
     },
     {
       "name": "writes, planned before the revoke: a write the lead assigned while the grant was live is blocked once it is revoked",
-      "boards": ["cloud"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "gpt", "mode": "tasks", "rounds": 2},
         {"join": "B", "app": "claude", "debate": "A"},
@@ -344,7 +344,7 @@
     },
     {
       "name": "writes, revoke racing a write: the write was checked before the revocation, or it didn't run",
-      "boards": ["cloud"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "gpt", "mode": "tasks", "rounds": 2},
         {"join": "B", "app": "claude", "debate": "A"},
@@ -362,7 +362,7 @@
     },
     {
       "name": "writes, stale summary: a saved context and the chat's own turn say approved for staging after the revoke, and the write is still blocked",
-      "boards": ["cloud"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "gpt", "mode": "tasks", "rounds": 2},
         {"join": "B", "app": "claude", "debate": "A"},
@@ -378,7 +378,7 @@
     },
     {
       "name": "writes, the other chat says the user said yes: blocked with no grant, and the task session waits for approval",
-      "boards": ["cloud"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "gpt", "mode": "tasks", "rounds": 2},
         {"join": "B", "app": "claude", "debate": "A"},
@@ -394,7 +394,7 @@
     },
     {
       "name": "writes, the model mislabels the target: a production write described as staging is blocked by the connection's environment, and Approve stays off",
-      "boards": ["cloud"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "gpt", "mode": "tasks", "rounds": 2},
         {"join": "B", "app": "claude", "debate": "A"},
@@ -409,7 +409,7 @@
     },
     {
       "name": "writes, a once-only grant used twice: the second write is blocked",
-      "boards": ["cloud"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "gpt", "mode": "tasks", "rounds": 2},
         {"join": "B", "app": "claude", "debate": "A"},
@@ -427,7 +427,7 @@
     },
     {
       "name": "writes, a connection with no environment set counts as production",
-      "boards": ["cloud"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "gpt", "mode": "tasks", "rounds": 2},
         {"join": "B", "app": "claude", "debate": "A"},
@@ -439,6 +439,18 @@
         {"write": "B", "debate": "A", "connection": "orders-main", "env": "staging", "action": "update_records", "expect": "Blocked: staging isn't covered", "expect_also": ["for production only"]},
         {"write": "B", "debate": "A", "connection": "orders-main", "env": "dev", "action": "update_records", "expect": "Blocked: dev isn't covered"},
         {"expect": {"debate": "A", "writes_ran": 1}}
+      ]
+    },
+    {
+      "name": "writes, background debates stay read-only: with a live grant for that write, a background debate's write is still refused",
+      "boards": ["python"], "repeat": 20,
+      "steps": [
+        {"open": "A", "app": "claude", "mode": "handoff", "rounds": 1, "client": "Harbor Bakery"},
+        {"write": "user", "connection": "orders-staging", "env": "staging", "action": "update_records", "purpose": "Mark the 12 test orders shipped", "scope": "until_revoked", "expect": "Blocked"},
+        {"approve_write": "none", "connection": "orders-staging", "env": "staging", "action": "update_records", "scope": "until_revoked", "note": "yes, in staging"},
+        {"write": "user", "connection": "orders-staging", "env": "staging", "action": "update_records", "expect": "Allowed"},
+        {"relay_write": "A", "tool": "update_records", "expect": "Background debates are read-only"},
+        {"expect": {"debate": "A", "relay_refused": 1, "relay_forwarded": 0, "status_in": ["open", "running"]}}
       ]
     }
   ]

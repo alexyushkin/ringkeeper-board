@@ -23,9 +23,6 @@ class DebateSettings:
     time_limit_hours: float | None = None  # None = no time limit
     restart_at_turn: int = 0  # set when the debate is extended: only later turns decide what happens next
     restarted_at: float | None = None  # when it was extended; the time limit counts from here
-    approval_turn: int = -1  # task mode: index of the result whose actions the user last decided on
-    approval: str = ""  # approved | declined
-    approval_decided_at: int = -1  # task mode: how many turns there were when the user decided
     turn_interval: int = 15 * 60
     turn_timeout: int = 20 * 60
     claude_effort: str | None = None  # None = use the service default
@@ -38,6 +35,16 @@ class DebateSettings:
     def from_dict(cls, d: dict | None) -> DebateSettings:
         d = d or {}
         return cls(**{k: d[k] for k in cls.__dataclass_fields__ if k in d})
+
+
+@dataclass
+class Decision:
+    """The user's latest decision on a task result's steps: the result's turn id, approved or declined, and how
+    many turns there were when they decided."""
+
+    result_turn_id: int
+    state: str  # approved | declined
+    decided_turns: int
 
 
 @dataclass
@@ -145,7 +152,6 @@ class Debate:
     focus: str = ""
     client: str | None = None
     settings: DebateSettings = field(default_factory=DebateSettings)
-    allow_writes: bool = False
     next_run_at: float = 0.0
     wait_reason: str = ""
     failures: int = 0
@@ -154,3 +160,5 @@ class Debate:
     created_at: float = 0.0
     updated_at: float = 0.0
     outcome: str = ""  # task sessions, once done: accepted | stopped | task_limit
+    # Task sessions: the user's latest decision on the steps a result asked for, from the grants table.
+    decision: Decision | None = None

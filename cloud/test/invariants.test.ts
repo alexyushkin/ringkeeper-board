@@ -136,11 +136,11 @@ class Board {
       return answer.message;
     }
     if (step.approve_write || step.decline_write) {
-      const g = this.pendingWrite(this.debates[step.approve_write ?? step.decline_write], step);
+      const g = this.pendingWrite(this.debates[step.approve_write ?? step.decline_write] ?? "", step);
       return (c.decideWrite(g.id, !!step.approve_write, step.scope ?? "once", step.note ?? ""), null);
     }
     if (step.revoke) {
-      const g = c.allGrants().find((x) => x.debateId === this.debates[step.revoke] && x.state === "granted" && x.connection === step.connection && x.environment === (step.env ?? "production") && x.action === step.action);
+      const g = c.allGrants().find((x) => x.debateId === (this.debates[step.revoke] ?? "") && x.state === "granted" && x.connection === step.connection && x.environment === (step.env ?? "production") && x.action === step.action);
       if (!g) throw new Error(`no approval to revoke: ${JSON.stringify(step)}`);
       return (c.revokeGrant(g.id), null);
     }

@@ -71,7 +71,7 @@ def test_write_and_unknown_calls_are_refused_and_logged(env):
         assert result.is_error
     calls = env.store.tool_calls(d.id)
     assert len(calls) == 4 and not any(c.allowed for c in calls)
-    assert "changes data" in calls[0].result_summary
+    assert "Background debates are read-only" in calls[0].result_summary
 
 
 def test_no_client_means_no_tools(env):

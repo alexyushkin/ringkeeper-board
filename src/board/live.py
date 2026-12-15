@@ -21,7 +21,7 @@ from board import debates, tasks
 from board.agents import AgentResult
 from board.config import Settings
 from board.context import CONCLUSION_FORMAT, SIGNOFF_FORMAT, TURN_FORMAT
-from board.engine import Step, next_step, waiting_for_approval
+from board.engine import Step, next_step
 from board.models import DISPLAY, AUTHORS, Debate, Seat, Turn, other
 from board.store import Store
 from board.transitions import STATUS_WORDS, TransitionRefused
@@ -303,7 +303,7 @@ async def wait_for_turn(store: Store, s: Settings, caller_app: str | None, debat
         now = store.clock()
         d = store.get_debate(d.id)
         turns = store.turns(d.id)
-        awaiting = d.mode == "tasks" and d.status == "waiting_approval" and waiting_for_approval(d, turns)
+        awaiting = d.mode == "tasks" and d.status == "waiting_approval"
         if d.status in ("done", "stopped", "failed", "paused") and not awaiting:
             text = _over(store, d)
             deliver_outcome(store, d, seat, text)
@@ -336,7 +336,7 @@ def post_turn(store: Store, s: Settings, runner, caller_app: str | None, debate_
     if seat is None or not seat.joined:
         raise LiveError(f"This chat hasn't joined debate {d.id}. Call join_debate first.")
     tail = handle_line(d, seat) if seat.handle else ""
-    if d.mode == "tasks" and d.status == "waiting_approval" and waiting_for_approval(d, store.turns(d.id)):
+    if d.mode == "tasks" and d.status == "waiting_approval":
         return "Nothing was posted. " + tasks.approval_wait_text(d) + tail
     if d.status in ("done", "stopped", "failed", "paused"):
         text = _over(store, d)
