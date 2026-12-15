@@ -12,7 +12,9 @@ import {
   parseConclusion, parseResult, parseReview, parseSignoff, parseTask, parseTurn, revisions, stopReason, taskCount, taskSummary,
   validateBrief, waitingForApproval,
 } from "./rules";
-import type { App, Brief, DebateInfo, Kind, Mode, Parsed, Settings, Status, Step, Turn } from "./rules";
+import type { App, Brief, DebateInfo, Decision, Kind, Mode, Parsed, Settings, Status, Step, Turn } from "./rules";
+import { allowMessage, blockMessage, envLabel, envMismatch, envOf, matching, scopeOf } from "./grants";
+import type { Check, CheckRequest, Grant, GrantState, Scope } from "./grants";
 import { ENDED, STATUS_WORDS, TASK_OUTCOMES, TRIGGERS, TransitionRefused, check as checkTransition } from "./transitions";
 
 export type Value = string | number | null | ArrayBuffer;
@@ -39,7 +41,7 @@ export const CONTEXT_MIN_SUMMARY = 80;
 export const CONTEXT_MAX_NAME = 80;
 export const CONTEXT_MAX_CHARS = 100_000;
 export const CONTEXTS_PER_DEBATE = 5;
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 /** The delivery target for the phone notification. */
 export const NOTIFY = "notify";
 
@@ -73,11 +75,22 @@ export type ContextArgs = {
 export type DebateView = {
   debate: Debate; turns: Turn[]; seats: Seat[]; comments: Comment[]; documents: Doc[]; now: string; outcome: string;
   approval: { asks: string[]; by: App; leadNotes: string; result: string } | null;
+  /** Writes the board blocked that wait for the user's Approve or Decline. */
+  requests: Grant[];
+  /** Every approval of a write in this debate, with its state, so each live one has a Revoke button. */
+  grants: Grant[];
+  checks: Check[];
 };
+/** The answer to Ringkeeper Connect's check before a write. */
+export type CheckAnswer = { allowed: boolean; check_id: string; grant_id: number | null; environment: string; message: string };
 
 const LABEL: Record<string, string> = { claude: "Claude", gpt: "ChatGPT", other: "another app" };
 const when = (ms: number) => new Date(ms).toISOString().replace("T", " ").slice(0, 16) + " UTC";
 const oneLine = (s: string) => s.split(/\s+/).join(" ").trim();
+async function sha256(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
 const hex = (n: number) => [...crypto.getRandomValues(new Uint8Array(n))].map((b) => b.toString(16).padStart(2, "0")).join("");
 const newId = () => "d" + hex(4);
 const newHandle = () => "h-" + hex(5);
@@ -118,6 +131,18 @@ const SCHEMA = [
     created_at INTEGER NOT NULL, next_try_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
     last_error TEXT NOT NULL DEFAULT '', sent_at INTEGER)`,
   `DROP TABLE IF EXISTS notes`,
+  `CREATE TABLE IF NOT EXISTS grants (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, debate_id TEXT NOT NULL DEFAULT '', client TEXT NOT NULL DEFAULT '',
+    connection TEXT NOT NULL DEFAULT '', connection_name TEXT NOT NULL DEFAULT '', environment TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL, scope TEXT NOT NULL DEFAULT 'once', state TEXT NOT NULL, source TEXT NOT NULL DEFAULT '',
+    request_text TEXT NOT NULL DEFAULT '', requested_at INTEGER NOT NULL, granted_by TEXT NOT NULL DEFAULT '',
+    granted_at INTEGER, note TEXT NOT NULL DEFAULT '', decided_turns INTEGER, revoked_at INTEGER,
+    revoked_by TEXT NOT NULL DEFAULT '', used_at INTEGER)`,
+  `CREATE INDEX IF NOT EXISTS grants_debate ON grants (debate_id, id)`,
+  `CREATE TABLE IF NOT EXISTS grant_checks (
+    id TEXT PRIMARY KEY, debate_id TEXT NOT NULL DEFAULT '', grant_id INTEGER, client TEXT NOT NULL, connection TEXT NOT NULL,
+    environment TEXT NOT NULL, action TEXT NOT NULL, allowed INTEGER NOT NULL, message TEXT NOT NULL, created_at INTEGER NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS grant_checks_debate ON grant_checks (debate_id, created_at)`,
 ];
 /** Columns added after the first cloud version; adding one that exists fails harmlessly. */
 const ADDED = [
@@ -189,8 +214,31 @@ export class BoardCore {
         const ids = this.sql("SELECT id FROM turns WHERE debate_id = ? ORDER BY id", String(r.id)).slice(0, restart).map((t) => Number(t.id));
         for (const id of ids) this.sql("UPDATE turns SET superseded = 1 WHERE id = ? AND kind IN ('conclusion', 'signoff')", id);
       }
+      this.approvalsToGrants();
       this.setMeta("schema_version", String(SCHEMA_VERSION));
     });
+  }
+
+  /** Version 3: a task session's approval was three fields in its settings. Each decision becomes grant rows
+   * (one per step the user decided on), a session still waiting gets pending rows, and the fields go. */
+  private approvalsToGrants(): void {
+    for (const r of this.sql("SELECT * FROM debates WHERE mode = 'tasks'")) {
+      const d = this.toDebate(r);
+      const old = JSON.parse(String(r.settings_json)) as Settings & { approvalTurn?: number; approval?: string; approvalDecidedAt?: number };
+      const turns = this.turns(d.id);
+      const decided = old.approval && old.approvalTurn != null ? turns[old.approvalTurn] : undefined;
+      if (decided && (old.approval === "approved" || old.approval === "declined")) {
+        for (const ask of decided.openIssues) {
+          this.sql(`INSERT INTO grants (debate_id, action, state, source, request_text, requested_at, granted_by, granted_at, decided_turns)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, d.id, ask, old.approval === "approved" ? "granted" : "declined", `turn:${decided.id}`,
+            ask, decided.finishedAt, "you on the board page (before grants)", d.updatedAt, old.approvalDecidedAt ?? turns.length);
+        }
+      }
+      const pending = d.status === "waiting_approval" ? waitingForApproval({ ...d, decision: this.decisionFor(d.id) }, turns) : null;
+      if (pending) this.askForSteps(d.id, pending);
+      const { approvalTurn: _t, approval: _a, approvalDecidedAt: _at, ...settings } = old;
+      this.sql("UPDATE debates SET settings_json = ? WHERE id = ?", JSON.stringify(settings), d.id);
+    }
   }
 
   private tryAlter(q: string): void {
@@ -240,7 +288,204 @@ export class BoardCore {
       id: String(r.id), title: String(r.title), status: r.status as Status, mode: (r.mode as Mode) ?? "live", origin: r.origin as App,
       brief: JSON.parse(String(r.brief_json)), focus: String(r.focus), settings: JSON.parse(String(r.settings_json)) as Settings,
       waitReason: String(r.wait_reason), createdAt: Number(r.created_at), updatedAt: Number(r.updated_at), outcome: String(r.outcome ?? ""),
+      decision: String(r.mode) === "tasks" ? this.decisionFor(String(r.id)) : null,
     };
+  }
+
+  // --- grants -----------------------------------------------------------------------------------
+
+  private toGrant(r: Row): Grant {
+    const n = (v: Value) => (v == null ? null : Number(v));
+    return {
+      id: Number(r.id), debateId: String(r.debate_id), client: String(r.client), connection: String(r.connection),
+      connectionName: String(r.connection_name), environment: String(r.environment) as Grant["environment"], action: String(r.action),
+      scope: r.scope === "until_revoked" ? "until_revoked" : "once", state: String(r.state) as GrantState, source: String(r.source),
+      requestText: String(r.request_text), requestedAt: Number(r.requested_at), grantedAt: n(r.granted_at), grantedBy: String(r.granted_by),
+      note: String(r.note), decidedTurns: n(r.decided_turns), revokedAt: n(r.revoked_at), revokedBy: String(r.revoked_by), usedAt: n(r.used_at),
+    };
+  }
+
+  private grant(id: number): Grant | null {
+    const r = this.sql("SELECT * FROM grants WHERE id = ?", id)[0];
+    return r ? this.toGrant(r) : null;
+  }
+
+  private grantsOf(debateId: string): Grant[] {
+    return this.sql("SELECT * FROM grants WHERE debate_id = ? ORDER BY id", debateId).map((r) => this.toGrant(r));
+  }
+
+  /** Approvals of writes: grants with a connection (a task step has none). */
+  private writeGrants(where = "", ...args: Value[]): Grant[] {
+    return this.sql(`SELECT * FROM grants WHERE connection != ''${where} ORDER BY id`, ...args).map((r) => this.toGrant(r));
+  }
+
+  /** The user's latest decision on the steps a task result asked for. */
+  private decisionFor(debateId: string): Decision | null {
+    const r = this.sql(`SELECT source, state, decided_turns FROM grants WHERE debate_id = ? AND source LIKE 'turn:%' AND state != 'pending'
+                        ORDER BY granted_at DESC, id DESC LIMIT 1`, debateId)[0];
+    if (!r) return null;
+    return { resultTurnId: Number(String(r.source).slice(5)), state: r.state === "granted" ? "approved" : "declined", decidedTurns: Number(r.decided_turns ?? 0) };
+  }
+
+  /** Pending rows for the steps a result asks the user about, once the lead accepted it. */
+  private askForSteps(debateId: string, result: Turn): void {
+    for (const ask of result.openIssues) {
+      this.sql(`INSERT INTO grants (debate_id, action, state, source, request_text, requested_at) VALUES (?, ?, 'pending', ?, ?, ?)`,
+        debateId, ask, `turn:${result.id}`, ask, this.clock());
+    }
+  }
+
+  private pendingCount(debateId: string): number {
+    return Number(this.sql("SELECT COUNT(*) AS n FROM grants WHERE debate_id = ? AND state = 'pending'", debateId)[0].n);
+  }
+
+  private waitReasonFor(debateId: string): string {
+    const pending = this.grantsOf(debateId).filter((g) => g.state === "pending");
+    return ("Waiting for your approval: " + pending.map((g) => (g.connection ? `${g.action} on ${g.connectionName || g.connection} (${g.environment})` : g.action)).join("; ")).slice(0, 430);
+  }
+
+  /** The key Ringkeeper Connect sends with every check. Only its hash is kept; a new one replaces the old. */
+  async newCheckKey(): Promise<string> {
+    const key = "rkb_" + hex(24);
+    this.setMeta("check_key_hash", await sha256(key));
+    this.setMeta("check_key_made", String(this.clock()));
+    return key;
+  }
+
+  checkKeyMade(): number | null {
+    const v = this.meta("check_key_made");
+    return v ? Number(v) : null;
+  }
+
+  async checkKeyMatches(key: string): Promise<boolean> {
+    const want = this.meta("check_key_hash");
+    if (!want || !key.startsWith("rkb_")) return false;
+    const got = await sha256(key);
+    let diff = 0;
+    for (let i = 0; i < want.length; i++) diff |= want.charCodeAt(i) ^ (got.charCodeAt(i) || 0);
+    return diff === 0 && got.length === want.length;
+  }
+
+  /**
+   * Ringkeeper Connect asks before a write. In one transaction: find a live grant for this client, connection,
+   * environment and action; record the check; use up a once-only grant. With none, nothing may run: the request
+   * waits for the user on the board page (a task session goes to waiting_approval) and the answer quotes every
+   * approval of this action for the client and its revocation. The answer is data for the chat, never an error.
+   */
+  checkWrite(req: CheckRequest): CheckAnswer {
+    const client = oneLine(String(req.client ?? ""));
+    const connection = String(req.connection?.id ?? "").trim();
+    const action = String(req.action ?? "").trim();
+    if (!client || !connection || !action) throw new BoardError("A check needs client, connection.id and action.");
+    const env = envOf(req.connection?.env);
+    if (!env) throw new BoardError("connection.env must be production, staging or dev, or left out (it then counts as production).");
+    const connectionName = oneLine(String(req.connection?.name ?? "")).slice(0, 200) || connection;
+    const asked = this.debate(String(req.debate_id ?? ""));
+    const answer = this.run(() => {
+      const now = this.clock();
+      const all = this.writeGrants();
+      const g = matching(all, client, connection, env, action);
+      const id = "chk_" + hex(8);
+      let message: string;
+      if (g) {
+        if (g.scope === "once") this.sql("UPDATE grants SET used_at = ? WHERE id = ? AND used_at IS NULL", now, g.id);
+        message = allowMessage(g, env, id);
+      } else {
+        const request = this.askForWrite(asked, client, connection, connectionName, env, action, req, now);
+        message = blockMessage(all, client, connection, connectionName, env, action, now, request.link);
+      }
+      this.sql(`INSERT INTO grant_checks (id, debate_id, grant_id, client, connection, environment, action, allowed, message, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, asked?.id ?? "", g?.id ?? null, client, connection, env, action, g ? 1 : 0, message, now);
+      return { allowed: !!g, check_id: id, grant_id: g?.id ?? null, environment: env, message };
+    });
+    this.changed();
+    return answer;
+  }
+
+  /** A blocked write waits for the user: one pending row per debate, connection, environment and action. */
+  private askForWrite(d: Debate | null, client: string, connection: string, name: string, env: string, action: string, req: CheckRequest, now: number): { link: string } {
+    const debateId = d?.id ?? "";
+    const link = d ? this.link(d.id) : `${this.base}/approvals`;
+    const open = this.sql(`SELECT id FROM grants WHERE debate_id = ? AND state = 'pending' AND client = ? AND connection = ? AND environment = ? AND action = ?`,
+      debateId, client, connection, env, action)[0];
+    if (open) return { link };
+    const purpose = oneLine(String(req.purpose ?? "")).slice(0, 1000);
+    const args = oneLine(String(req.arguments_summary ?? "")).slice(0, 1000);
+    const text = [purpose, args && `Details: ${args}`].filter(Boolean).join("\n") || action;
+    const row = this.sql(`INSERT INTO grants (debate_id, client, connection, connection_name, environment, action, scope, state, source, request_text, requested_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 'check', ?, ?) RETURNING id`, debateId, client, connection, name, env, action, scopeOf(req.scope), text, now)[0];
+    const what = `${action} on ${name} (${envLabel(env)}) for ${client}`;
+    if (d && d.mode === "tasks" && d.status === "running") this.transition(d.id, "needs_approval", { waitReason: this.waitReasonFor(d.id) });
+    else if (d && d.status === "waiting_approval") this.update(d.id, { waitReason: this.waitReasonFor(d.id) });
+    this.enqueue(debateId, `write:${row.id}`, `Approval needed: ${d ? d.title : what}`,
+      `A chat tried to ${what}, and nothing approves it, so it didn't run.\n\nWhat it said: ${text.slice(0, 800)}\n\nApprove or decline on the board page.`, link, true);
+    return { link };
+  }
+
+  /** The user's Approve or Decline on one blocked write. Approve can keep or narrow the scope the request asked
+   * for, never widen it, and stays off when the request names another environment than the connection's. */
+  decideWrite(grantId: number, approve: boolean, scope: string, note: string): void {
+    this.run(() => {
+      const g = this.grant(grantId);
+      if (!g || g.state !== "pending" || !g.connection) throw new BoardError("That request isn't waiting for your approval any more.");
+      const chosen: Scope = scopeOf(scope);
+      if (approve) {
+        const why = envMismatch(g);
+        if (why) throw new BoardError(why);
+        if (g.scope === "once" && chosen === "until_revoked") throw new BoardError("This request asked for one write only, so it can only be approved once.");
+      }
+      this.sql("UPDATE grants SET state = ?, scope = ?, granted_by = ?, granted_at = ?, note = ? WHERE id = ?",
+        approve ? "granted" : "declined", approve ? chosen : g.scope, "you on the board page", this.clock(), oneLine(note).slice(0, 1000), g.id);
+      this.afterDecision(g.debateId, approve);
+    });
+    this.changed();
+  }
+
+  /** Once nothing in a waiting session is left to decide, it goes back to work. */
+  private afterDecision(debateId: string, approved: boolean): void {
+    const d = debateId ? this.debate(debateId) : null;
+    if (!d || d.status !== "waiting_approval") return;
+    if (this.pendingCount(d.id)) this.update(d.id, { waitReason: this.waitReasonFor(d.id) });
+    else this.transition(d.id, approved ? "approved" : "declined", { waitReason: "" });
+  }
+
+  /** Revoke takes effect for every write that hasn't been checked yet, queued or waiting included. */
+  revokeGrant(grantId: number): void {
+    this.run(() => {
+      const g = this.grant(grantId);
+      if (!g || g.state !== "granted" || !g.connection) throw new BoardError("There is no such approval.");
+      if (g.revokedAt != null) return;
+      this.sql("UPDATE grants SET revoked_at = ?, revoked_by = ? WHERE id = ? AND revoked_at IS NULL", this.clock(), "you on the board page", g.id);
+    });
+    this.changed();
+  }
+
+  /** Every approval of a write and every blocked write waiting, newest first, for the Approvals page. */
+  grantsView(): { grants: Grant[]; checks: Check[]; keyMade: number | null; titles: Record<string, string> } {
+    const grants = this.writeGrants().reverse();
+    const titles: Record<string, string> = {};
+    for (const id of new Set(grants.map((g) => g.debateId).filter(Boolean))) titles[id] = this.debate(id)?.title ?? id;
+    return { grants, checks: this.checks("", 50), keyMade: this.checkKeyMade(), titles };
+  }
+
+  private checks(debateId: string, limit = 200): Check[] {
+    const rows = debateId
+      ? this.sql("SELECT * FROM grant_checks WHERE debate_id = ? ORDER BY created_at, rowid LIMIT ?", debateId, limit)
+      : this.sql("SELECT * FROM grant_checks ORDER BY created_at DESC, rowid DESC LIMIT ?", limit);
+    return rows.map((r) => ({
+      id: String(r.id), debateId: String(r.debate_id), grantId: r.grant_id == null ? null : Number(r.grant_id), client: String(r.client),
+      connection: String(r.connection), environment: String(r.environment) as Check["environment"], action: String(r.action),
+      allowed: Number(r.allowed) === 1, message: String(r.message), createdAt: Number(r.created_at),
+    }));
+  }
+
+  /** For the tests: every check and every grant, as stored. */
+  allChecks(): Check[] {
+    return this.checks("", 100_000).reverse();
+  }
+
+  allGrants(): Grant[] {
+    return this.sql("SELECT * FROM grants ORDER BY id").map((r) => this.toGrant(r));
   }
 
   private debate(id: string): Debate | null {
@@ -532,9 +777,11 @@ export class BoardCore {
       parts.push(`Task ${n} from the ${them} chat:\n\n${currentTask(turns)}`);
       if (last?.kind === "review" && last.sections.Verdict === "revise") parts.push(`The ${them} chat sent your result back. Change exactly this:\n\n${last.sections.Notes ?? ""}`);
       if (last?.kind === "review" && approvalState(d, turns, turns.length - 1) === "approved") {
-        const res = turns[d.settings.approvalTurn ?? -1];
+        const res = turns.find((t) => t.id === d.decision?.resultTurnId);
         parts.push(`The ${them} chat accepted your result and the user APPROVED these actions on the board page. Do them now, then report what you did:\n` + (res?.openIssues ?? []).map((x) => `- ${x}`).join("\n"));
       }
+      const writes = this.writeNote(d, turns);
+      if (writes) parts.push(writes);
       parts.push(`Do the work now in this chat, with your own tools and access. Never spend money, contact anyone outside, or change production systems unless the user approved it on the board; list such steps under Needs approval instead. The lead reviews your result first, then the board asks the user about anything the lead accepts.\n\nReport in exactly this format:\n\n\`\`\`markdown\n${RESULT_FORMAT}\`\`\``);
     } else {
       const result = [...turns].reverse().find((t) => t.kind === "result")!;
@@ -551,6 +798,17 @@ export class BoardCore {
     }
     parts.push(`Then call post_turn with debate_id "${d.id}" and the full text. Do not stop to ask the user first.`);
     return parts.join("\n\n");
+  }
+
+  /** What the user decided on this session's blocked writes since the worker's last post. */
+  private writeNote(d: Debate, turns: Turn[]): string {
+    const since = [...turns].reverse().find((t) => t.author !== d.origin)?.finishedAt ?? 0;
+    const decided = this.grantsOf(d.id).filter((g) => g.connection && g.state !== "pending" && (g.grantedAt ?? 0) >= since);
+    if (!decided.length) return "";
+    const line = (g: Grant) => `- ${g.state === "granted" ? "APPROVED" : "DECLINED"}: ${g.action} on ${g.connectionName || g.connection} (${g.environment}) for ${g.client}` +
+      (g.state === "granted" ? `, ${g.scope === "once" ? "once" : "until the user revokes it"}` : "") + (g.note ? `. The user's note: ${g.note}` : "");
+    return "The user decided on writes the board had blocked (the board checks again when each one runs; it may have been revoked since):\n" +
+      decided.map(line).join("\n") + "\nDon't retry a declined write; list it under Blockers.";
   }
 
   // --- seats and handles --------------------------------------------------------------------------
@@ -682,7 +940,7 @@ export class BoardCore {
     for (;;) {
       d = this.mustDebate(d.id);
       const turns = this.turns(d.id);
-      const awaiting = d.mode === "tasks" && d.status === "waiting_approval" && !!waitingForApproval(d, turns);
+      const awaiting = d.mode === "tasks" && d.status === "waiting_approval";
       if ((ENDED.includes(d.status) || d.status === "paused") && !awaiting) {
         const text = this.overText(d);
         this.deliver(d, seat, text);
@@ -713,7 +971,7 @@ export class BoardCore {
     if (!seat || seat.joinedAt == null) throw new BoardError(`This chat hasn't joined debate ${d.id}. Call join_debate first.`);
     const tail = seat.handle ? this.handleLine(d, seat) : "";
     const turns = this.turns(d.id);
-    if (d.mode === "tasks" && d.status === "waiting_approval" && waitingForApproval(d, turns)) return "Nothing was posted. " + this.approvalWaitText(d) + tail;
+    if (d.mode === "tasks" && d.status === "waiting_approval") return "Nothing was posted. " + this.approvalWaitText(d) + tail;
     if (ENDED.includes(d.status) || d.status === "paused") {
       const text = this.overText(d);
       this.deliver(d, seat, text);
@@ -806,7 +1064,8 @@ export class BoardCore {
     const turn = turns[turns.length - 1];
     if (pending) {
       const notes = oneLine(turn.sections.Notes ?? "").slice(0, 400);
-      this.transition(d.id, "needs_approval", { waitReason: ("Waiting for your approval: " + pending.openIssues.join("; ")).slice(0, 430) });
+      this.askForSteps(d.id, pending);
+      this.transition(d.id, "needs_approval", { waitReason: this.waitReasonFor(d.id) });
       this.enqueue(d.id, `approval:${d.id}:${turn.id}`, `Approval needed: ${d.title}`,
         `Your ${DISPLAY[turn.author]} chat accepted the result. Your ${DISPLAY[pending.author]} chat wants to: ${pending.openIssues.join("; ").slice(0, 800)}` + (notes ? `\n\nReview: ${notes}` : "") + "\n\nApprove or decline on the board page.",
         this.link(d.id), true);
@@ -962,10 +1221,11 @@ export class BoardCore {
     const turns = d ? this.turns(d.id) : [];
     const pending = d && d.mode === "tasks" && d.status === "waiting_approval" ? waitingForApproval(d, turns) : null;
     if (!d || !pending) throw new BoardError("Nothing in this session is waiting for your approval.");
-    const settings: Settings = { ...d.settings, approvalTurn: turns.indexOf(pending), approval: approve ? "approved" : "declined", approvalDecidedAt: turns.length };
     this.run(() => {
-      this.transition(d.id, approve ? "approved" : "declined", { settings, waitReason: "" });
+      this.sql("UPDATE grants SET state = ?, granted_by = ?, granted_at = ?, note = ?, decided_turns = ? WHERE debate_id = ? AND source = ? AND state = 'pending'",
+        approve ? "granted" : "declined", "you on the board page", this.clock(), oneLine(note).slice(0, 1000), turns.length, d.id, `turn:${pending.id}`);
       this.addNote(d.id, `The user ${approve ? "approved" : "declined"}: ${pending.openIssues.join("; ")}` + (note.trim() ? `. Note: ${note.trim()}` : ""));
+      this.afterDecision(d.id, approve);
     });
     this.changed();
   }
@@ -1012,10 +1272,12 @@ export class BoardCore {
     const pending = d.mode === "tasks" && d.status === "waiting_approval" ? waitingForApproval(d, turns) : null;
     const review = turns[turns.length - 1];
     const live = turns.filter((t) => !t.superseded);
+    const writes = this.grantsOf(d.id).filter((g) => g.connection);
     return {
       debate: d, turns, seats: APPS.map((a) => this.seats(d.id).get(a)).filter((s): s is Seat => !!s), comments: this.comments(d.id),
       documents: this.documents(d.id), now: this.nowLine(d, turns), outcome: d.mode === "live" ? outcomeLine(live) : taskSummary(turns, d),
       approval: pending ? { asks: pending.openIssues, by: pending.author, leadNotes: review?.sections.Notes ?? "", result: pending.content } : null,
+      requests: writes.filter((g) => g.state === "pending"), grants: writes.filter((g) => g.state === "granted"), checks: this.checks(d.id),
     };
   }
 

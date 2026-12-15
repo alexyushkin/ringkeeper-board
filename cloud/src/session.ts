@@ -48,7 +48,7 @@ export const clearCookie = () => `${COOKIE}=; Path=/; Secure; HttpOnly; SameSite
 /** Where to go after signing in: only the board's own pages, so a crafted link can't send the browser elsewhere. */
 export function safeNext(raw: unknown): string | null {
   const path = typeof raw === "string" ? raw : "";
-  return /^\/(?:d\/d[0-9a-f]{8}|contexts)?$/.test(path) ? path : null;
+  return /^\/(?:d\/d[0-9a-f]{8}|contexts|approvals)?$/.test(path) ? path : null;
 }
 
 /** A form post must come from the board's own pages. */

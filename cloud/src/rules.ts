@@ -270,14 +270,13 @@ export type Settings = {
   /** Set when a finished debate is extended: only later turns decide what happens next. */
   restartAtTurn: number;
   restartedAt: number | null;
-  /** Task sessions: index of the result whose actions the user last decided on, the decision, and how many
-   * turns there were when they decided. */
-  approvalTurn?: number;
-  approval?: "" | "approved" | "declined";
-  approvalDecidedAt?: number;
 };
 
-export type DebateInfo = { status: Status; mode?: Mode; origin: App; createdAt: number; settings: Settings };
+/** Task sessions: the user's latest decision on the steps a result asked for, from the grants table (the
+ * result's turn id, approved or declined, and how many turns there were when they decided). */
+export type Decision = { resultTurnId: number; state: "approved" | "declined"; decidedTurns: number };
+
+export type DebateInfo = { status: Status; mode?: Mode; origin: App; createdAt: number; settings: Settings; decision?: Decision | null };
 
 export type Turn = {
   id: number;
@@ -521,8 +520,8 @@ function resultBefore(turns: Turn[], i: number): number | null {
 export function approvalState(d: DebateInfo, turns: Turn[], i: number): "none" | "pending" | "approved" | "declined" | "after" {
   const r = resultBefore(turns, i);
   if (r === null || !turns[r].openIssues.length) return "none";
-  const st = d.settings;
-  if (st.approvalTurn === r && st.approval) return i < (st.approvalDecidedAt ?? -1) ? st.approval : "after";
+  const dec = d.decision;
+  if (dec && dec.resultTurnId === turns[r].id) return i < dec.decidedTurns ? dec.state : "after";
   return "pending";
 }
 

@@ -1,6 +1,8 @@
 import { DISPLAY } from "./rules";
 import { ENDED, STATUS_WORDS, offered } from "./transitions";
 import type { DebateView, SavedContext } from "./board";
+import { envLabel, envMismatch, scopeLabel } from "./grants";
+import type { Check, Grant } from "./grants";
 
 export const escape = (value: string) => String(value).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
@@ -16,6 +18,8 @@ main{max-width:56rem;margin:0 auto;padding:1.5rem}
 input,textarea,button{font:inherit;border-radius:8px;border:1px solid var(--line);padding:.5rem .7rem;background:var(--bg);color:var(--text)}
 button{background:var(--accent);border:0;color:#fff;cursor:pointer}button.secondary{background:var(--line);color:var(--text)}
 textarea{width:100%;min-height:4.5rem}.row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}
+.what{display:grid;grid-template-columns:max-content 1fr;gap:.2rem 1rem;margin:.5rem 0}.what dt{color:var(--muted)}.what dd{margin:0}
+button[disabled]{opacity:.45;cursor:not-allowed}
 .turn{white-space:pre-wrap;overflow-wrap:anywhere}ul.list{list-style:none;padding:0;margin:0}ul.list li{padding:.6rem 0;border-bottom:1px solid var(--line)}`;
 
 export function html(title: string, body: string, opts: { signedIn?: boolean; status?: number; headers?: Headers } = {}): Response {
@@ -25,7 +29,7 @@ export function html(title: string, body: string, opts: { signedIn?: boolean; st
   headers.set("X-Frame-Options", "DENY");
   headers.set("Referrer-Policy", "same-origin");
   headers.set("Cache-Control", "no-store");
-  const nav = opts.signedIn ? `<a href="/">Debates</a><a href="/contexts">Saved contexts</a><a class="muted" href="/signout">Sign out</a>` : "";
+  const nav = opts.signedIn ? `<a href="/">Debates</a><a href="/approvals">Approvals</a><a href="/contexts">Saved contexts</a><a class="muted" href="/signout">Sign out</a>` : "";
   return new Response(
     `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
       `<title>${escape(title)} · Ringkeeper Board</title><style>${STYLE}</style><script src="/app.js" defer></script></head><body>` +
@@ -99,6 +103,50 @@ function heading(t: { kind: string; round: number; author: "claude" | "gpt"; rol
   }
 }
 
+/** Where a write goes, in plain words: client, connection, environment and action. */
+function target(g: Grant): string {
+  return `<dl class="what"><dt>Client</dt><dd>${escape(g.client)}</dd><dt>Connection</dt><dd>${escape(g.connectionName || g.connection)}${g.connectionName && g.connectionName !== g.connection ? ` <span class="muted">(${escape(g.connection)})</span>` : ""}</dd>` +
+    `<dt>Environment</dt><dd><strong>${escape(envLabel(g.environment))}</strong></dd><dt>Action</dt><dd><code>${escape(g.action)}</code></dd></dl>`;
+}
+
+/** A blocked write waiting for the user: exactly what would be approved, what the chat said, and Approve
+ * (off when the words name another environment than the connection's) or Decline. */
+export function requestCard(g: Grant, back: string): string {
+  const mismatch = envMismatch(g);
+  const scopes = g.scope === "until_revoked" ? (["once", "until_revoked"] as const) : (["once"] as const);
+  return `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">A write is waiting for your approval</h2>
+<p>A chat tried this and the board blocked it, because nothing approves it. It runs only if you approve it here.</p>${target(g)}
+<p class="muted" style="margin-bottom:.25rem">What the chat said it is for (its own words, not checked):</p><div class="turn" style="border-left:3px solid var(--line);padding-left:.75rem">${escape(g.requestText)}</div>
+${mismatch ? `<p class="error"><strong>${escape(mismatch)}</strong></p>` : ""}
+<form method="post" action="/grants/${g.id}/approve"><input type="hidden" name="back" value="${escape(back)}">
+<p class="row">${scopes.map((sc, i) => `<label><input type="radio" name="scope" value="${sc}"${i === 0 ? " checked" : ""}> ${escape(sc === "once" ? "This one write only" : "Until I revoke it")}</label>`).join(" ")}</p>
+<label>Your words, kept with the approval and quoted when a write is blocked (optional)<textarea name="note" maxlength="1000"></textarea></label>
+<p class="row"><button${mismatch ? " disabled" : ""}>Approve</button> <button class="secondary" formaction="/grants/${g.id}/decline">Decline</button></p></form></div>`;
+}
+
+function grantState(g: Grant): string {
+  if (g.state === "pending") return "Waiting for you";
+  if (g.state === "declined") return `Declined ${time(g.grantedAt ?? g.requestedAt)}`;
+  if (g.revokedAt != null) return `Revoked ${time(g.revokedAt)}`;
+  if (g.scope === "once" && g.usedAt != null) return `Used ${time(g.usedAt)}`;
+  return "Active";
+}
+
+/** One approval with its status and, while it still lets writes run, a Revoke button. */
+export function grantRow(g: Grant, back: string, title = ""): string {
+  const active = g.state === "granted" && g.revokedAt == null && !(g.scope === "once" && g.usedAt != null);
+  return `<li><span class="pill">${escape(grantState(g))}</span> <code>${escape(g.action)}</code> on ${escape(g.connectionName || g.connection)} · <strong>${escape(envLabel(g.environment))}</strong> · ${escape(g.client)}` +
+    (g.state === "granted" ? ` · ${escape(scopeLabel(g.scope))} · approved ${time(g.grantedAt ?? 0)}` : ` · asked ${time(g.requestedAt)}`) +
+    (title ? ` · <a href="/d/${escape(g.debateId)}">${escape(title)}</a>` : "") +
+    (g.note ? `<div class="muted">Your words: '${escape(g.note)}'</div>` : "") +
+    (active ? `<form method="post" action="/grants/${g.id}/revoke" style="margin:.25rem 0 0"><input type="hidden" name="back" value="${escape(back)}"><button class="secondary">Revoke</button></form>` : "") + `</li>`;
+}
+
+function checkEvent(c: Check): { at: number; html: string } {
+  const head = `${c.allowed ? "Write allowed" : "Write blocked"}: ${c.action} on ${c.connection} (${c.environment})${c.grantId != null ? ` · approval #${c.grantId}` : ""}`;
+  return { at: c.createdAt, html: `<div class="card"><strong>${escape(head)}</strong> <span class="muted">· ${time(c.createdAt)} · ${escape(c.id)}</span><div class="turn muted">${escape(c.message)}</div></div>` };
+}
+
 /** The part of a debate page that refreshes itself. */
 export function thread(v: DebateView): string {
   const d = v.debate;
@@ -107,7 +155,7 @@ export function thread(v: DebateView): string {
     return { at: t.finishedAt, html: `<div class="card"><h2 style="font-size:1.05rem;margin-top:0">${escape(head)} <span class="muted" style="font-weight:normal">· ${time(t.finishedAt)}</span></h2><div class="turn">${body(t.content)}</div></div>` };
   });
   const notes = v.comments.map((c) => ({ at: c.createdAt, html: `<div class="card"><strong>Your note</strong> <span class="muted">· ${time(c.createdAt)}</span><div class="turn">${escape(c.text)}</div></div>` }));
-  const events = [...turns, ...notes].sort((a, b) => a.at - b.at).map((e) => e.html).join("");
+  const events = [...turns, ...notes, ...v.checks.map(checkEvent)].sort((a, b) => a.at - b.at).map((e) => e.html).join("");
   const seats = v.seats.map((s) => {
     const where = [s.project && `project ${s.project}`, s.chat && `chat "${s.chat}"`].filter(Boolean).join(", ");
     const state = s.joinedAt == null ? "not joined yet" : s.lastSeen ? `last checked ${time(s.lastSeen)}` : "joined";
@@ -124,7 +172,10 @@ ${v.approval.leadNotes ? `<p class="muted">Your ${escape(DISPLAY[d.origin])} cha
 <p class="row"><button>Approve</button> <button class="secondary" formaction="/d/${escape(d.id)}/decline">Decline</button></p></form></div>`
     : "";
   const word = d.mode === "tasks" && d.status === "running" ? "Working" : STATUS_WORDS[d.status];
-  return `${approval}<div class="card"><p style="margin-top:0"><span class="pill">${escape(word)}</span> ${escape(reason)}</p>
+  const back = `/d/${d.id}`;
+  const requests = v.requests.map((g) => requestCard(g, back)).join("");
+  const grants = v.grants.length ? `<div class="card"><h2 style="font-size:1.05rem;margin-top:0">Approved writes in this session</h2><ul class="list">${v.grants.map((g) => grantRow(g, back)).join("")}</ul></div>` : "";
+  return `${requests}${approval}${grants}<div class="card"><p style="margin-top:0"><span class="pill">${escape(word)}</span> ${escape(reason)}</p>
 ${v.outcome && d.status === "done" ? `<p><strong>${escape(v.outcome)}</strong></p>` : ""}
 <ul>${seats}</ul><p class="muted">${d.mode === "tasks" ? `Task session, up to ${d.settings.maxRounds} task(s)` : `Up to ${d.settings.maxRounds} round(s)`}. Started ${time(d.createdAt)} from ${escape(DISPLAY[d.origin])}.</p>
 ${ended ? "" : `<p class="muted">If a chat stopped (its reply ended or you closed it), open it and say "continue the board debate ${escape(d.id)}".</p>`}</div>
@@ -140,6 +191,20 @@ function buttons(d: DebateView["debate"]): string {
   const shown = all.filter(([trigger]) => offered(trigger, d.status, d.mode));
   if (!shown.length) return "";
   return `<p class="row" style="margin:0">${shown.map(([, action, label, cls]) => `<form method="post" action="/d/${escape(d.id)}/${action}" style="margin:0"><button class="${cls}">${label}</button></form>`).join("")}<span class="muted">Stop ends it for good; both chats are told.</span></p>`;
+}
+
+export function approvalsPage(v: { grants: Grant[]; checks: Check[]; keyMade: number | null; titles: Record<string, string> }, notice = "", newKey = "", error = ""): Response {
+  const waiting = v.grants.filter((g) => g.state === "pending");
+  const rest = v.grants.filter((g) => g.state !== "pending");
+  const key = newKey
+    ? `<p><strong>Your new check key</strong> (shown only now; the old one stops working):</p><p><code>${escape(newKey)}</code></p><p class="muted">Put it in Ringkeeper Connect, with this board's address, where you turn on "Ask the board before every write".</p>`
+    : `<p class="muted">${v.keyMade ? `A check key was made ${time(v.keyMade)}. Making a new one stops the old one.` : "No check key yet. Ringkeeper Connect needs one to ask this board before a write."}</p>`;
+  return html("Approvals", `<h1 style="font-size:1.4rem">Approvals</h1>${notice ? `<p class="pill">${escape(notice)}</p>` : ""}${error ? `<p class="error">${escape(error)}</p>` : ""}
+<p class="muted">Every write to a client's system needs an approval from this page or a session page. Ringkeeper Connect asks the board right before each write, and nothing a chat says counts as approval. Revoke stops an approval for every write that hasn't run yet.</p>
+${waiting.map((g) => requestCard(g, "/approvals")).join("")}
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">All approvals</h2>${rest.length ? `<ul class="list">${rest.map((g) => grantRow(g, "/approvals", v.titles[g.debateId] ?? "")).join("")}</ul>` : `<p class="muted">None yet.</p>`}</div>
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Recent checks</h2>${v.checks.length ? v.checks.map((c) => checkEvent(c).html).join("") : `<p class="muted">No writes checked yet.</p>`}</div>
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Ringkeeper Connect's check key</h2>${key}<form method="post" action="/approvals/key"><button class="secondary">Make a new key</button></form></div>`, { signedIn: true });
 }
 
 export function debatePage(v: DebateView, error = ""): Response {

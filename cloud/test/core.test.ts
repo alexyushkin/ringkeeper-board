@@ -300,3 +300,69 @@ describe("updating an older cloud board", () => {
     expect(sql("SELECT COUNT(*) AS n FROM backup_v1_debates")[0].n).toBe(3);
   });
 });
+
+describe("approvals move to grants (board version 3)", () => {
+  it("turns a decided approval into grant rows, gives a waiting session pending rows, and drops the old fields", async () => {
+    const db = new DatabaseSync(":memory:");
+    const sql: Sql = (q, ...args) => db.prepare(q).all(...(args as never[])) as Record<string, never>[];
+    let board = new BoardCore(sql, () => t);
+    board.useBase("https://board.example.test");
+    // Two sessions as version 2 left them: one the user approved, one still waiting.
+    const ids: string[] = [];
+    for (const asks of ["Send the 12 drafts through the mailer", "Pay $200 for the faster page"]) {
+      const id = idOf(board.openDebate("gpt", { title: "Queue", brief: BRIEF, mode: "tasks", maxRounds: 3 }));
+      board.join("claude", id, "", "");
+      board.postTurn("gpt", id, TASK);
+      board.postTurn("claude", id, result(asks));
+      board.postTurn("gpt", id, review());
+      ids.push(id);
+    }
+    const resultIndex = 1;
+    const old = (id: string, extra: object) => {
+      const s = JSON.parse(String(sql("SELECT settings_json FROM debates WHERE id = ?", id)[0].settings_json));
+      sql("UPDATE debates SET settings_json = ? WHERE id = ?", JSON.stringify({ ...s, ...extra }), id);
+    };
+    sql("DELETE FROM grants");
+    old(ids[0], { approvalTurn: resultIndex, approval: "approved", approvalDecidedAt: 3 });
+    sql("UPDATE debates SET status = 'running', wait_reason = '' WHERE id = ?", ids[0]);
+    sql("UPDATE meta SET value = '2' WHERE key = 'schema_version'");
+
+    board = new BoardCore(sql, () => t);
+    const rows = board.allGrants();
+    expect(rows.map((g) => [g.debateId, g.action, g.state])).toEqual([
+      [ids[0], "Send the 12 drafts through the mailer", "granted"],
+      [ids[1], "Pay $200 for the faster page", "pending"],
+    ]);
+    expect(String(sql("SELECT settings_json FROM debates WHERE id = ?", ids[0])[0].settings_json)).not.toContain("approval");
+    expect(await board.waitForTurn("claude", ids[0], 0)).toContain("the user APPROVED these actions");
+    expect(board.debateView(ids[1])!.approval?.asks).toEqual(["Pay $200 for the faster page"]);
+    board.decide(ids[1], false);
+    expect(board.debateView(ids[1])!.debate.status).toBe("running");
+    expect(await board.waitForTurn("gpt", ids[1], 0)).toContain("The user DECLINED");
+  });
+});
+
+describe("Ringkeeper Connect's check key", () => {
+  it("accepts only the newest key, and a check without one changes nothing", async () => {
+    expect(await core.checkKeyMatches("rkb_nothing")).toBe(false);
+    const first = await core.newCheckKey();
+    expect(await core.checkKeyMatches(first)).toBe(true);
+    const second = await core.newCheckKey();
+    expect(await core.checkKeyMatches(first)).toBe(false);
+    expect(await core.checkKeyMatches(second)).toBe(true);
+    expect(await core.checkKeyMatches(second.slice(0, -1))).toBe(false);
+  });
+
+  it("refuses a check with an environment it doesn't know, so Connect blocks the write", () => {
+    expect(() => core.checkWrite({ client: "Harbor Bakery", connection: { id: "c1", env: "qa" }, action: "update_records" })).toThrow("production, staging or dev");
+    expect(() => core.checkWrite({ client: "", connection: { id: "c1" }, action: "update_records" })).toThrow("client");
+  });
+
+  it("puts a blocked write without a session on the Approvals page and tells the phone", () => {
+    const answer = core.checkWrite({ client: "Harbor Bakery", connection: { id: "c1", name: "Orders" }, action: "update_records", purpose: "Fix order 7" });
+    expect(answer.allowed).toBe(false);
+    expect(answer.message).toContain("https://board.example.test/approvals");
+    expect(core.grantsView().grants.map((g) => [g.state, g.environment])).toEqual([["pending", "production"]]);
+    expect(drain().map((m) => m.subject)).toEqual(["Approval needed: update_records on Orders (production) for Harbor Bakery"]);
+  });
+});
