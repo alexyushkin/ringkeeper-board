@@ -84,6 +84,8 @@ Plain names and descriptions, since the chat models choose tools by reading them
 ## Writes and grants
 
 Ringkeeper Connect, in its `board_grant` mode, asks the board before every write: `POST /grants/check` with the board's check key (made on the Approvals page; only its hash is kept) and the client, the connection (id, name, environment), the action, and optionally what the chat says it is for, the session id and the scope it asks for. In one transaction the board finds a live grant for that client, connection, environment and action (an until-revoked one before a once-only one), records the check and uses up a once-only grant. With none, nothing runs: the request waits on the board page and the answer is data for the chat, not an error, e.g. "Blocked: production isn't covered. Approved Dec 12 14:05 UTC for staging only, on Orders (staging): 'yes, but only in staging'. Revoked Dec 14 09:30 UTC." Revoke takes the same lock, so a write was checked before the revocation or it didn't run. A wrong key, an unknown environment or a broken request is refused, so Connect blocks the write (it fails closed). Summaries and saved contexts can mention approvals; nothing is enforced from them.
+
+**Not built:** tool groups. A grant names one action (one tool name), and a check matches it exactly; approving a group of tools at once isn't offered.
 - **Handoff** (Docker only): fresh headless copies of both models debate in the background from the brief; the user asks the chat for the result later.
 
 ## Runner (Docker board)
