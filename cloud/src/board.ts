@@ -104,6 +104,11 @@ export class Board extends DurableObject<Env> {
     if (!(await this.core.checkKeyMatches(key))) return null;
     return this.run(base, () => this.core.checkWrite(req));
   }
+  /** Connect's report of whether an allowed write ran; refused (null) when the key is wrong. */
+  async reportResult(key: string, checkId: string, ran: unknown, error: unknown, base: string) {
+    if (!(await this.core.checkKeyMatches(key))) return null;
+    return this.run(base, () => this.core.reportResult(checkId, ran, error));
+  }
   grantsView() { return this.core.grantsView(); }
   newCheckKey() { return this.core.newCheckKey(); }
   decideWrite(id: number, approve: boolean, scope: string, note: string, base: string) { return this.run(base, () => this.core.decideWrite(id, approve, scope, note)); }

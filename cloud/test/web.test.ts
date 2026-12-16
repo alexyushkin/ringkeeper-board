@@ -1,7 +1,7 @@
 // The board page's sign-in return path, the approval card and blocked writes.
 import { describe, expect, it } from "vitest";
 import { safeNext } from "../src/session";
-import { grantRow, requestCard, signInPage, thread } from "../src/web";
+import { grantRow, ranWords, requestCard, signInPage, thread } from "../src/web";
 import type { Grant } from "../src/grants";
 import type { DebateView } from "../src/core";
 
@@ -50,10 +50,10 @@ describe("the approval card", () => {
 
 describe("a blocked write on the page", () => {
   const grant = (over: Partial<Grant> = {}): Grant => ({
-    id: 7, debateId: "d0a1b2c3d", client: "Harbor Bakery", connection: "c-airtable-prod", connectionName: "Airtable (orders)",
+    id: 7, debateId: "d0a1b2c3d", clientId: "client-7f3a9c", client: "Harbor Bakery", connection: "c-airtable-prod", connectionName: "Airtable (orders)",
     environment: "production", action: "update_records", scope: "once", state: "pending", source: "check",
     requestText: "Mark the 12 orders shipped", requestedAt: 0, grantedAt: null, grantedBy: "", note: "",
-    decidedTurns: null, revokedAt: null, revokedBy: "", usedAt: null, ...over,
+    decidedTurns: null, revokedAt: null, revokedBy: "", usedAt: null, argsHash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", envFrom: "", ...over,
   });
 
   it("names the client, connection, environment and action in plain words", () => {
@@ -66,6 +66,26 @@ describe("a blocked write on the page", () => {
     const card = requestCard(grant({ requestText: "Update the staging orders table" }), "/d/d0a1b2c3d");
     expect(card).toContain("The request says staging, but this connection is production");
     expect(card).toContain("<button disabled>Approve</button>");
+  });
+
+  it("says what each choice lets run before you click: once is these details only, until revoked is any details", () => {
+    const card = requestCard(grant({ scope: "until_revoked" }), "/approvals");
+    expect(card).toContain("the exact call above, with these details. The same action with any other details needs a new approval");
+    expect(card).toContain("every update_records on Airtable (orders) (production) for Harbor Bakery, whatever the details, until you press Revoke");
+  });
+
+  it("says when a write was blocked because the connection's environment changed", () => {
+    const card = requestCard(grant({ environment: "staging", envFrom: "production", requestText: "Mark the orders shipped" }), "/approvals");
+    expect(card).toContain("This connection&#39;s environment changed from production to staging; approve again.");
+    expect(card).toContain("Approving accepts staging for this connection from now on");
+  });
+
+  it("shows whether an allowed write ran, as Connect reported it", () => {
+    const c = { allowed: true, result: "" as const, resultError: "", resultAt: null };
+    expect(ranWords(c)).toBe("No report from Ringkeeper Connect yet");
+    expect(ranWords({ ...c, result: "ok", resultAt: 0 })).toContain("Ran ");
+    expect(ranWords({ ...c, result: "failed", resultError: "record 4 is locked", resultAt: 0 })).toBe("Ran, but failed: record 4 is locked");
+    expect(ranWords({ ...c, allowed: false })).toBe("Didn't run");
   });
 
   it("offers only what the request asked for: one write can't become until revoked", () => {

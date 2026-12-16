@@ -1,7 +1,7 @@
 import { DISPLAY } from "./rules";
 import { ENDED, STATUS_WORDS, offered } from "./transitions";
 import type { DebateView, SavedContext } from "./board";
-import { envLabel, envMismatch, scopeLabel } from "./grants";
+import { envChanged, envLabel, envMismatch, scopeLabel, scopeMeans } from "./grants";
 import type { Check, Grant } from "./grants";
 
 export const escape = (value: string) => String(value).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -114,12 +114,15 @@ function target(g: Grant): string {
 export function requestCard(g: Grant, back: string): string {
   const mismatch = envMismatch(g);
   const scopes = g.scope === "until_revoked" ? (["once", "until_revoked"] as const) : (["once"] as const);
+  const why = g.envFrom
+    ? `<p><strong>${escape(envChanged(g.envFrom, g.environment))}.</strong> The board first saw this connection as ${escape(g.envFrom)}, and Ringkeeper Connect now says ${escape(g.environment)}. Approving accepts ${escape(g.environment)} for this connection from now on.</p>`
+    : `<p>A chat tried this and the board blocked it, because nothing approves it. It runs only if you approve it here.</p>`;
   return `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">A write is waiting for your approval</h2>
-<p>A chat tried this and the board blocked it, because nothing approves it. It runs only if you approve it here.</p>${target(g)}
+${why}${target(g)}
 <p class="muted" style="margin-bottom:.25rem">What the chat said it is for (its own words, not checked):</p><div class="turn" style="border-left:3px solid var(--line);padding-left:.75rem">${escape(g.requestText)}</div>
 ${mismatch ? `<p class="error"><strong>${escape(mismatch)}</strong></p>` : ""}
 <form method="post" action="/grants/${g.id}/approve"><input type="hidden" name="back" value="${escape(back)}">
-<p class="row">${scopes.map((sc, i) => `<label><input type="radio" name="scope" value="${sc}"${i === 0 ? " checked" : ""}> ${escape(sc === "once" ? "This one write only" : "Until I revoke it")}</label>`).join(" ")}</p>
+<div>${scopes.map((sc, i) => `<p style="margin:.25rem 0"><label><input type="radio" name="scope" value="${sc}"${i === 0 ? " checked" : ""}> ${escape(scopeMeans(sc, g))}</label></p>`).join("")}</div>
 <label>Your words, kept with the approval and quoted when a write is blocked (optional)<textarea name="note" maxlength="1000"></textarea></label>
 <p class="row"><button${mismatch ? " disabled" : ""}>Approve</button> <button class="secondary" formaction="/grants/${g.id}/decline">Decline</button></p></form></div>`;
 }
@@ -138,13 +141,23 @@ export function grantRow(g: Grant, back: string, title = ""): string {
   return `<li><span class="pill">${escape(grantState(g))}</span> <code>${escape(g.action)}</code> on ${escape(g.connectionName || g.connection)} · <strong>${escape(envLabel(g.environment))}</strong> · ${escape(g.client)}` +
     (g.state === "granted" ? ` · ${escape(scopeLabel(g.scope))} · approved ${time(g.grantedAt ?? 0)}` : ` · asked ${time(g.requestedAt)}`) +
     (title ? ` · <a href="/d/${escape(g.debateId)}">${escape(title)}</a>` : "") +
+    (g.state === "granted" && g.scope === "once" && g.requestText ? `<div class="muted">For this call only: ${escape(g.requestText)}</div>` : "") +
     (g.note ? `<div class="muted">Your words: '${escape(g.note)}'</div>` : "") +
     (active ? `<form method="post" action="/grants/${g.id}/revoke" style="margin:.25rem 0 0"><input type="hidden" name="back" value="${escape(back)}"><button class="secondary">Revoke</button></form>` : "") + `</li>`;
 }
 
+/** Whether a write the board allowed actually ran, as Ringkeeper Connect reported it. */
+export function ranWords(c: Pick<Check, "allowed" | "result" | "resultError" | "resultAt">): string {
+  if (!c.allowed) return "Didn't run";
+  if (c.result === "ok") return `Ran ${time(c.resultAt ?? 0)}`;
+  if (c.result === "failed") return `Ran, but failed: ${c.resultError || "no reason given"}`;
+  return "No report from Ringkeeper Connect yet";
+}
+
 function checkEvent(c: Check): { at: number; html: string } {
-  const head = `${c.allowed ? "Write allowed" : "Write blocked"}: ${c.action} on ${c.connection} (${c.environment})${c.grantId != null ? ` · approval #${c.grantId}` : ""}`;
-  return { at: c.createdAt, html: `<div class="card"><strong>${escape(head)}</strong> <span class="muted">· ${time(c.createdAt)} · ${escape(c.id)}</span><div class="turn muted">${escape(c.message)}</div></div>` };
+  const head = `${c.allowed ? "Write allowed" : "Write blocked"}: ${c.action} on ${c.connection} (${c.environment})${c.client ? ` for ${c.client}` : ""}${c.grantId != null ? ` · approval #${c.grantId}` : ""}`;
+  const ran = c.allowed ? ` <span class="pill">${escape(ranWords(c))}</span>` : "";
+  return { at: c.createdAt, html: `<div class="card"><strong>${escape(head)}</strong>${ran} <span class="muted">· ${time(c.createdAt)} · ${escape(c.id)}</span><div class="turn muted">${escape(c.message)}</div></div>` };
 }
 
 /** The part of a debate page that refreshes itself. */
