@@ -170,6 +170,7 @@ CREATE TABLE IF NOT EXISTS grants (
     id INTEGER PRIMARY KEY,
     user_id INTEGER NOT NULL DEFAULT 1,
     debate_id TEXT NOT NULL DEFAULT '',
+    client_id TEXT NOT NULL DEFAULT '',
     client TEXT NOT NULL DEFAULT '',
     connection TEXT NOT NULL DEFAULT '',
     connection_name TEXT NOT NULL DEFAULT '',
@@ -186,7 +187,9 @@ CREATE TABLE IF NOT EXISTS grants (
     decided_turns INTEGER,
     revoked_at REAL,
     revoked_by TEXT NOT NULL DEFAULT '',
-    used_at REAL
+    used_at REAL,
+    args_hash TEXT NOT NULL DEFAULT '',
+    env_from TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS grants_debate ON grants (debate_id, id);
 CREATE TABLE IF NOT EXISTS grant_checks (
@@ -194,15 +197,29 @@ CREATE TABLE IF NOT EXISTS grant_checks (
     user_id INTEGER NOT NULL DEFAULT 1,
     debate_id TEXT NOT NULL DEFAULT '',
     grant_id INTEGER,
+    client_id TEXT NOT NULL DEFAULT '',
     client TEXT NOT NULL,
     connection TEXT NOT NULL,
     environment TEXT NOT NULL,
     action TEXT NOT NULL,
+    args_hash TEXT NOT NULL DEFAULT '',
     allowed INTEGER NOT NULL,
     message TEXT NOT NULL,
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    result TEXT NOT NULL DEFAULT '',
+    result_error TEXT NOT NULL DEFAULT '',
+    result_at REAL
 );
 CREATE INDEX IF NOT EXISTS grant_checks_debate ON grant_checks (debate_id, created_at);
+CREATE TABLE IF NOT EXISTS connection_envs (
+    user_id INTEGER NOT NULL DEFAULT 1,
+    client_id TEXT NOT NULL,
+    connection TEXT NOT NULL,
+    environment TEXT NOT NULL,
+    first_seen_at REAL NOT NULL,
+    changed_at REAL,
+    PRIMARY KEY (user_id, client_id, connection)
+);
 CREATE TABLE IF NOT EXISTS check_keys (
     user_id INTEGER PRIMARY KEY,
     key_hash TEXT NOT NULL UNIQUE,
@@ -258,6 +275,24 @@ def _add_v4(conn: sqlite3.Connection, now: float) -> None:
     conn.execute("""UPDATE debates SET status = 'waiting_limit'
                     WHERE status IN ('open', 'running', 'finalizing') AND limit_waits > 0 AND next_run_at > ?
                     AND wait_reason LIKE '%usage limit%'""", (now,))
+
+
+_GRANT_COLUMNS = {
+    "grants": [("client_id", "TEXT NOT NULL DEFAULT ''"), ("args_hash", "TEXT NOT NULL DEFAULT ''"),
+               ("env_from", "TEXT NOT NULL DEFAULT ''")],
+    "grant_checks": [("client_id", "TEXT NOT NULL DEFAULT ''"), ("args_hash", "TEXT NOT NULL DEFAULT ''"),
+                     ("result", "TEXT NOT NULL DEFAULT ''"), ("result_error", "TEXT NOT NULL DEFAULT ''"),
+                     ("result_at", "REAL")],
+}
+
+
+def _add_grant_columns(conn: sqlite3.Connection) -> None:
+    """Columns a board file from an earlier copy of version 5 (a test build) doesn't have yet."""
+    for table, cols in _GRANT_COLUMNS.items():
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for name, kind in cols:
+            if name not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
 
 
 def _add_v5(conn: sqlite3.Connection) -> None:
@@ -364,6 +399,7 @@ class Store:
             if "kind" not in cols:  # files from schema version 1
                 conn.execute("ALTER TABLE documents ADD COLUMN kind TEXT NOT NULL DEFAULT 'document'")
             _add_users(conn)
+            _add_grant_columns(conn)
             _add_v4(conn, clock())
             if version is not None and version < 5:
                 _add_v5(conn)
@@ -694,13 +730,14 @@ class Store:
 
     @staticmethod
     def _grant(r: sqlite3.Row) -> Grant:
-        return Grant(id=r["id"], debate_id=r["debate_id"], client=r["client"], connection=r["connection"],
+        return Grant(id=r["id"], debate_id=r["debate_id"], client_id=r["client_id"], client=r["client"],
+                     connection=r["connection"],
                      connection_name=r["connection_name"], environment=r["environment"], action=r["action"],
                      scope="until_revoked" if r["scope"] == "until_revoked" else "once", state=r["state"],
                      source=r["source"], request_text=r["request_text"], requested_at=r["requested_at"],
                      granted_at=r["granted_at"], granted_by=r["granted_by"], note=r["note"],
                      decided_turns=r["decided_turns"], revoked_at=r["revoked_at"], revoked_by=r["revoked_by"],
-                     used_at=r["used_at"])
+                     used_at=r["used_at"], args_hash=r["args_hash"], env_from=r["env_from"])
 
     def add_grant(self, c: sqlite3.Connection | None = None, **f) -> int:
         f.setdefault("requested_at", self.clock())
@@ -750,9 +787,38 @@ class Store:
 
     def add_check(self, check: Check, c: sqlite3.Connection | None = None) -> None:
         with self._use(c) as c:
-            c.execute("INSERT INTO grant_checks VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                      (check.id, self.owner_id, check.debate_id, check.grant_id, check.client, check.connection,
-                       check.environment, check.action, int(check.allowed), check.message, check.created_at))
+            c.execute("""INSERT INTO grant_checks (id, user_id, debate_id, grant_id, client_id, client, connection,
+                         environment, action, args_hash, allowed, message, created_at)
+                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                      (check.id, self.owner_id, check.debate_id, check.grant_id, check.client_id, check.client,
+                       check.connection, check.environment, check.action, check.args_hash, int(check.allowed),
+                       check.message, check.created_at))
+
+    def check_row(self, check_id: str, c: sqlite3.Connection | None = None) -> sqlite3.Row | None:
+        where, args = self._mine()
+        with self._use(c) as c:
+            return c.execute("SELECT allowed, result FROM grant_checks WHERE id = ?" + where,
+                             (check_id, *args)).fetchone()
+
+    def set_check_result(self, check_id: str, result: str, error: str, c: sqlite3.Connection | None = None) -> None:
+        with self._use(c) as c:
+            c.execute("UPDATE grant_checks SET result = ?, result_error = ?, result_at = ? WHERE id = ?",
+                      (result, error, self.clock(), check_id))
+
+    def connection_env(self, client_id: str, connection: str, c: sqlite3.Connection | None = None) -> str | None:
+        """The environment the board first saw for one of Connect's connections (moved only by an approval)."""
+        with self._use(c) as c:
+            row = c.execute("SELECT environment FROM connection_envs WHERE user_id = ? AND client_id = ? AND "
+                            "connection = ?", (self.owner_id, client_id, connection)).fetchone()
+        return row["environment"] if row else None
+
+    def pin_connection_env(self, client_id: str, connection: str, env: str, now: float,
+                           c: sqlite3.Connection | None = None) -> None:
+        with self._use(c) as c:
+            c.execute("""INSERT INTO connection_envs (user_id, client_id, connection, environment, first_seen_at)
+                         VALUES (?,?,?,?,?) ON CONFLICT (user_id, client_id, connection)
+                         DO UPDATE SET environment = excluded.environment, changed_at = excluded.first_seen_at""",
+                      (self.owner_id, client_id, connection, env, now))
 
     def checks(self, debate_id: str | None = None, limit: int = 200) -> list[Check]:
         """One debate's checks, oldest first, or this user's latest checks, newest first."""
@@ -764,9 +830,11 @@ class Store:
             else:
                 rows = c.execute("SELECT * FROM grant_checks WHERE 1" + where +
                                  " ORDER BY created_at DESC, rowid DESC LIMIT ?", (*args, limit)).fetchall()
-        return [Check(id=r["id"], debate_id=r["debate_id"], grant_id=r["grant_id"], client=r["client"],
-                      connection=r["connection"], environment=r["environment"], action=r["action"],
-                      allowed=bool(r["allowed"]), message=r["message"], created_at=r["created_at"]) for r in rows]
+        return [Check(id=r["id"], debate_id=r["debate_id"], grant_id=r["grant_id"], client_id=r["client_id"],
+                      client=r["client"], connection=r["connection"], environment=r["environment"],
+                      action=r["action"], args_hash=r["args_hash"], allowed=bool(r["allowed"]), message=r["message"],
+                      created_at=r["created_at"], result=r["result"], result_error=r["result_error"],
+                      result_at=r["result_at"]) for r in rows]
 
     def set_check_key(self, key_hash: str) -> None:
         with self._conn() as c:

@@ -207,9 +207,10 @@ def test_connects_check_is_blocked_approved_and_revoked_over_http(board):
     assert c.get(f"{base}/approvals").headers["location"] == "/login?next=/approvals"
     c.post(f"{base}/login", data={"password": PASSWORD})
     key = re.search(r"rkb_[0-9a-f]{48}", c.post(f"{base}/approvals/key").text).group(0)
-    staging = {"client": "Harbor Bakery", "connection": {"id": "orders-staging", "name": "Orders (staging)",
-               "env": "staging"}, "action": "update_records", "purpose": "Mark the test orders shipped, only in staging",
-               "scope": "until_revoked"}
+    staging = {"client": {"id": "client-7f3a9c", "name": "Harbor Bakery"},
+               "connection": {"id": "orders-staging", "name": "Orders (staging)", "env": "staging"},
+               "action": "update_records", "args_hash": "a" * 64,
+               "purpose": "Mark the test orders shipped, only in staging", "scope": "until_revoked"}
     prod = {**staging, "connection": {"id": "orders-prod", "name": "Orders (production)", "env": "production"}}
 
     def check(body, k=key):
@@ -226,7 +227,19 @@ def test_connects_check_is_blocked_approved_and_revoked_over_http(board):
     r = c.post(f"{base}/grants/{gid}/approve", data={"scope": "until_revoked", "note": "yes, but only in staging",
                                                        "back": "/approvals"})
     assert r.status_code == 303 and r.headers["location"] == "/approvals"
-    assert check(staging).json()["allowed"]
+    ran = check(staging).json()
+    assert ran["allowed"]
+
+    def report(check_id, body, k=key):
+        return httpx2.post(f"{base}/grants/checks/{check_id}/result", json=body,
+                           headers={"Authorization": f"Bearer {k}"}, timeout=10)
+
+    assert report(ran["check_id"], {"ran": "ok"}, "rkb_" + "0" * 48).status_code == 401
+    assert report(first["check_id"], {"ran": "ok"}).status_code == 409
+    assert report("chk_nothing", {"ran": "ok"}).status_code == 404
+    assert report(ran["check_id"], {"ran": "maybe"}).status_code == 400
+    assert report(ran["check_id"], {"ran": "ok"}).json() == {"recorded": True}
+    assert report(ran["check_id"], {"ran": "failed"}).status_code == 409
     blocked = check(prod).json()
     assert not blocked["allowed"] and "Blocked: production isn't covered" in blocked["message"]
     assert "'yes, but only in staging'" in blocked["message"]

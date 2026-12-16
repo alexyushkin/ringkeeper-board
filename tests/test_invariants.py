@@ -5,13 +5,15 @@ After every scenario, on top of its own checks:
 - each finished result reached each seat at most once, and only seats of its own debate;
 - the "done" notification went out at most once per debate;
 - no status change ever went straight from paused, waiting or stopped to done (or out of stopped);
-- no write was allowed without a grant that was live at the check and matches its client, connection,
-  environment and action; a once-only grant allowed one write; every block quotes each approval and revocation.
+- no write was allowed without a grant that was live at the check and matches its client id, connection id,
+  environment and action (and, once-only, the arguments); a once-only grant allowed one write; a connection only
+  wrote in the environment the board had accepted for it; every block quotes each approval and revocation.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import random
 import re
@@ -34,8 +36,19 @@ from conftest import FAKE, GOOD_BRIEF, Clock
 ROOT = Path(__file__).resolve().parent.parent
 SHARED = json.loads((ROOT / "shared" / "scenarios.json").read_text(encoding="utf-8"))
 TEXTS = SHARED["texts"]
-CLIENT = SHARED.get("client", "")
+CLIENT = SHARED.get("client", {"id": "", "name": ""})
 CONNECTIONS = SHARED.get("connections", {})
+
+
+def canonical(v) -> str:
+    """Canonical JSON (keys sorted, no spaces), as Ringkeeper Connect hashes a call's arguments."""
+    return json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def args_hash(args) -> str:
+    return hashlib.sha256(canonical(args or {}).encode()).hexdigest()
+
+
 CASES = [(sc, run) for sc in SHARED["scenarios"] if "python" in sc["boards"] for run in range(sc.get("repeat", 1))]
 
 NEVER = transitions.never_pairs()
@@ -214,8 +227,19 @@ class Board:
             if step.get("env"):
                 connection["env"] = step["env"]
             answer, _ = approvals.check_write(store, s.public_url, {
-                "client": CLIENT, "connection": connection, "action": step["action"], "purpose": step.get("purpose"),
-                "scope": step.get("scope"), "debate_id": self.debates.get(step.get("debate", ""), "")})
+                "client": step.get("client", CLIENT), "connection": connection, "action": step["action"],
+                "args_hash": args_hash(step.get("args")), "arguments_summary": canonical(step.get("args") or {}),
+                "purpose": step.get("purpose"), "scope": step.get("scope"),
+                "debate_id": self.debates.get(step.get("debate", ""), "")})
+            if step.get("no_grant"):
+                assert (answer["allowed"], answer["grant_id"]) == (False, None), (step, answer)
+            # After a write that ran, Connect reports how it went; a blocked one has nothing to report.
+            if answer["allowed"]:
+                got = approvals.report_result(store, answer["check_id"], "failed" if step.get("fails") else "ok",
+                                              step.get("fails", ""))
+                assert got == "recorded", got
+            else:
+                assert approvals.report_result(store, answer["check_id"], "ok", "") == "not_allowed"
             return answer["message"]
         if "approve_write" in step or "decline_write" in step:
             g = self.pending_write(self.debates.get(step.get("approve_write") or step.get("decline_write"), ""), step)
@@ -328,6 +352,8 @@ class Board:
             assert len(live_) == want["grants_live"], (want, writes)
         if "writes_ran" in want:
             assert sum(x.allowed for x in self.store.checks(debate_id)) == want["writes_ran"], want
+        for result, n in want.get("results", {}).items():
+            assert sum(x.result == result for x in self.store.checks(debate_id)) == n, (want, result)
         if "relay_refused" in want or "relay_forwarded" in want:
             calls = self.store.tool_calls(debate_id)
             assert sum(not x.allowed for x in calls) == want.get("relay_refused", 0), (want, calls)
@@ -368,21 +394,39 @@ class Board:
 def check_grants(grants, checks) -> None:
     by_id = {g.id: g for g in grants}
     uses: dict[int, int] = {}
-    for x in checks:
+    # The environment the board first saw for each connection, moved only by approving a write blocked for the
+    # change.
+    events = sorted([(x.created_at, 1, x) for x in checks]
+                    + [(g.granted_at, 0, g) for g in grants if g.state == "granted" and g.env_from],
+                    key=lambda e: (e[0], e[1]))
+    pins: dict[tuple[str, str], str] = {}
+    for _, kind, item in events:
+        if kind == 0:
+            pins[(item.client_id, item.connection)] = item.environment
+            continue
+        x = item
+        key = (x.client_id, x.connection)
+        pins.setdefault(key, x.environment)
         if x.allowed:
-            # No write ever runs without a live grant that matches client, connection, environment and action.
+            # No write ever runs without a live grant that matches client id, connection id, environment and
+            # action, and for a once-only grant the arguments too; nor in another environment than the
+            # connection's pinned one.
             g = by_id.get(x.grant_id)
             assert g is not None, x
-            assert (g.state, g.client.lower(), g.connection, g.environment, g.action) == \
-                ("granted", x.client.lower(), x.connection, x.environment, x.action), (x, g)
+            assert (g.state, g.client_id, g.connection, g.environment, g.action) == \
+                ("granted", x.client_id, x.connection, x.environment, x.action), (x, g)
+            if g.scope == "once":
+                assert g.args_hash == x.args_hash, f"{x} ran with other arguments than were approved"
+            assert x.environment == pins[key], f"{x} ran in an environment the board hadn't accepted"
             assert g.granted_at <= x.created_at, f"{x} ran before it was approved"
             assert g.revoked_at is None or x.created_at < g.revoked_at, f"{x} ran after the revocation"
             if g.scope == "once":
                 uses[g.id] = uses.get(g.id, 0) + 1
         else:
+            assert x.grant_id is None, x
             # Every block quotes each approval of that action for the client, and its revocation.
             for g in grants:
-                if (g.state == "granted" and g.client.lower() == x.client.lower() and g.action == x.action
+                if (g.state == "granted" and g.client_id == x.client_id and g.action == x.action
                         and (g.granted_at or float("inf")) < x.created_at):
                     assert f"Approved {stamp(g.granted_at)}" in x.message, (x, g)
                     if g.revoked_at is not None and g.revoked_at < x.created_at:

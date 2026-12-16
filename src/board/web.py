@@ -9,7 +9,7 @@ from datetime import datetime
 
 import markdown as md
 
-from board.grants import env_label, env_mismatch, scope_label, stamp
+from board.grants import env_changed, env_label, env_mismatch, scope_label, scope_means, stamp
 from board.transcript import STATUS_WORDS, summary_line
 
 STYLE = """
@@ -153,16 +153,22 @@ def request_card(g, back: str) -> str:
     e = html.escape
     mismatch = env_mismatch(g)
     scopes = ("once", "until_revoked") if g.scope == "until_revoked" else ("once",)
-    radios = " ".join(f'<label><input type="radio" name="scope" value="{sc}"{" checked" if i == 0 else ""}> '
-                      f'{"This one write only" if sc == "once" else "Until I revoke it"}</label>'
-                      for i, sc in enumerate(scopes))
+    radios = "".join(f'<p style="margin:.25rem 0"><label><input type="radio" name="scope" value="{sc}"'
+                     f'{" checked" if i == 0 else ""}> {e(scope_means(sc, g))}</label></p>'
+                     for i, sc in enumerate(scopes))
     warn = f'<p class="error"><strong>{e(mismatch)}</strong></p>' if mismatch else ""
+    if g.env_from:
+        why = (f"<p><strong>{e(env_changed(g.env_from, g.environment))}.</strong> The board first saw this connection "
+               f"as {e(g.env_from)}, and Ringkeeper Connect now says {e(g.environment)}. Approving accepts "
+               f"{e(g.environment)} for this connection from now on.</p>")
+    else:
+        why = "<p>A chat tried this and the board blocked it, because nothing approves it. It runs only if you approve it here.</p>"
     return f"""<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">A write is waiting for your approval</h2>
-<p>A chat tried this and the board blocked it, because nothing approves it. It runs only if you approve it here.</p>{_target(g)}
+{why}{_target(g)}
 <p class="muted" style="margin-bottom:.25rem">What the chat said it is for (its own words, not checked):</p>
 <div style="white-space:pre-wrap;border-left:3px solid var(--line);padding-left:.75rem">{e(g.request_text)}</div>{warn}
 <form method="post" action="/grants/{g.id}/approve"><input type="hidden" name="back" value="{e(back)}">
-<p class="row">{radios}</p>
+<div>{radios}</div>
 <label>Your words, kept with the approval and quoted when a write is blocked (optional)<textarea name="note" maxlength="1000"></textarea></label>
 <div class="row"><button{" disabled" if mismatch else ""}>Approve</button>
 <button class="secondary" formaction="/grants/{g.id}/decline">Decline</button></div></form></div>"""
@@ -191,6 +197,8 @@ def grant_row(g, back: str, title: str = "") -> str:
            f'{e(g.client)}{e(when)}')
     if title:
         out += f' · <a href="/d/{e(g.debate_id)}">{e(title)}</a>'
+    if g.state == "granted" and g.scope == "once" and g.request_text:
+        out += f'<div class="muted">For this call only: {e(g.request_text)}</div>'
     if g.note:
         out += f'<div class="muted">Your words: \'{e(g.note)}\'</div>'
     if active:
@@ -199,11 +207,24 @@ def grant_row(g, back: str, title: str = "") -> str:
     return out + "</li>"
 
 
+def ran_words(x) -> str:
+    """Whether a write the board allowed actually ran, as Ringkeeper Connect reported it."""
+    if not x.allowed:
+        return "Didn't run"
+    if x.result == "ok":
+        return f"Ran {stamp(x.result_at or 0)}"
+    if x.result == "failed":
+        return f"Ran, but failed: {x.result_error or 'no reason given'}"
+    return "No report from Ringkeeper Connect yet"
+
+
 def _check_card(x) -> str:
     e = html.escape
     head = (f"{'Write allowed' if x.allowed else 'Write blocked'}: {x.action} on {x.connection} ({x.environment})"
+            + (f" for {x.client}" if x.client else "")
             + (f" · approval #{x.grant_id}" if x.grant_id is not None else ""))
-    return (f'<div class="card"><strong>{e(head)}</strong> <span class="muted">· {e(stamp(x.created_at))} · '
+    ran = f' <span class="pill">{e(ran_words(x))}</span>' if x.allowed else ""
+    return (f'<div class="card"><strong>{e(head)}</strong>{ran} <span class="muted">· {e(stamp(x.created_at))} · '
             f'{e(x.id)}</span><div class="muted" style="white-space:pre-wrap">{e(x.message)}</div></div>')
 
 

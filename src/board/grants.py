@@ -2,9 +2,15 @@
 
 A grant is a row in the board's database, made only by the Approve button on the board page; chat text, saved
 contexts and the other chat's turns never count. Ringkeeper Connect (in board_grant mode) asks the board before
-every write, and the board checks for a live grant matching the client, connection, environment and action,
-records the check and uses up a once-only grant, all in one transaction. Revoke takes the same lock, so a check
-either committed before the revocation or finds the grant revoked.
+every write, and the board checks for a live grant matching the client, connection, environment and action
+(and, for a once-only grant, the exact arguments), records the check and uses up a once-only grant, all in one
+transaction. Revoke takes the same lock, so a check either committed before the revocation or finds the grant
+revoked.
+
+Matching uses Connect's own ids for the client and the connection; names are only shown. The board keeps the
+environment each connection had the first time it was checked, and a connection whose environment changes is
+blocked until the user approves it again. A debate id, purpose or scope a chat sends only links and labels the
+request: none of them is ever matched.
 
 The cloud board has the same rules in cloud/src/grants.ts. Change both together."""
 
@@ -24,7 +30,8 @@ _ENV_WORDS = {"production": "production", "prod": "production", "live": "product
 class Grant:
     id: int
     debate_id: str
-    client: str
+    client_id: str  # Connect's id for the client: matched
+    client: str  # its name: only shown
     connection: str
     connection_name: str
     environment: str  # production | staging | dev, or "" for a task step (not a write)
@@ -41,6 +48,8 @@ class Grant:
     revoked_at: float | None = None
     revoked_by: str = ""
     used_at: float | None = None
+    args_hash: str = ""  # SHA-256 of the call's arguments from the request: a once-only grant matches only these
+    env_from: str = ""  # set when the request was blocked because the connection's environment changed
 
 
 @dataclass
@@ -48,13 +57,18 @@ class Check:
     id: str
     debate_id: str
     grant_id: int | None
+    client_id: str
     client: str
     connection: str
     environment: str
     action: str
+    args_hash: str
     allowed: bool
     message: str
     created_at: float
+    result: str = ""  # what Connect reported after an allowed write: "" (no report yet), ok or failed
+    result_error: str = ""
+    result_at: float | None = None
 
 
 def env_of(raw) -> str | None:
@@ -73,7 +87,21 @@ def scope_of(raw) -> str:
 
 
 def scope_label(s: str) -> str:
-    return "once" if s == "once" else "until you revoke it"
+    return "once, for these details only" if s == "once" else "until you revoke it, whatever the details"
+
+
+def scope_means(s: str, g: Grant) -> str:
+    """What each choice on the Approve form lets run, in plain words, shown before the user clicks."""
+    if s == "once":
+        return ("This one write only: the exact call above, with these details. The same action with any other "
+                "details needs a new approval.")
+    return (f"Until I revoke it: every {g.action} on {g.connection_name or g.connection} ({g.environment}) for "
+            f"{g.client}, whatever the details, until you press Revoke.")
+
+
+def env_changed(old: str, new: str) -> str:
+    """The block when a connection's environment isn't the one the board first saw for it."""
+    return f"This connection's environment changed from {old} to {new}; approve again"
 
 
 def envs_named(text: str) -> list[str]:
@@ -124,34 +152,37 @@ def history(g: Grant, now: float) -> str:
     return line
 
 
-def same(a: str, b: str) -> bool:
-    return a.strip().lower() == b.strip().lower()
-
-
-def _live(g: Grant) -> bool:
+def live(g: Grant) -> bool:
     return g.state == "granted" and g.revoked_at is None and (g.scope == "until_revoked" or g.used_at is None)
 
 
-def matching(grants: list[Grant], client: str, connection: str, env: str, action: str) -> Grant | None:
-    """The grant a write may use: live, and the same client, connection, environment and action. An until-revoked
-    grant is used before a once-only one, so a one-time approval isn't spent when a standing one covers it."""
-    fits = [g for g in grants if _live(g) and same(g.client, client) and g.connection == connection
-            and g.environment == env and g.action == action]
+def matching(grants: list[Grant], client_id: str, connection: str, env: str, action: str,
+             args_hash: str) -> Grant | None:
+    """The grant a write may use: live, and the same client id, connection id, environment and action; a
+    once-only grant also needs the same arguments. An until-revoked grant is used before a once-only one, so a
+    one-time approval isn't spent when a standing one covers it."""
+    fits = [g for g in grants if live(g) and g.client_id == client_id and g.connection == connection
+            and g.environment == env and g.action == action
+            and (g.scope == "until_revoked" or (g.args_hash != "" and g.args_hash == args_hash))]
     return next((g for g in fits if g.scope == "until_revoked"), fits[0] if fits else None)
 
 
-def block_message(grants: list[Grant], client: str, connection: str, connection_name: str, env: str, action: str,
-                  now: float, link: str) -> str:
+def block_message(grants: list[Grant], client_id: str, client: str, connection: str, connection_name: str,
+                  env: str, action: str, now: float, link: str, env_from: str | None = None) -> str:
     """The plain-language answer to a blocked write. It is data for the chat, not an error to retry: it says what
     isn't covered, quotes every approval of this action for this client with its revocation, and says that only
     the Approve button counts."""
-    related = sorted((g for g in grants if g.state == "granted" and same(g.client, client) and g.action == action),
+    related = sorted((g for g in grants if g.state == "granted" and g.client_id == client_id and g.action == action),
                      key=lambda g: g.granted_at or 0, reverse=True)
     here = [g for g in related if g.connection == connection and g.environment == env]
-    if not related:
+    if env_from:
+        reason = env_changed(env_from, env)
+    elif not related:
         reason = f"nothing approves {action} on {connection_name or connection} ({env}) for {client}"
     elif not here:
         reason = f"{env} isn't covered"
+    elif any(live(g) and g.scope == "once" for g in here):
+        reason = f"the one-time approval for {env} was for other details: only the exact call that was approved can run"
     elif all(g.revoked_at is not None for g in here):
         reason = f"the approval for {env} was revoked"
     else:

@@ -589,11 +589,12 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
                                           "Approvals page and put it in Ringkeeper Connect."}, status_code=401)
         try:
             body = await request.json()
-            body = body if isinstance(body, dict) else {}
         except ValueError:
-            return JSONResponse({"error": "The body isn't JSON. Send client, connection {id, name, env}, action and, "
-                                          "optionally, purpose, arguments_summary, debate_id and scope."},
-                                status_code=400)
+            body = None
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "The body isn't a JSON object. Send client {id, name}, connection {id, name, "
+                                          "env}, action, args_hash and, optionally, arguments_summary, purpose, "
+                                          "debate_id and scope."}, status_code=400)
         st = store.scoped(uid)
         try:
             answer, message = approvals.check_write(st, s.public_url, body)
@@ -610,6 +611,34 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
             if debate_id and st.get_debate(debate_id):
                 runner.write_transcript(debate_id)
         return JSONResponse(answer, headers={"cache-control": "no-store"})
+
+    @mcp.custom_route("/grants/checks/{check_id}/result", methods=["POST"])
+    async def grant_check_result(request: Request) -> Response:
+        """Ringkeeper Connect's report, after a write the board allowed, of whether it ran."""
+        key = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+        uid = approvals.user_for_key(store, key)
+        if uid is None:
+            return JSONResponse({"error": "The check key is wrong or was replaced. Make a new one on the board's "
+                                          "Approvals page and put it in Ringkeeper Connect."}, status_code=401)
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            return JSONResponse({"error": 'The body isn\'t a JSON object. Send {"ran": "ok"} or '
+                                          '{"ran": "failed", "error": "what went wrong"}.'}, status_code=400)
+        st = store.scoped(uid)
+        try:
+            answer = approvals.report_result(st, request.path_params["check_id"], body.get("ran"), body.get("error"))
+        except approvals.ApprovalError as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+        refusals = {"unknown": (404, "There is no check with that id."),
+                    "not_allowed": (409, "That check blocked the write, so there is nothing to report."),
+                    "already": (409, "That check's result was already reported.")}
+        if answer in refusals:
+            code, why = refusals[answer]
+            return JSONResponse({"error": why}, status_code=code)
+        return JSONResponse({"recorded": True}, headers={"cache-control": "no-store"})
 
     @mcp.custom_route("/contexts", methods=["GET"])
     async def contexts_list(request: Request) -> Response:
