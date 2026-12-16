@@ -165,9 +165,10 @@ Production deploys of the cloud board (`ringkeeper-board` on Cloudflare), newest
 ### 2026-12-16: approval grants (PRs 5 and 6), board version 2 to 3
 
 - **Live before:** Worker version `e700434e-ef6a-4e39-8a12-6330f13b0468`, deployed 2026-12-13 13:48 UTC, board version 2.
-- **Deployed:** `main` at `078a132` (with this entry, the next commit), at 2026-12-16T10:10:30Z, as Worker version DEPLOY_VERSION.
+- **Deployed:** `main` at `078a132` (with this entry, the next commit), at 2026-12-16T10:10:30Z, as Worker version `e2cea49c-4f80-44fc-9983-12672da501b4`.
 - **Backup:** the board's storage is one SQLite-backed Durable Object (`Board`, name `main`), which Cloudflare can restore to any point in the last 30 days (point-in-time recovery). On its first start the new code also copies the debates, turns, seats, comments, documents and saved contexts to `backup_v2_*` tables in the same storage, counts what it found, and logs it as `board_migrated` (also kept in the board's meta as `migration_v3`).
-- **Counts on first start:** COUNTS
+- **Counts on first start** (from `board_migrated`, 2 ms of CPU): before, 1 debate, 4 turns, 0 saved contexts, 0 task sessions with an old approval, 0 waiting for approval; after, 0 grant rows from task steps (nothing to move) and 0 sessions left with the old approval fields. The copy is in `backup_v2_*`.
+- **Checks after the deploy:** the smoke suite's checks without sign-in all passed; a check and an outcome report with a made-up key were refused (401). For a few seconds after the deploy the old version still answered some requests.
 - **Roll back the code:** `npx wrangler rollback e700434e-ef6a-4e39-8a12-6330f13b0468` (in `cloud/`). The old code can't read the migrated approvals, so also restore the data:
 - **Restore the data** to just before the deploy:
   1. On a branch from `4bba954` (the code of `e700434e`), add a one-off method to the `Board` Durable Object, reachable only signed in to the board, that runs `const b = await this.ctx.storage.getBookmarkForTime(Date.parse("2026-12-16T10:10:30Z") - 60_000); const undo = await this.ctx.storage.onNextSessionRestoreBookmark(b); this.ctx.abort();`, and logs `undo`.
