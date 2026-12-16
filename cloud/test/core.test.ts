@@ -353,13 +353,34 @@ describe("Ringkeeper Connect's check key", () => {
     expect(await core.checkKeyMatches(second.slice(0, -1))).toBe(false);
   });
 
-  it("refuses a check with an environment it doesn't know, so Connect blocks the write", () => {
-    expect(() => core.checkWrite({ client: "Harbor Bakery", connection: { id: "c1", env: "qa" }, action: "update_records" })).toThrow("production, staging or dev");
-    expect(() => core.checkWrite({ client: "", connection: { id: "c1" }, action: "update_records" })).toThrow("client");
+  const HARBOR = { id: "client-7f3a9c", name: "Harbor Bakery" };
+  const HASH = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+  it("refuses a check with an environment it doesn't know, no client id or no argument hash, so Connect blocks the write", () => {
+    expect(() => core.checkWrite({ client: HARBOR, connection: { id: "c1", env: "qa" }, action: "update_records", args_hash: HASH })).toThrow("production, staging or dev");
+    expect(() => core.checkWrite({ client: { id: "" }, connection: { id: "c1" }, action: "update_records", args_hash: HASH })).toThrow("client.id");
+    expect(() => core.checkWrite({ client: "Harbor Bakery" as never, connection: { id: "c1" }, action: "update_records", args_hash: HASH })).toThrow("client.id");
+    expect(() => core.checkWrite({ client: HARBOR, connection: { id: "c1" }, action: "update_records", args_hash: "abc" })).toThrow("args_hash");
+    expect(core.allChecks()).toEqual([]);
+  });
+
+  it("takes one outcome report for an allowed write, and none for a blocked one", () => {
+    const blocked = core.checkWrite({ client: HARBOR, connection: { id: "c1", name: "Orders" }, action: "update_records", args_hash: HASH, scope: "until_revoked" });
+    const g = core.grantsView().grants[0];
+    core.decideWrite(g.id, true, "until_revoked", "");
+    const allowed = core.checkWrite({ client: HARBOR, connection: { id: "c1", name: "Orders" }, action: "update_records", args_hash: HASH });
+    expect(allowed.allowed).toBe(true);
+    expect(core.reportResult(blocked.check_id, "ok", "")).toBe("not_allowed");
+    expect(core.reportResult("chk_nothing", "ok", "")).toBe("unknown");
+    expect(() => core.reportResult(allowed.check_id, "done", "")).toThrow('"ok" or "failed"');
+    expect(core.reportResult(allowed.check_id, "failed", "Orders said\nrecord 4 is locked")).toBe("recorded");
+    expect(core.reportResult(allowed.check_id, "ok", "")).toBe("already");
+    const c = core.allChecks().find((x) => x.id === allowed.check_id)!;
+    expect([c.result, c.resultError]).toEqual(["failed", "Orders said record 4 is locked"]);
   });
 
   it("puts a blocked write without a session on the Approvals page and tells the phone", () => {
-    const answer = core.checkWrite({ client: "Harbor Bakery", connection: { id: "c1", name: "Orders" }, action: "update_records", purpose: "Fix order 7" });
+    const answer = core.checkWrite({ client: HARBOR, connection: { id: "c1", name: "Orders" }, action: "update_records", args_hash: HASH, purpose: "Fix order 7" });
     expect(answer.allowed).toBe(false);
     expect(answer.message).toContain("https://board.example.test/approvals");
     expect(core.grantsView().grants.map((g) => [g.state, g.environment])).toEqual([["pending", "production"]]);

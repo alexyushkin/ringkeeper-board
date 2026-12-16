@@ -1,9 +1,14 @@
 // Approval grants: the only thing that lets a write to a client's system run. A grant is a row in the board's
 // database, made only by the Approve button on the board page; chat text, saved contexts and the other chat's
 // turns never count. Ringkeeper Connect (in board_grant mode) asks the board before every write, and the board
-// checks for a live grant matching the client, connection, environment and action, records the check and uses
-// up a once-only grant, all in one transaction. Revoke takes the same lock, so a check either committed before
-// the revocation or finds the grant revoked.
+// checks for a live grant matching the client, connection, environment and action (and, for a once-only grant,
+// the exact arguments), records the check and uses up a once-only grant, all in one transaction. Revoke takes the
+// same lock, so a check either committed before the revocation or finds the grant revoked.
+//
+// Matching uses Connect's own ids for the client and the connection; names are only shown. The board keeps the
+// environment each connection had the first time it was checked, and a connection whose environment changes is
+// blocked until the user approves it again. A debate id, purpose or scope a chat sends only links and labels the
+// request: none of them is ever matched.
 //
 // The Python board has the same rules in src/board/grants.py. Change both together.
 
@@ -13,7 +18,8 @@ export type Scope = "once" | "until_revoked";
 export type GrantState = "pending" | "granted" | "declined";
 
 export type Grant = {
-  id: number; debateId: string; client: string; connection: string; connectionName: string; environment: Env | "";
+  /** clientId is Connect's id for the client (matched); client is its name (only shown). */
+  id: number; debateId: string; clientId: string; client: string; connection: string; connectionName: string; environment: Env | "";
   /** The tool name, or for a task step (not a write) the step as the chat wrote it. */
   action: string; scope: Scope; state: GrantState;
   /** turn:<id> for a task step the lead accepted, check:<id> for a write the board blocked. */
@@ -25,18 +31,25 @@ export type Grant = {
   /** Task steps: how many turns there were when the user decided. */
   decidedTurns: number | null;
   revokedAt: number | null; revokedBy: string; usedAt: number | null;
+  /** The SHA-256 of the call's arguments from the request: a once-only grant matches only these. */
+  argsHash: string;
+  /** Set when the request was blocked because the connection's environment changed: the environment it had. */
+  envFrom: Env | "";
 };
 
 export type Check = {
-  id: string; debateId: string; grantId: number | null; client: string; connection: string; environment: Env;
-  action: string; allowed: boolean; message: string; createdAt: number;
+  id: string; debateId: string; grantId: number | null; clientId: string; client: string; connection: string; environment: Env;
+  action: string; argsHash: string; allowed: boolean; message: string; createdAt: number;
+  /** What Connect reported after an allowed write: "" for no report yet. */
+  result: "" | "ok" | "failed"; resultError: string; resultAt: number | null;
 };
 
-/** What Ringkeeper Connect sends before a write. The environment is the connection's own setting, never the
- * model's words; a connection with none set counts as production. */
+/** What Ringkeeper Connect sends before a write. The ids are Connect's own; the environment is the connection's
+ * own setting, never the model's words, and a connection with none set counts as production. purpose, debate_id
+ * and scope come from the chat: they only label and link the request. */
 export type CheckRequest = {
-  client: string; connection: { id: string; name?: string; env?: string | null }; action: string;
-  arguments_summary?: string; purpose?: string; debate_id?: string; scope?: string;
+  client: { id: string; name?: string }; connection: { id: string; name?: string; env?: string | null }; action: string;
+  args_hash: string; arguments_summary?: string; purpose?: string; debate_id?: string; scope?: string;
 };
 
 const ENV_WORDS: Record<string, Env> = {
@@ -55,7 +68,17 @@ export const envLabel = (e: string) => (e === "dev" ? "dev (development)" : e ||
 
 export const scopeOf = (raw: unknown): Scope => (String(raw ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_") === "until_revoked" ? "until_revoked" : "once");
 
-export const scopeLabel = (s: Scope) => (s === "once" ? "once" : "until you revoke it");
+export const scopeLabel = (s: Scope) => (s === "once" ? "once, for these details only" : "until you revoke it, whatever the details");
+
+/** What each choice on the Approve form lets run, in plain words, shown before the user clicks. */
+export function scopeMeans(s: Scope, g: Pick<Grant, "action" | "connection" | "connectionName" | "environment" | "client">): string {
+  return s === "once"
+    ? "This one write only: the exact call above, with these details. The same action with any other details needs a new approval."
+    : `Until I revoke it: every ${g.action} on ${g.connectionName || g.connection} (${g.environment}) for ${g.client}, whatever the details, until you press Revoke.`;
+}
+
+/** The block when a connection's environment isn't the one the board first saw for it. */
+export const envChanged = (from: string, to: string) => `This connection's environment changed from ${from} to ${to}; approve again`;
 
 /** The environments a request's own words name ("only in staging", "on prod"). */
 export function envsNamed(text: string): Env[] {
@@ -97,28 +120,32 @@ export function history(g: Grant, now: number): string {
   return line;
 }
 
-const live = (g: Grant) => g.state === "granted" && g.revokedAt == null && (g.scope === "until_revoked" || g.usedAt == null);
+export const live = (g: Grant) => g.state === "granted" && g.revokedAt == null && (g.scope === "until_revoked" || g.usedAt == null);
 
-/** The grant a write may use: live, and the same client, connection, environment and action. An until-revoked
- * grant is used before a once-only one, so a one-time approval isn't spent when a standing one covers it. */
-export function matching(grants: Grant[], client: string, connection: string, env: Env, action: string): Grant | null {
-  const fits = grants.filter((g) => live(g) && same(g.client, client) && g.connection === connection && g.environment === env && g.action === action);
+/** The grant a write may use: live, and the same client id, connection id, environment and action; a once-only
+ * grant also needs the same arguments. An until-revoked grant is used before a once-only one, so a one-time
+ * approval isn't spent when a standing one covers it. */
+export function matching(grants: Grant[], clientId: string, connection: string, env: Env, action: string, argsHash: string): Grant | null {
+  const fits = grants.filter((g) => live(g) && g.clientId === clientId && g.connection === connection && g.environment === env && g.action === action &&
+    (g.scope === "until_revoked" || (g.argsHash !== "" && g.argsHash === argsHash)));
   return fits.find((g) => g.scope === "until_revoked") ?? fits[0] ?? null;
 }
-
-export const same = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
 
 /** The plain-language answer to a blocked write. It is data for the chat, not an error to retry: it says what
  * isn't covered, quotes every approval of this action for this client with its revocation, and says that only
  * the Approve button counts. */
-export function blockMessage(grants: Grant[], client: string, connection: string, connectionName: string, env: Env, action: string, now: number, link: string): string {
+export function blockMessage(grants: Grant[], w: { clientId: string; client: string; connection: string; connectionName: string; env: Env; action: string; envFrom?: Env | null },
+  now: number, link: string): string {
+  const { clientId, client, connection, connectionName, env, action } = w;
   const related = grants
-    .filter((g) => g.state === "granted" && same(g.client, client) && g.action === action)
+    .filter((g) => g.state === "granted" && g.clientId === clientId && g.action === action)
     .sort((a, b) => (b.grantedAt ?? 0) - (a.grantedAt ?? 0));
   const here = related.filter((g) => g.connection === connection && g.environment === env);
   let reason: string;
-  if (!related.length) reason = `nothing approves ${action} on ${connectionName || connection} (${env}) for ${client}`;
+  if (w.envFrom) reason = envChanged(w.envFrom, env);
+  else if (!related.length) reason = `nothing approves ${action} on ${connectionName || connection} (${env}) for ${client}`;
   else if (!here.length) reason = `${env} isn't covered`;
+  else if (here.some((g) => live(g) && g.scope === "once")) reason = `the one-time approval for ${env} was for other details: only the exact call that was approved can run`;
   else if (here.every((g) => g.revokedAt != null)) reason = `the approval for ${env} was revoked`;
   else reason = `the one-time approval for ${env} was already used`;
   const lines = related.slice(0, 5).map((g) => history(g, now));

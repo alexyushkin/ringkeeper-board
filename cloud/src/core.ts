@@ -13,8 +13,8 @@ import {
   validateBrief, waitingForApproval,
 } from "./rules";
 import type { App, Brief, DebateInfo, Decision, Kind, Mode, Parsed, Settings, Status, Step, Turn } from "./rules";
-import { allowMessage, blockMessage, envLabel, envMismatch, envOf, matching, scopeOf } from "./grants";
-import type { Check, CheckRequest, Grant, GrantState, Scope } from "./grants";
+import { allowMessage, blockMessage, envChanged, envLabel, envMismatch, envOf, matching, scopeOf } from "./grants";
+import type { Check, CheckRequest, Env, Grant, GrantState, Scope } from "./grants";
 import { ENDED, STATUS_WORDS, TASK_OUTCOMES, TRIGGERS, TransitionRefused, check as checkTransition } from "./transitions";
 
 export type Value = string | number | null | ArrayBuffer;
@@ -83,6 +83,8 @@ export type DebateView = {
 };
 /** The answer to Ringkeeper Connect's check before a write. */
 export type CheckAnswer = { allowed: boolean; check_id: string; grant_id: number | null; environment: string; message: string };
+/** How a report of an allowed write's outcome went: recorded, no such check, or one that can't take a report. */
+export type ResultAnswer = "recorded" | "unknown" | "not_allowed" | "already";
 
 const LABEL: Record<string, string> = { claude: "Claude", gpt: "ChatGPT", other: "another app" };
 const when = (ms: number) => new Date(ms).toISOString().replace("T", " ").slice(0, 16) + " UTC";
@@ -132,17 +134,22 @@ const SCHEMA = [
     last_error TEXT NOT NULL DEFAULT '', sent_at INTEGER)`,
   `DROP TABLE IF EXISTS notes`,
   `CREATE TABLE IF NOT EXISTS grants (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, debate_id TEXT NOT NULL DEFAULT '', client TEXT NOT NULL DEFAULT '',
+    id INTEGER PRIMARY KEY AUTOINCREMENT, debate_id TEXT NOT NULL DEFAULT '', client_id TEXT NOT NULL DEFAULT '', client TEXT NOT NULL DEFAULT '',
     connection TEXT NOT NULL DEFAULT '', connection_name TEXT NOT NULL DEFAULT '', environment TEXT NOT NULL DEFAULT '',
     action TEXT NOT NULL, scope TEXT NOT NULL DEFAULT 'once', state TEXT NOT NULL, source TEXT NOT NULL DEFAULT '',
     request_text TEXT NOT NULL DEFAULT '', requested_at INTEGER NOT NULL, granted_by TEXT NOT NULL DEFAULT '',
     granted_at INTEGER, note TEXT NOT NULL DEFAULT '', decided_turns INTEGER, revoked_at INTEGER,
-    revoked_by TEXT NOT NULL DEFAULT '', used_at INTEGER)`,
+    revoked_by TEXT NOT NULL DEFAULT '', used_at INTEGER, args_hash TEXT NOT NULL DEFAULT '', env_from TEXT NOT NULL DEFAULT '')`,
   `CREATE INDEX IF NOT EXISTS grants_debate ON grants (debate_id, id)`,
   `CREATE TABLE IF NOT EXISTS grant_checks (
-    id TEXT PRIMARY KEY, debate_id TEXT NOT NULL DEFAULT '', grant_id INTEGER, client TEXT NOT NULL, connection TEXT NOT NULL,
-    environment TEXT NOT NULL, action TEXT NOT NULL, allowed INTEGER NOT NULL, message TEXT NOT NULL, created_at INTEGER NOT NULL)`,
+    id TEXT PRIMARY KEY, debate_id TEXT NOT NULL DEFAULT '', grant_id INTEGER, client_id TEXT NOT NULL DEFAULT '', client TEXT NOT NULL,
+    connection TEXT NOT NULL, environment TEXT NOT NULL, action TEXT NOT NULL, args_hash TEXT NOT NULL DEFAULT '', allowed INTEGER NOT NULL,
+    message TEXT NOT NULL, created_at INTEGER NOT NULL, result TEXT NOT NULL DEFAULT '', result_error TEXT NOT NULL DEFAULT '', result_at INTEGER)`,
   `CREATE INDEX IF NOT EXISTS grant_checks_debate ON grant_checks (debate_id, created_at)`,
+  // The environment each of Connect's connections had the first time the board checked a write on it.
+  `CREATE TABLE IF NOT EXISTS connection_envs (
+    client_id TEXT NOT NULL, connection TEXT NOT NULL, environment TEXT NOT NULL, first_seen_at INTEGER NOT NULL, changed_at INTEGER,
+    PRIMARY KEY (client_id, connection))`,
 ];
 /** Columns added after the first cloud version; adding one that exists fails harmlessly. */
 const ADDED = [
@@ -154,6 +161,15 @@ const ADDED = [
   `ALTER TABLE seats ADD COLUMN openai_session TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE seats ADD COLUMN session_mismatches INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE turns ADD COLUMN superseded INTEGER NOT NULL DEFAULT 0`,
+  // For a board that ran an earlier copy of version 3 (a preview).
+  `ALTER TABLE grants ADD COLUMN client_id TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE grants ADD COLUMN args_hash TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE grants ADD COLUMN env_from TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE grant_checks ADD COLUMN client_id TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE grant_checks ADD COLUMN args_hash TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE grant_checks ADD COLUMN result TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE grant_checks ADD COLUMN result_error TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE grant_checks ADD COLUMN result_at INTEGER`,
 ];
 const BACKED_UP = ["debates", "turns", "seats", "comments", "documents", "contexts"];
 
@@ -297,11 +313,12 @@ export class BoardCore {
   private toGrant(r: Row): Grant {
     const n = (v: Value) => (v == null ? null : Number(v));
     return {
-      id: Number(r.id), debateId: String(r.debate_id), client: String(r.client), connection: String(r.connection),
+      id: Number(r.id), debateId: String(r.debate_id), clientId: String(r.client_id ?? ""), client: String(r.client), connection: String(r.connection),
       connectionName: String(r.connection_name), environment: String(r.environment) as Grant["environment"], action: String(r.action),
       scope: r.scope === "until_revoked" ? "until_revoked" : "once", state: String(r.state) as GrantState, source: String(r.source),
       requestText: String(r.request_text), requestedAt: Number(r.requested_at), grantedAt: n(r.granted_at), grantedBy: String(r.granted_by),
       note: String(r.note), decidedTurns: n(r.decided_turns), revokedAt: n(r.revoked_at), revokedBy: String(r.revoked_by), usedAt: n(r.used_at),
+      argsHash: String(r.args_hash ?? ""), envFrom: String(r.env_from ?? "") as Grant["envFrom"],
     };
   }
 
@@ -367,58 +384,74 @@ export class BoardCore {
   }
 
   /**
-   * Ringkeeper Connect asks before a write. In one transaction: find a live grant for this client, connection,
-   * environment and action; record the check; use up a once-only grant. With none, nothing may run: the request
-   * waits for the user on the board page (a task session goes to waiting_approval) and the answer quotes every
-   * approval of this action for the client and its revocation. The answer is data for the chat, never an error.
+   * Ringkeeper Connect asks before a write. In one transaction: find a live grant for this client id, connection
+   * id, environment and action (a once-only grant also needs the same arguments); record the check; use up a
+   * once-only grant. A connection whose environment isn't the one the board first saw for it is blocked whatever
+   * the grants say. With no grant, nothing may run: the request waits for the user on the board page (a task
+   * session goes to waiting_approval) and the answer quotes every approval of this action for the client and its
+   * revocation. The answer is data for the chat, never an error. The debate id only links the request.
    */
   checkWrite(req: CheckRequest): CheckAnswer {
-    const client = oneLine(String(req.client ?? ""));
+    const c = (req.client ?? {}) as { id?: unknown; name?: unknown };
+    const clientId = typeof c === "object" ? String(c.id ?? "").trim() : "";
     const connection = String(req.connection?.id ?? "").trim();
     const action = String(req.action ?? "").trim();
-    if (!client || !connection || !action) throw new BoardError("A check needs client, connection.id and action.");
+    const argsHash = String(req.args_hash ?? "").trim().toLowerCase();
+    if (!clientId || !connection || !action) throw new BoardError("A check needs client.id, connection.id, action and args_hash.");
+    if (clientId.length > 200 || connection.length > 200 || action.length > 200) throw new BoardError("client.id, connection.id and action must each be under 200 characters.");
+    if (!/^[0-9a-f]{64}$/.test(argsHash)) throw new BoardError("args_hash must be the SHA-256 of the call's arguments as canonical JSON, in 64 hex characters.");
     const env = envOf(req.connection?.env);
     if (!env) throw new BoardError("connection.env must be production, staging or dev, or left out (it then counts as production).");
+    const client = oneLine(String(c.name ?? "")).slice(0, 200) || clientId;
     const connectionName = oneLine(String(req.connection?.name ?? "")).slice(0, 200) || connection;
     const asked = this.debate(String(req.debate_id ?? ""));
     const answer = this.run(() => {
       const now = this.clock();
+      const pin = this.sql("SELECT environment FROM connection_envs WHERE client_id = ? AND connection = ?", clientId, connection)[0];
+      if (!pin) this.sql("INSERT INTO connection_envs (client_id, connection, environment, first_seen_at) VALUES (?, ?, ?, ?)", clientId, connection, env, now);
+      const envFrom = pin && String(pin.environment) !== env ? (String(pin.environment) as Env) : null;
       const all = this.writeGrants();
-      const g = matching(all, client, connection, env, action);
+      const g = envFrom ? null : matching(all, clientId, connection, env, action, argsHash);
       const id = "chk_" + hex(8);
+      const w = { clientId, client, connection, connectionName, env, action, envFrom };
       let message: string;
       if (g) {
         if (g.scope === "once") this.sql("UPDATE grants SET used_at = ? WHERE id = ? AND used_at IS NULL", now, g.id);
         message = allowMessage(g, env, id);
       } else {
-        const request = this.askForWrite(asked, client, connection, connectionName, env, action, req, now);
-        message = blockMessage(all, client, connection, connectionName, env, action, now, request.link);
+        const request = this.askForWrite(asked, w, argsHash, req, now);
+        message = blockMessage(all, w, now, request.link);
       }
-      this.sql(`INSERT INTO grant_checks (id, debate_id, grant_id, client, connection, environment, action, allowed, message, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, asked?.id ?? "", g?.id ?? null, client, connection, env, action, g ? 1 : 0, message, now);
+      this.sql(`INSERT INTO grant_checks (id, debate_id, grant_id, client_id, client, connection, environment, action, args_hash, allowed, message, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, asked?.id ?? "", g?.id ?? null, clientId, client, connection, env, action, argsHash, g ? 1 : 0, message, now);
       return { allowed: !!g, check_id: id, grant_id: g?.id ?? null, environment: env, message };
     });
     this.changed();
     return answer;
   }
 
-  /** A blocked write waits for the user: one pending row per debate, connection, environment and action. */
-  private askForWrite(d: Debate | null, client: string, connection: string, name: string, env: string, action: string, req: CheckRequest, now: number): { link: string } {
+  /** A blocked write waits for the user: one pending row per debate, client, connection, environment, action and
+   * environment change, and for a request that asks for one write only, per set of arguments too. */
+  private askForWrite(d: Debate | null, w: { clientId: string; client: string; connection: string; connectionName: string; env: Env; action: string; envFrom: Env | null },
+    argsHash: string, req: CheckRequest, now: number): { link: string } {
     const debateId = d?.id ?? "";
     const link = d ? this.link(d.id) : `${this.base}/approvals`;
-    const open = this.sql(`SELECT id FROM grants WHERE debate_id = ? AND state = 'pending' AND client = ? AND connection = ? AND environment = ? AND action = ?`,
-      debateId, client, connection, env, action)[0];
+    const open = this.sql(`SELECT id FROM grants WHERE debate_id = ? AND state = 'pending' AND client_id = ? AND connection = ? AND environment = ? AND action = ?
+                           AND env_from = ? AND (scope = 'until_revoked' OR args_hash = ?)`,
+      debateId, w.clientId, w.connection, w.env, w.action, w.envFrom ?? "", argsHash)[0];
     if (open) return { link };
     const purpose = oneLine(String(req.purpose ?? "")).slice(0, 1000);
     const args = oneLine(String(req.arguments_summary ?? "")).slice(0, 1000);
-    const text = [purpose, args && `Details: ${args}`].filter(Boolean).join("\n") || action;
-    const row = this.sql(`INSERT INTO grants (debate_id, client, connection, connection_name, environment, action, scope, state, source, request_text, requested_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 'check', ?, ?) RETURNING id`, debateId, client, connection, name, env, action, scopeOf(req.scope), text, now)[0];
-    const what = `${action} on ${name} (${envLabel(env)}) for ${client}`;
+    const text = [purpose, args && `Details: ${args}`].filter(Boolean).join("\n") || w.action;
+    const row = this.sql(`INSERT INTO grants (debate_id, client_id, client, connection, connection_name, environment, action, scope, state, source, request_text, requested_at, args_hash, env_from)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'check', ?, ?, ?, ?) RETURNING id`,
+      debateId, w.clientId, w.client, w.connection, w.connectionName, w.env, w.action, scopeOf(req.scope), text, now, argsHash, w.envFrom ?? "")[0];
+    const what = `${w.action} on ${w.connectionName} (${envLabel(w.env)}) for ${w.client}`;
     if (d && d.mode === "tasks" && d.status === "running") this.transition(d.id, "needs_approval", { waitReason: this.waitReasonFor(d.id) });
     else if (d && d.status === "waiting_approval") this.update(d.id, { waitReason: this.waitReasonFor(d.id) });
+    const why = w.envFrom ? `${envChanged(w.envFrom, w.env)}.` : "Nothing approves it.";
     this.enqueue(debateId, `write:${row.id}`, `Approval needed: ${d ? d.title : what}`,
-      `A chat tried to ${what}, and nothing approves it, so it didn't run.\n\nWhat it said: ${text.slice(0, 800)}\n\nApprove or decline on the board page.`, link, true);
+      `A chat tried to ${what}, and it didn't run. ${why}\n\nWhat it said: ${text.slice(0, 800)}\n\nApprove or decline on the board page.`, link, true);
     return { link };
   }
 
@@ -434,8 +467,13 @@ export class BoardCore {
         if (why) throw new BoardError(why);
         if (g.scope === "once" && chosen === "until_revoked") throw new BoardError("This request asked for one write only, so it can only be approved once.");
       }
+      const now = this.clock();
       this.sql("UPDATE grants SET state = ?, scope = ?, granted_by = ?, granted_at = ?, note = ? WHERE id = ?",
-        approve ? "granted" : "declined", approve ? chosen : g.scope, "you on the board page", this.clock(), oneLine(note).slice(0, 1000), g.id);
+        approve ? "granted" : "declined", approve ? chosen : g.scope, "you on the board page", now, oneLine(note).slice(0, 1000), g.id);
+      // Approving a write blocked because the connection's environment changed accepts the new environment.
+      if (approve && g.envFrom) {
+        this.sql("UPDATE connection_envs SET environment = ?, changed_at = ? WHERE client_id = ? AND connection = ?", g.environment, now, g.clientId, g.connection);
+      }
       this.afterDecision(g.debateId, approve);
     });
     this.changed();
@@ -473,10 +511,29 @@ export class BoardCore {
       ? this.sql("SELECT * FROM grant_checks WHERE debate_id = ? ORDER BY created_at, rowid LIMIT ?", debateId, limit)
       : this.sql("SELECT * FROM grant_checks ORDER BY created_at DESC, rowid DESC LIMIT ?", limit);
     return rows.map((r) => ({
-      id: String(r.id), debateId: String(r.debate_id), grantId: r.grant_id == null ? null : Number(r.grant_id), client: String(r.client),
-      connection: String(r.connection), environment: String(r.environment) as Check["environment"], action: String(r.action),
-      allowed: Number(r.allowed) === 1, message: String(r.message), createdAt: Number(r.created_at),
+      id: String(r.id), debateId: String(r.debate_id), grantId: r.grant_id == null ? null : Number(r.grant_id), clientId: String(r.client_id ?? ""),
+      client: String(r.client), connection: String(r.connection), environment: String(r.environment) as Check["environment"], action: String(r.action),
+      argsHash: String(r.args_hash ?? ""), allowed: Number(r.allowed) === 1, message: String(r.message), createdAt: Number(r.created_at),
+      result: (r.result === "ok" || r.result === "failed" ? r.result : "") as Check["result"], resultError: String(r.result_error ?? ""),
+      resultAt: r.result_at == null ? null : Number(r.result_at),
     }));
+  }
+
+  /** Connect's report, after a write the board allowed, of whether it ran: shown on the Approvals page. Only an
+   * allowed check takes one, and only the first report counts. It never changes what is approved. */
+  reportResult(checkId: string, ran: unknown, error: unknown): ResultAnswer {
+    if (ran !== "ok" && ran !== "failed") throw new BoardError('ran must be "ok" or "failed".');
+    const answer = this.run((): ResultAnswer => {
+      const r = this.sql("SELECT allowed, result FROM grant_checks WHERE id = ?", String(checkId))[0];
+      if (!r) return "unknown";
+      if (Number(r.allowed) !== 1) return "not_allowed";
+      if (String(r.result)) return "already";
+      const why = ran === "failed" ? oneLine(String(error ?? "")).slice(0, 300) : "";
+      this.sql("UPDATE grant_checks SET result = ?, result_error = ?, result_at = ? WHERE id = ?", ran, why, this.clock(), String(checkId));
+      return "recorded";
+    });
+    if (answer === "recorded") this.changed();
+    return answer;
   }
 
   /** For the tests: every check and every grant, as stored. */
@@ -806,7 +863,7 @@ export class BoardCore {
     const decided = this.grantsOf(d.id).filter((g) => g.connection && g.state !== "pending" && (g.grantedAt ?? 0) >= since);
     if (!decided.length) return "";
     const line = (g: Grant) => `- ${g.state === "granted" ? "APPROVED" : "DECLINED"}: ${g.action} on ${g.connectionName || g.connection} (${g.environment}) for ${g.client}` +
-      (g.state === "granted" ? `, ${g.scope === "once" ? "once" : "until the user revokes it"}` : "") + (g.note ? `. The user's note: ${g.note}` : "");
+      (g.state === "granted" ? `, ${g.scope === "once" ? "once, with those exact details only" : "until the user revokes it"}` : "") + (g.note ? `. The user's note: ${g.note}` : "");
     return "The user decided on writes the board had blocked (the board checks again when each one runs; it may have been revoked since):\n" +
       decided.map(line).join("\n") + "\nDon't retry a declined write; list it under Blockers.";
   }
