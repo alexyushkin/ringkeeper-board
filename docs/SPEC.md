@@ -98,7 +98,7 @@ The ids are Connect's own, made at random when the client or connection is added
 
 Background debates (Docker) stay read-only, always: the relay offers only read-only tools and refuses every write, even when a live grant covers it. Stand-ins never act in task sessions, so there is no board write tool; every write goes through Connect's check.
 
-**Not built:** tool groups. A grant names one action (one tool name), and a check matches it exactly; approving a group of tools at once isn't offered.
+**Not built:** tool groups. A grant names one action (one tool name), and a check matches it exactly; approving a group of tools at once isn't offered. Also not built: a Ringkeeper pass made with each board grant (and revoked with it), and an endpoint for reading a connection's environment from Ringkeeper. Background debates stay read-only and there is no board write tool, so nothing on the board ever calls Ringkeeper with a grant; every write goes through Connect, which already sends the connection's environment with each check.
 - **Handoff** (Docker only): fresh headless copies of both models debate in the background from the brief; the user asks the chat for the result later.
 
 ## Runner (Docker board)
