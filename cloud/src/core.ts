@@ -220,6 +220,16 @@ export class BoardCore {
         for (const t of BACKED_UP) this.sql(`CREATE TABLE IF NOT EXISTS backup_v${version}_${t} AS SELECT * FROM ${t}`);
       }
       for (const q of ADDED) this.tryAlter(q);
+      const count = (q: string) => Number(this.sql(q)[0].n);
+      // What the board held before this change, counted once the new columns are there and before anything changes (kept in meta and logged, counts only).
+      const before = {
+        debates: count("SELECT COUNT(*) AS n FROM debates"), turns: count("SELECT COUNT(*) AS n FROM turns"),
+        contexts: count("SELECT COUNT(*) AS n FROM contexts"),
+        tasks_with_old_approval: this.sql("SELECT settings_json FROM debates WHERE mode = 'tasks'")
+          .filter((r) => { const a = (JSON.parse(String(r.settings_json)) as { approval?: string }).approval; return a === "approved" || a === "declined"; }).length,
+        tasks_waiting_for_approval: count(`SELECT COUNT(*) AS n FROM debates WHERE mode = 'tasks' AND (status = 'waiting_approval'
+          OR (status = 'paused' AND wait_reason LIKE 'Waiting for your approval%'))`),
+      };
       // "failed" used to mean the user pressed Stop; now that is "stopped", and failed is kept for real errors.
       this.sql("UPDATE debates SET status = 'stopped' WHERE status = 'failed' AND wait_reason = 'Stopped by you.'");
       this.sql(`UPDATE debates SET status = 'waiting_approval'
@@ -231,8 +241,26 @@ export class BoardCore {
         for (const id of ids) this.sql("UPDATE turns SET superseded = 1 WHERE id = ? AND kind IN ('conclusion', 'signoff')", id);
       }
       this.approvalsToGrants();
+      const after = {
+        step_grants: count("SELECT COUNT(*) AS n FROM grants WHERE source LIKE 'turn:%'"),
+        granted: count("SELECT COUNT(*) AS n FROM grants WHERE source LIKE 'turn:%' AND state = 'granted'"),
+        declined: count("SELECT COUNT(*) AS n FROM grants WHERE source LIKE 'turn:%' AND state = 'declined'"),
+        pending: count("SELECT COUNT(*) AS n FROM grants WHERE source LIKE 'turn:%' AND state = 'pending'"),
+        sessions_with_grants: count("SELECT COUNT(DISTINCT debate_id) AS n FROM grants WHERE source LIKE 'turn:%'"),
+        tasks_with_old_approval_left: this.sql("SELECT settings_json FROM debates WHERE mode = 'tasks'")
+          .filter((r) => "approval" in (JSON.parse(String(r.settings_json)) as object)).length,
+      };
+      const note = { from: version, to: SCHEMA_VERSION, at: this.clock(), backup: hasData ? `backup_v${version}_*` : "", before, after };
+      this.setMeta(`migration_v${SCHEMA_VERSION}`, JSON.stringify(note));
+      console.log(JSON.stringify({ ev: "board_migrated", ...note }));
       this.setMeta("schema_version", String(SCHEMA_VERSION));
     });
+  }
+
+  /** What the last schema change counted before and after (for the deploy log and the tests). */
+  migrationNote(): Record<string, unknown> | null {
+    const raw = this.meta(`migration_v${SCHEMA_VERSION}`);
+    return raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
   }
 
   /** Version 3: a task session's approval was three fields in its settings. Each decision becomes grant rows
