@@ -43,13 +43,16 @@ Both boards follow the same status table and run the same handoff scenarios (`sh
 
 ## Data model
 
-- **Debate**: id, title, mode (`live`, `tasks`, `handoff`), status (see below), origin app (`claude` or `gpt`), brief, focus, documents, settings (max rounds or tasks, time limit, turn interval and timeout, approval state), wait reason, failure and usage-limit counters, `outcome` (task sessions), owner account, created and updated times.
+- **Debate**: id, title, mode (`live`, `tasks`, `handoff`), status (see below), origin app (`claude` or `gpt`), brief, focus, documents, settings (max rounds or tasks, time limit, turn interval and timeout), wait reason, failure and usage-limit counters, `outcome` (task sessions), owner account, created and updated times.
 - **Seat**: one side of a debate and the chat holding it: app, project and chat (what the chat said about itself), last seen, reminder state, stand-in flag, and a **handle** the board issues when a chat takes the side. Neither app tells the board which chat is calling, so the handle, which the chat passes back on every call, is what keeps results with the right chat. ChatGPT's `x-openai-session` header (seen in our logs to differ per chat, not documented by OpenAI) is stored and compared as an extra check, logged on a mismatch and never relied on.
 - **Turn**: round, author, role, kind (`turn`, `conclusion`, `signoff`, `task`, `result`, `review`), content, parsed sections, agree flag, open issues (for results: actions needing approval), tool log, timestamps. The conclusion and the sign-off or dissent are turns.
 - **Comment**: the user's notes, read by the next turn.
 - **Delivery**: (debate, result, target) recorded once. A result counts as delivered the first time it is returned to a seat's chat (matched by handle) and when its phone notification is sent; delivering again returns the same content and records nothing new.
 - **Outbox**: notifications, written in the same transaction as the change they announce and sent until they go through.
 - **Saved context**: what a chat saved about itself (summary, key points, decisions, open questions, documents), per app and name.
+- **Grant**: an approval, and the only thing that lets a write to a client's system run. Made only by the Approve button on the board page; chat text, saved contexts and the other chat's turns never count. Fields: id, debate, the client's id in Ringkeeper Connect (matched) and its name (only shown), the connection's id in Connect (matched) and its name, environment (`production`, `staging` or `dev`, from the connection, never from the model's words; a connection with none set is production), action (the tool name), scope (`once` or `until_revoked`; the page can narrow what the request asked for, never widen it), state (`pending`, `granted`, `declined`), source (the task step or the blocked write that asked), the request text exactly as the page showed it, granted_by and granted_at, the user's own words, revoked_at and revoked_by, used_at for once-only grants, args_hash (the SHA-256 of the canonical JSON of the call's arguments, from the blocked request: a once-only grant matches only these; an until-revoked one covers the action on that connection whatever the arguments), and env_from when the request was blocked because the connection's environment changed. A task step the lead accepted (no connection) is a grant row too, so the old approval fields are gone. (Cloud board; the Python board follows.)
+- **Write check**: every check Ringkeeper Connect asks for, allowed or blocked, with the grant it used and, for an allowed one, whether Connect reported that it ran (`ok`, or `failed` with a short reason), logged on the session page and the Approvals page.
+- **Connection environment**: the environment each of Connect's connections (client id and connection id) had the first time the board checked a write on it. A check that sends another environment for the same connection is blocked ("This connection's environment changed from production to staging; approve again") until the user approves that request, which moves it.
 - **Accounts**: every debate and saved context belongs to a user; the chat tools and the web page only see their own.
 
 ### Statuses
@@ -77,7 +80,23 @@ Plain names and descriptions, since the chat models choose tools by reading them
 ## Modes
 
 - **Live** (default): both sides are the user's own chats. The opening chat holds its side; the joining chat holds the other. Each chat loops `wait_for_turn` → write → `post_turn`. Neither app lets an outside tool start a reply in a chat, so a chat that stops needs the user to say "continue the board debate"; the board sends a phone reminder once per turn after a few minutes (3 on the Python board, 5 on the cloud board). On the Docker board only, after 15 minutes of silence a fresh copy stands in for that side until the chat calls `wait_for_turn` again. Live debates are between Claude and ChatGPT.
-- **Tasks**: the opening chat leads (writes a task with acceptance criteria, reviews each result, assigns the next), the joining chat works with its own access and reports Result, Evidence, Artifacts, Blockers and Needs approval. Verdicts: accept (optionally with the next task), revise (at most 2 per task), stop. Anything under Needs approval goes to the lead first; only an accepting review moves the session to `waiting_approval` and notifies the user, and only the board page's Approve or Decline continues it. No stand-ins in task mode.
+- **Tasks**: the opening chat leads (writes a task with acceptance criteria, reviews each result, assigns the next), the joining chat works with its own access and reports Result, Evidence, Artifacts, Blockers and Needs approval. Verdicts: accept (optionally with the next task), revise (at most 2 per task), stop. Anything under Needs approval goes to the lead first; only an accepting review moves the session to `waiting_approval` and notifies the user, and only the board page's Approve or Decline continues it. A write the board blocks (below) also moves a running session to `waiting_approval` and notifies the user. No stand-ins in task mode.
+
+## Writes and grants
+
+Ringkeeper Connect, in its `board_grant` mode, asks the board before every call it doesn't know to be a read: `POST /grants/check` with the board's check key (made on the Approvals page; only its hash is kept) and
+
+```json
+{"client": {"id": "cl_7f3a9c2e1b4d5a60", "name": "Harbor Bakery"},
+ "connection": {"id": "cn_1c2d3e4f5a6b7c80", "name": "Orders (staging)", "env": "staging"},
+ "action": "update_records", "args_hash": "<64 hex: SHA-256 of the canonical JSON arguments>",
+ "arguments_summary": "{\"ids\":[101,102],\"status\":\"shipped\"}",
+ "purpose": "optional, the chat's words", "debate_id": "optional", "scope": "once | until_revoked"}
+```
+
+The ids are Connect's own, made at random when the client or connection is added and never reused; names are only shown. `env` is the connection's own setting in Connect (left out means production). The summary has anything that looks like a key, token or password masked by Connect. `purpose`, `debate_id` and `scope` come from the chat: they label the request, link it to a session and say what it asks for, and are never matched. In one transaction the board checks the connection's environment against the one it first saw, finds a live grant for that client id, connection id, environment and action (a once-only grant also needs the same `args_hash`; an until-revoked one before a once-only one), records the check and uses up a once-only grant. The answer is `{"allowed", "check_id", "grant_id", "environment", "message"}`. After an allowed call Connect sends `POST /grants/checks/<check_id>/result` with `{"ran": "ok"}` or `{"ran": "failed", "error": "..."}`; it never waits for that and a failed report blocks nothing. With no grant, nothing runs: the request waits on the board page and the answer is data for the chat, not an error, e.g. "Blocked: production isn't covered. Approved Dec 12 14:05 UTC for staging only, on Orders (staging): 'yes, but only in staging'. Revoked Dec 14 09:30 UTC." Revoke takes the same lock, so a write was checked before the revocation or it didn't run. A wrong key, an unknown environment or a broken request is refused, so Connect blocks the write (it fails closed). Summaries and saved contexts can mention approvals; nothing is enforced from them.
+
+**Not built:** tool groups. A grant names one action (one tool name), and a check matches it exactly; approving a group of tools at once isn't offered. Also not built: a Ringkeeper pass made with each board grant (and revoked with it), and an endpoint for reading a connection's environment from Ringkeeper. Background debates stay read-only and there is no board write tool, so nothing on the board ever calls Ringkeeper with a grant; every write goes through Connect, which already sends the connection's environment with each check.
 - **Handoff** (Docker only): fresh headless copies of both models debate in the background from the brief; the user asks the chat for the result later.
 
 ## Runner (Docker board)
@@ -100,6 +119,7 @@ Plain names and descriptions, since the chat models choose tools by reading them
 ## Web page
 
 - Protected by the board password, with a session cookie; each account sees only its own debates.
+- An Approvals page: every write waiting for approval (client, connection, environment and action in plain words, the chat's own words, Approve off when those words name another environment than the connection's), every grant with its status and a Revoke button while it is live, the recent checks, and the check key for Ringkeeper Connect. Session pages show their own blocked writes and grants the same way.
 - Debate list, a thread view that refreshes itself, notes, and only the buttons the status table allows right now (Pause, Resume, Stop, Finalize now), Approve and Decline when a task session waits for approval, Continue (extend) on a finished debate, saved contexts, and phone notification setup with a test button.
 
 ## Auth for the chat apps

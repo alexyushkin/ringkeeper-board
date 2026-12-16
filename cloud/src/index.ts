@@ -4,7 +4,7 @@ import { createMcpHandler } from "agents/mcp/server";
 import { SCOPE, authorize } from "./signin";
 import { createServer } from "./tools";
 import { requestInfo } from "./request";
-import { APP_JS, contextsPage, debatePage, html, listPage, signInPage, thread } from "./web";
+import { APP_JS, approvalsPage, contextsPage, debatePage, html, listPage, signInPage, thread } from "./web";
 import { COOKIE, clearCookie, cookieValue, makeSession, safeNext, sameOrigin, samePassword, setCookie, validSession } from "./session";
 
 export { Board } from "./board";
@@ -58,6 +58,10 @@ async function site(request: Request, env: Ctx["env"]): Promise<Response> {
   if (!passwordSet(env)) {
     return html("Set a password", `<div class="card"><p class="error">This board has no password yet. In Cloudflare, open Workers &amp; Pages › your board (named when you deployed it) › Settings › Variables and Secrets, add a secret named BOARD_PASSWORD (at least 10 characters), then reload this page.</p></div>`, { status: 503 });
   }
+  // Ringkeeper Connect's check before a write: its own key, not the page's cookie, and JSON both ways.
+  if (path === "/grants/check") return checkWrite(request, env, url);
+  const reported = /^\/grants\/checks\/([A-Za-z0-9_]{1,40})\/result$/.exec(path);
+  if (reported) return reportResult(request, env, url, reported[1]);
   if (request.method === "POST" && !sameOrigin(request)) return new Response("This form must be sent from the board page.", { status: 403 });
 
   if (path === "/signin" && request.method === "POST") {
@@ -95,6 +99,21 @@ async function site(request: Request, env: Ctx["env"]): Promise<Response> {
     return redirect("/contexts?done=deleted");
   }
 
+  if (path === "/approvals" && request.method === "GET") return approvalsPage(await b.grantsView(), notice);
+  if (path === "/approvals/key" && request.method === "POST") return approvalsPage(await b.grantsView(), "", await b.newCheckKey());
+  const g = path.match(/^\/grants\/(\d+)\/(approve|decline|revoke)$/);
+  if (g && request.method === "POST") {
+    const form = await request.formData();
+    const back = safeNext(form.get("back")) ?? "/approvals";
+    try {
+      if (g[2] === "revoke") await b.revokeGrant(Number(g[1]), url.origin);
+      else await b.decideWrite(Number(g[1]), g[2] === "approve", String(form.get("scope") ?? "once"), String(form.get("note") ?? ""), url.origin);
+    } catch (e) {
+      return approvalsPage(await b.grantsView(), "", "", e instanceof Error ? e.message : String(e));
+    }
+    return redirect(back);
+  }
+
   const m = path.match(/^\/d\/(d[0-9a-f]{8})(\/live|\/stop|\/pause|\/resume|\/finalize|\/note|\/approve|\/decline)?$/);
   if (!m) return html("Not found", `<p>There is no such page. <a href="/">Back to your debates</a>.</p>`, { signedIn: true, status: 404 });
   const [, id, action] = m;
@@ -117,6 +136,53 @@ async function site(request: Request, env: Ctx["env"]): Promise<Response> {
   if (!view) return html("Not found", `<p>There is no debate with id ${id}. <a href="/">Back to your debates</a>.</p>`, { signedIn: true, status: 404 });
   if (action === "/live") return new Response(thread(view), { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
   return debatePage(view);
+}
+
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" } });
+
+/** POST /grants/check from Ringkeeper Connect, before every write in board_grant mode. A wrong key or a broken
+ * request is refused, so Connect blocks the write (it fails closed). */
+const bearer = (request: Request) => (request.headers.get("Authorization") ?? "").replace(/^Bearer\s+/i, "").trim();
+const WRONG_KEY = "The check key is wrong or was replaced. Make a new one on the board's Approvals page and put it in Ringkeeper Connect.";
+
+async function jsonBody(request: Request): Promise<Record<string, unknown> | null> {
+  try {
+    const body = await request.json();
+    return body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function checkWrite(request: Request, env: Ctx["env"], url: URL): Promise<Response> {
+  if (request.method !== "POST") return json({ error: "Send the check as a POST with a JSON body." }, 405);
+  const key = bearer(request);
+  const req = await jsonBody(request);
+  if (!req) return json({ error: "The body isn't a JSON object. Send client {id, name}, connection {id, name, env}, action, args_hash and, optionally, arguments_summary, purpose, debate_id and scope." }, 400);
+  try {
+    const answer = await board(env).checkWrite(key, req as never, url.origin);
+    if (!answer) return json({ error: WRONG_KEY }, 401);
+    return json(answer);
+  } catch (e) {
+    return json({ error: e instanceof Error ? e.message : String(e) }, 400);
+  }
+}
+
+/** POST /grants/checks/<id>/result from Ringkeeper Connect after a write the board allowed: whether it ran. */
+async function reportResult(request: Request, env: Ctx["env"], url: URL, checkId: string): Promise<Response> {
+  if (request.method !== "POST") return json({ error: "Send the result as a POST with a JSON body." }, 405);
+  const body = await jsonBody(request);
+  if (!body) return json({ error: 'The body isn\'t a JSON object. Send {"ran": "ok"} or {"ran": "failed", "error": "what went wrong"}.' }, 400);
+  try {
+    const answer = await board(env).reportResult(bearer(request), checkId, body.ran, body.error, url.origin);
+    if (answer === null) return json({ error: WRONG_KEY }, 401);
+    if (answer === "unknown") return json({ error: "There is no check with that id." }, 404);
+    if (answer === "not_allowed") return json({ error: "That check blocked the write, so there is nothing to report." }, 409);
+    if (answer === "already") return json({ error: "That check's result was already reported." }, 409);
+    return json({ recorded: true });
+  } catch (e) {
+    return json({ error: e instanceof Error ? e.message : String(e) }, 400);
+  }
 }
 
 export default {

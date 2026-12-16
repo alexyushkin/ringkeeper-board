@@ -29,7 +29,8 @@ def test_both_boards_carry_the_checklist_from_the_doc():
 
 def test_the_checklist_covers_what_the_chats_need():
     for words in ("list_debates", "client", "project", "save_context", "brief", "handle", "waiting",
-                  "paused", "never say it's done", "get_conclusion", "as the board gives them"):
+                  "paused", "never say it's done", "get_conclusion", "as the board gives them", "Blocked:",
+                  "don't retry", "only the user's approve on the board counts"):
         assert words.lower() in CHECKLIST.lower(), words
 
 

@@ -1,10 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
 import { BoardCore } from "./core";
 import type { ContextArgs, Message, OpenArgs, Value } from "./core";
+import type { CheckRequest } from "./grants";
 import type { App } from "./rules";
 
 export { DEFAULT_ROUNDS, ROUNDS_CAP } from "./core";
-export type { DebateView, SavedContext } from "./core";
+export type { CheckAnswer, DebateView, SavedContext } from "./core";
 
 const NTFY = "https://ntfy.sh";
 const CHECK_EVERY = 60_000;
@@ -96,6 +97,22 @@ export class Board extends DurableObject<Env> {
   finalizeNow(id: string, base: string) { return this.run(base, () => this.core.finalizeNow(id)); }
   decide(id: string, approve: boolean, note: string, base: string) { return this.run(base, () => this.core.decide(id, approve, note)); }
   deleteContext(id: number) { return this.core.deleteContext(id); }
+
+  // --- approvals of writes ---
+  /** Ringkeeper Connect's check before a write; refused (null) when the key is wrong. */
+  async checkWrite(key: string, req: CheckRequest, base: string) {
+    if (!(await this.core.checkKeyMatches(key))) return null;
+    return this.run(base, () => this.core.checkWrite(req));
+  }
+  /** Connect's report of whether an allowed write ran; refused (null) when the key is wrong. */
+  async reportResult(key: string, checkId: string, ran: unknown, error: unknown, base: string) {
+    if (!(await this.core.checkKeyMatches(key))) return null;
+    return this.run(base, () => this.core.reportResult(checkId, ran, error));
+  }
+  grantsView() { return this.core.grantsView(); }
+  newCheckKey() { return this.core.newCheckKey(); }
+  decideWrite(id: number, approve: boolean, scope: string, note: string, base: string) { return this.run(base, () => this.core.decideWrite(id, approve, scope, note)); }
+  revokeGrant(id: number, base: string) { return this.run(base, () => this.core.revokeGrant(id)); }
   topic() { return this.core.topic(); }
   async sendTest(base: string): Promise<boolean> {
     this.core.useBase(base);

@@ -102,7 +102,7 @@ check(meta.resource === resource, "publishes which address tokens are for");
 const home = await fetch(`${base}/`);
 check(home.status === 200 && (await home.text()).includes("Type your board password"), "the board page asks a stranger for the password");
 const deep = await fetch(`${base}/d/d00000000`, { redirect: "manual" });
-check(deep.status === 303, "a debate page without sign-in sends you to sign in");
+check(deep.status === 200 && (await deep.text()).includes('name="next" value="/d/d00000000"'), "a debate page without sign-in asks for the password there, then opens that page");
 
 if (password) {
   const claude = await signIn("Claude");

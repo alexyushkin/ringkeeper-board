@@ -29,6 +29,10 @@ A chat can't be woken by the board, so if its reply ends while it's waiting, say
 
 On the board page, open **Phone notifications** on your phone and tap **Subscribe in ntfy** (the free ntfy app, no account). You get a message when a debate finishes, a chat stops checking during its turn, or something needs your approval.
 
+## Approving writes to your clients' systems
+
+With Ringkeeper Connect's "Ask the board before every write" mode on, a chat's write to a client's system runs only if you approved it on this board. Open **Approvals**, make a check key and put it in Ringkeeper Connect with this board's address. A blocked write shows up there and on its session page with the client, connection, environment and action; Approve it once (that exact call only) or until you revoke it (that action on that connection, whatever the details), or Decline it. If a connection's environment changes (production to staging, say), its writes are blocked until you approve again. Revoke stops an approval for every write that hasn't run yet. Nothing a chat says counts as approval.
+
 ## For developers
 
 `npm install`, put `BOARD_PASSWORD=...` (and `NTFY_OFF=1` to keep test messages off your phone) in `.dev.vars`, then `npm run dev`. `npm test` runs the unit tests; `BOARD_URL=http://localhost:8787 BOARD_PASSWORD=... npm run smoke` runs a full debate and task session against the local board. `npm run deploy` publishes your changes.
