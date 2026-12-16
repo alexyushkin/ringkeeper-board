@@ -197,3 +197,56 @@ def test_phone_card_shows_the_topic_only_after_signing_in(board, env):
     c.post(f"{base}/login", data={"password": PASSWORD})
     home = c.get(f"{base}/").text
     assert "ntfy://ntfy.sh/rb-private-topic" in home and "Send a test" in home
+
+
+def test_connects_check_is_blocked_approved_and_revoked_over_http(board):
+    """The headline case through the real app: approve "yes, but only in staging", then revoke it; after that the
+    staging write and the production write are both blocked, and the answer quotes both events."""
+    base, _ = board
+    c = httpx2.Client(timeout=10, follow_redirects=False)
+    assert c.get(f"{base}/approvals").headers["location"] == "/login?next=/approvals"
+    c.post(f"{base}/login", data={"password": PASSWORD})
+    key = re.search(r"rkb_[0-9a-f]{48}", c.post(f"{base}/approvals/key").text).group(0)
+    staging = {"client": {"id": "client-7f3a9c", "name": "Harbor Bakery"},
+               "connection": {"id": "orders-staging", "name": "Orders (staging)", "env": "staging"},
+               "action": "update_records", "args_hash": "a" * 64,
+               "purpose": "Mark the test orders shipped, only in staging", "scope": "until_revoked"}
+    prod = {**staging, "connection": {"id": "orders-prod", "name": "Orders (production)", "env": "production"}}
+
+    def check(body, k=key):
+        return httpx2.post(f"{base}/grants/check", json=body, headers={"Authorization": f"Bearer {k}"}, timeout=10)
+
+    assert check(staging, "rkb_" + "0" * 48).status_code == 401
+    assert httpx2.post(f"{base}/grants/check", content=b"x", headers={"Authorization": f"Bearer {key}"}).status_code == 400
+    assert check({**staging, "connection": {"id": "x", "env": "qa"}}).status_code == 400
+    first = check(staging).json()
+    assert not first["allowed"] and first["message"].startswith("Blocked: nothing approves update_records")
+    page = c.get(f"{base}/approvals").text
+    gid = re.search(r"/grants/(\d+)/approve", page).group(1)
+    assert "Orders (staging)" in page and "<strong>staging</strong>" in page
+    r = c.post(f"{base}/grants/{gid}/approve", data={"scope": "until_revoked", "note": "yes, but only in staging",
+                                                       "back": "/approvals"})
+    assert r.status_code == 303 and r.headers["location"] == "/approvals"
+    ran = check(staging).json()
+    assert ran["allowed"]
+
+    def report(check_id, body, k=key):
+        return httpx2.post(f"{base}/grants/checks/{check_id}/result", json=body,
+                           headers={"Authorization": f"Bearer {k}"}, timeout=10)
+
+    assert report(ran["check_id"], {"ran": "ok"}, "rkb_" + "0" * 48).status_code == 401
+    assert report(first["check_id"], {"ran": "ok"}).status_code == 409
+    assert report("chk_nothing", {"ran": "ok"}).status_code == 404
+    assert report(ran["check_id"], {"ran": "maybe"}).status_code == 400
+    assert report(ran["check_id"], {"ran": "ok"}).json() == {"recorded": True}
+    assert report(ran["check_id"], {"ran": "failed"}).status_code == 409
+    blocked = check(prod).json()
+    assert not blocked["allowed"] and "Blocked: production isn't covered" in blocked["message"]
+    assert "'yes, but only in staging'" in blocked["message"]
+    c.post(f"{base}/grants/{gid}/revoke", data={"back": "/approvals"})
+    for body in (staging, prod):
+        after = check(body).json()
+        assert not after["allowed"]
+        assert "'yes, but only in staging'" in after["message"] and "Revoked" in after["message"]
+    assert "Revoked" in c.get(f"{base}/approvals").text
+    assert httpx2.post(f"{base}/grants/{gid}/revoke").headers["location"] == "/login"  # signed out: nothing changes

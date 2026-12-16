@@ -9,6 +9,7 @@ from datetime import datetime
 
 import markdown as md
 
+from board.grants import env_changed, env_label, env_mismatch, scope_label, scope_means, stamp
 from board.transcript import STATUS_WORDS, summary_line
 
 STYLE = """
@@ -24,12 +25,14 @@ a{color:var(--cyan)}table{border-collapse:collapse}td,th{border:1px solid var(--
 input,select,textarea,button{font:inherit;border-radius:8px;border:1px solid var(--line);padding:.5rem .7rem;background:var(--bg);color:var(--text)}
 button{background:var(--accent);border:0;color:#fff;cursor:pointer}button.secondary{background:var(--line);color:var(--text)}
 textarea{width:100%;min-height:4.5rem}.row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}
+.what{display:grid;grid-template-columns:max-content 1fr;gap:.2rem 1rem;margin:.5rem 0}.what dt{color:var(--muted)}.what dd{margin:0}
+button[disabled]{opacity:.45;cursor:not-allowed}.error{color:#f87171}
 .thread h2{border-top:1px solid var(--line);padding-top:1rem;margin-top:1.5rem}details{margin:.5rem 0}
 """
 
 
 def page(title: str, body: str, *, signed_in: bool = True, refresh_url: str | None = None) -> str:
-    nav = ('<a href="/">Debates</a><a href="/contexts">Saved contexts</a>'
+    nav = ('<a href="/">Debates</a><a href="/approvals">Approvals</a><a href="/contexts">Saved contexts</a>'
            '<a class="muted" href="/logout">Sign out</a>') if signed_in else ""
     script = ""
     if refresh_url:
@@ -134,11 +137,130 @@ def full_report(text: str) -> str:
             f'padding-left:.75rem">{body}</div></details>')
 
 
-def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4, turns=None) -> str:
+def _target(g) -> str:
+    """Where a write goes, in plain words: client, connection, environment and action."""
+    e = html.escape
+    extra = (f' <span class="muted">({e(g.connection)})</span>'
+             if g.connection_name and g.connection_name != g.connection else "")
+    return (f'<dl class="what"><dt>Client</dt><dd>{e(g.client)}</dd><dt>Connection</dt>'
+            f'<dd>{e(g.connection_name or g.connection)}{extra}</dd><dt>Environment</dt>'
+            f'<dd><strong>{e(env_label(g.environment))}</strong></dd><dt>Action</dt><dd><code>{e(g.action)}</code></dd></dl>')
+
+
+def request_card(g, back: str) -> str:
+    """A blocked write waiting for the user: exactly what would be approved, what the chat said, and Approve (off
+    when the words name another environment than the connection's) or Decline."""
+    e = html.escape
+    mismatch = env_mismatch(g)
+    scopes = ("once", "until_revoked") if g.scope == "until_revoked" else ("once",)
+    radios = "".join(f'<p style="margin:.25rem 0"><label><input type="radio" name="scope" value="{sc}"'
+                     f'{" checked" if i == 0 else ""}> {e(scope_means(sc, g))}</label></p>'
+                     for i, sc in enumerate(scopes))
+    warn = f'<p class="error"><strong>{e(mismatch)}</strong></p>' if mismatch else ""
+    if g.env_from:
+        why = (f"<p><strong>{e(env_changed(g.env_from, g.environment))}.</strong> The board first saw this connection "
+               f"as {e(g.env_from)}, and Ringkeeper Connect now says {e(g.environment)}. Approving accepts "
+               f"{e(g.environment)} for this connection from now on.</p>")
+    else:
+        why = "<p>A chat tried this and the board blocked it, because nothing approves it. It runs only if you approve it here.</p>"
+    return f"""<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">A write is waiting for your approval</h2>
+{why}{_target(g)}
+<p class="muted" style="margin-bottom:.25rem">What the chat said it is for (its own words, not checked):</p>
+<div style="white-space:pre-wrap;border-left:3px solid var(--line);padding-left:.75rem">{e(g.request_text)}</div>{warn}
+<form method="post" action="/grants/{g.id}/approve"><input type="hidden" name="back" value="{e(back)}">
+<div>{radios}</div>
+<label>Your words, kept with the approval and quoted when a write is blocked (optional)<textarea name="note" maxlength="1000"></textarea></label>
+<div class="row"><button{" disabled" if mismatch else ""}>Approve</button>
+<button class="secondary" formaction="/grants/{g.id}/decline">Decline</button></div></form></div>"""
+
+
+def _grant_state(g) -> str:
+    if g.state == "pending":
+        return "Waiting for you"
+    if g.state == "declined":
+        return f"Declined {stamp(g.granted_at or g.requested_at)}"
+    if g.revoked_at is not None:
+        return f"Revoked {stamp(g.revoked_at)}"
+    if g.scope == "once" and g.used_at is not None:
+        return f"Used {stamp(g.used_at)}"
+    return "Active"
+
+
+def grant_row(g, back: str, title: str = "") -> str:
+    """One approval with its status and, while it still lets writes run, a Revoke button."""
+    e = html.escape
+    active = g.state == "granted" and g.revoked_at is None and not (g.scope == "once" and g.used_at is not None)
+    when = (f" · {scope_label(g.scope)} · approved {stamp(g.granted_at or 0)}" if g.state == "granted"
+            else f" · asked {stamp(g.requested_at)}")
+    out = (f'<li><span class="pill">{e(_grant_state(g))}</span> <code>{e(g.action)}</code> on '
+           f'{e(g.connection_name or g.connection)} · <strong>{e(env_label(g.environment))}</strong> · '
+           f'{e(g.client)}{e(when)}')
+    if title:
+        out += f' · <a href="/d/{e(g.debate_id)}">{e(title)}</a>'
+    if g.state == "granted" and g.scope == "once" and g.request_text:
+        out += f'<div class="muted">For this call only: {e(g.request_text)}</div>'
+    if g.note:
+        out += f'<div class="muted">Your words: \'{e(g.note)}\'</div>'
+    if active:
+        out += (f'<form method="post" action="/grants/{g.id}/revoke" style="margin:.25rem 0 0">'
+                f'<input type="hidden" name="back" value="{e(back)}"><button class="secondary">Revoke</button></form>')
+    return out + "</li>"
+
+
+def ran_words(x) -> str:
+    """Whether a write the board allowed actually ran, as Ringkeeper Connect reported it."""
+    if not x.allowed:
+        return "Didn't run"
+    if x.result == "ok":
+        return f"Ran {stamp(x.result_at or 0)}"
+    if x.result == "failed":
+        return f"Ran, but failed: {x.result_error or 'no reason given'}"
+    return "No report from Ringkeeper Connect yet"
+
+
+def _check_card(x) -> str:
+    e = html.escape
+    head = (f"{'Write allowed' if x.allowed else 'Write blocked'}: {x.action} on {x.connection} ({x.environment})"
+            + (f" for {x.client}" if x.client else "")
+            + (f" · approval #{x.grant_id}" if x.grant_id is not None else ""))
+    ran = f' <span class="pill">{e(ran_words(x))}</span>' if x.allowed else ""
+    return (f'<div class="card"><strong>{e(head)}</strong>{ran} <span class="muted">· {e(stamp(x.created_at))} · '
+            f'{e(x.id)}</span><div class="muted" style="white-space:pre-wrap">{e(x.message)}</div></div>')
+
+
+def approvals_page(grants, checks, key_made, titles, new_key: str = "", error: str = "") -> str:
+    e = html.escape
+    waiting = [g for g in grants if g.state == "pending"]
+    rest = [g for g in grants if g.state != "pending"]
+    if new_key:
+        key = (f"<p><strong>Your new check key</strong> (shown only now; the old one stops working):</p>"
+               f"<p><code>{e(new_key)}</code></p><p class=\"muted\">Put it in Ringkeeper Connect, with this board's "
+               "address, where you turn on \"Ask the board before every write\".</p>")
+    elif key_made:
+        key = f'<p class="muted">A check key was made {e(stamp(key_made))}. Making a new one stops the old one.</p>'
+    else:
+        key = '<p class="muted">No check key yet. Ringkeeper Connect needs one to ask this board before a write.</p>'
+    rows = ("<ul>" + "".join(grant_row(g, "/approvals", titles.get(g.debate_id, "")) for g in rest) + "</ul>"
+            if rest else '<p class="muted">None yet.</p>')
+    recent = "".join(_check_card(x) for x in checks) or '<p class="muted">No writes checked yet.</p>'
+    err = f'<p class="error">{e(error)}</p>' if error else ""
+    return page("Approvals", f"""<h1>Approvals</h1>{err}
+<p class="muted">Every write to a client's system needs an approval from this page or a session page. Ringkeeper Connect
+asks the board right before each write, and nothing a chat says counts as approval. Revoke stops an approval for every
+write that hasn't run yet.</p>{"".join(request_card(g, "/approvals") for g in waiting)}
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">All approvals</h2>{rows}</div>
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Recent checks</h2>{recent}</div>
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Ringkeeper Connect's check key</h2>{key}
+<form method="post" action="/approvals/key"><button class="secondary">Make a new key</button></form></div>""")
+
+
+def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4, turns=None, requests=(),
+                grants=()) -> str:
     from board.engine import waiting_for_approval
 
     ended = d.status in ("done", "stopped", "failed")
-    controls = ""
+    back = f"/d/{d.id}"
+    controls = "".join(request_card(g, back) for g in requests)
     pending = waiting_for_approval(d, turns or []) if d.mode == "tasks" and d.status == "waiting_approval" else None
     if pending is not None:
         items = "".join(f"<li>{html.escape(x)}</li>" for x in pending.open_issues)
@@ -148,6 +270,9 @@ def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4, tu
 <textarea name="text"></textarea></label><div class="row"><button>Approve</button>
 <button class="secondary" formaction="/d/{d.id}/decline">Decline</button></div></form>
 <p class="muted">Only you can approve these. The other chat cannot.</p></div>"""
+    if grants:
+        controls += ('<div class="card"><strong>Approved writes in this session</strong><ul>'
+                     + "".join(grant_row(g, back) for g in grants) + "</ul></div>")
     if d.status == "done" and d.mode != "tasks":
         options = "".join(f'<option value="{n}">{n} more round{"s" if n > 1 else ""}</option>'
                           for n in range(1, rounds_cap + 1))

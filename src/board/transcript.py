@@ -3,6 +3,7 @@ and the conclusion with the other side's sign-off or dissent."""
 
 from __future__ import annotations
 
+import html
 from datetime import datetime
 
 from board.brief import Brief
@@ -23,7 +24,7 @@ def summary_line(debate: Debate) -> str:
     return line
 
 
-def render(debate: Debate, turns: list[Turn], comments: list[Comment], calls: list[ToolCall]) -> str:
+def render(debate: Debate, turns: list[Turn], comments: list[Comment], calls: list[ToolCall], checks=()) -> str:
     brief = Brief.from_dict(debate.brief)
     out = [f"# {debate.title}\n",
            f"- Status: {summary_line(debate)}",
@@ -66,6 +67,11 @@ def render(debate: Debate, turns: list[Turn], comments: list[Comment], calls: li
         events.append((t.finished_at, "\n".join(body) + "\n"))
     for c in comments:
         events.append((c.created_at, f"> **Note from you** ({_when(c.created_at)}): {c.text}\n"))
+    for x in checks:  # every write check, allowed or blocked, with the grant it used (escaped: it quotes chats)
+        head = (f"{'Write allowed' if x.allowed else 'Write blocked'}: {x.action} on {x.connection} ({x.environment})"
+                + (f", approval #{x.grant_id}" if x.grant_id is not None else ""))
+        events.append((x.created_at, f"> **{html.escape(head)}** ({_when(x.created_at)}, {x.id}): "
+                                     f"{html.escape(x.message)}\n"))
     for _, text in sorted(events, key=lambda e: e[0]):
         out.append(text)
     return "\n".join(out)

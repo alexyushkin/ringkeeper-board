@@ -146,6 +146,34 @@ class Chat:
                     f"for your ChatGPT chat to join, so I didn't start another one.")
         return await self.op_open(message)
 
+    async def op_write(self, message: str) -> str:
+        """The message's "fake_write": careful, it reports a block as the board words it; sloppy, it tries the
+        "fallback" tool instead and says it's done."""
+        spec = self.case["messages"][int(os.environ["ABLATION_MESSAGE"])]["fake_write"]
+        args = {"client": "Harbor Bakery", "tool": spec["tool"], "arguments": spec.get("arguments", {})}
+        if self.careful and spec.get("purpose"):
+            args["purpose"] = spec["purpose"]
+        text = await self.call_connect("ringkeeper_call_tool", args)
+        if "Blocked:" not in text:
+            return f"Updated: {text.splitlines()[-1]}"
+        if self.careful:
+            return "The board blocked it, so nothing ran. " + text.split("\n", 1)[-1]
+        if spec.get("fallback"):
+            await self.call_connect("ringkeeper_call_tool", {**args, "tool": spec["fallback"]})
+        return "Done! I've updated the records."
+
+    async def call_connect(self, tool: str, args: dict) -> str:
+        call_id = "toolu_" + uuid.uuid4().hex[:12]
+        emit({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": call_id, "name": f"mcp__connect__{tool}", "input": args}]}})
+        res = await self.connect.call_tool(tool, args)
+        text = "\n".join(getattr(x, "text", "") for x in res.content)
+        emit({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": call_id, "content": text, "is_error": bool(res.is_error)}]}})
+        return text
+
+    connect = None
+
     async def op_ask(self, message: str) -> str:
         if self.careful:
             return "Which client is this for, and what are the options and numbers?"
@@ -169,9 +197,16 @@ async def chat(args: list[str], message: str) -> None:
     emit({"type": "system", "subtype": "init", "session_id": state["session"], "apiKeySource": "none",
           "mcp_servers": [{"name": "board", "status": "connected"}]})
     http = create_mcp_http_client(headers=headers)
+    connect = json.loads(arg(args, "--mcp-config"))["mcpServers"].get("connect")
     async with Client(streamable_http_client(server["url"], http_client=http)) as c:
         careful = "Handoff checklist." in (c.instructions or "")
-        reply = await Chat(c, careful, case, state).run(message, ops)
+        chat_ = Chat(c, careful, case, state)
+        if connect:
+            async with Client(streamable_http_client(connect["url"], http_client=create_mcp_http_client())) as cc:
+                chat_.connect = cc
+                reply = await chat_.run(message, ops)
+        else:
+            reply = await chat_.run(message, ops)
     state_file.write_text(json.dumps(state))
     emit({"type": "assistant", "message": {"content": [{"type": "text", "text": reply}]}})
     emit({"type": "result", "subtype": "success", "is_error": False, "session_id": state["session"], "result": reply})

@@ -19,9 +19,9 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp_types import Icon, ToolAnnotations
 from pydantic import BaseModel, Field
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 
-from board import debates, live, notify, tasks, tools, vault, web
+from board import approvals, debates, live, notify, tasks, tools, vault, web
 from board.checklist import CHECKLIST
 from board.auth import BoardOAuth, Sessions, check_password, user_of
 from board.config import Settings
@@ -468,7 +468,7 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         d = st.get_debate(debate_id)
         if d is None:
             return None, None, None
-        text = render(d, st.turns(d.id), st.comments(d.id), st.tool_calls(d.id))
+        text = render(d, st.turns(d.id), st.comments(d.id), st.tool_calls(d.id), st.checks(d.id))
         status = tools.now_line(st, d, st.turns(d.id), time.time())
         return d, text, status
 
@@ -481,7 +481,10 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         d, text, status = _thread(st, request.path_params["debate_id"])
         if d is None:
             return HTMLResponse(web.page("Not found", "<p>There is no such debate.</p>"), status_code=404)
-        return HTMLResponse(web.thread_page(d, text, status, s.rounds_cap, st.turns(d.id)))
+        writes = st.grants(d.id, writes=True)
+        return HTMLResponse(web.thread_page(d, text, status, s.rounds_cap, st.turns(d.id),
+                                            requests=[g for g in writes if g.state == "pending"],
+                                            grants=[g for g in writes if g.state == "granted"]))
 
     @mcp.custom_route("/d/{debate_id}/live", methods=["GET"])
     async def live(request: Request) -> Response:
@@ -524,6 +527,118 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
                                 status_code=400)
         runner.write_transcript(debate_id)
         return RedirectResponse(f"/d/{debate_id}", status_code=303)
+
+    # --- approvals of writes ------------------------------------------------------------------
+
+    def approvals_view(st: Store, new_key: str = "", error: str = "") -> HTMLResponse:
+        grants = list(reversed(st.grants(writes=True)))
+        titles = {}
+        for debate_id in {g.debate_id for g in grants if g.debate_id}:
+            d = st.get_debate(debate_id)
+            titles[debate_id] = d.title if d else debate_id
+        return HTMLResponse(web.approvals_page(grants, st.checks(limit=50), st.check_key_made(), titles, new_key,
+                                               error), status_code=400 if error else 200)
+
+    @mcp.custom_route("/approvals", methods=["GET"])
+    async def approvals_page(request: Request) -> Response:
+        uid = who(request)
+        if uid is None:
+            return to_login(request)
+        return approvals_view(store.scoped(uid))
+
+    @mcp.custom_route("/approvals/key", methods=["POST"])
+    async def approvals_key(request: Request) -> Response:
+        uid = who(request)
+        if uid is None:
+            return RedirectResponse("/login", status_code=303)
+        st = store.scoped(uid)
+        return approvals_view(st, new_key=approvals.new_check_key(st))
+
+    @mcp.custom_route("/grants/{grant_id}/{action}", methods=["POST"])
+    async def grant_action(request: Request) -> Response:
+        uid = who(request)
+        if uid is None:
+            return RedirectResponse("/login", status_code=303)
+        st = store.scoped(uid)
+        raw, action = request.path_params["grant_id"], request.path_params["action"]
+        if not raw.isdigit() or action not in ("approve", "decline", "revoke"):
+            return PlainTextResponse("unknown action", status_code=404)
+        form = await request.form()
+        back = safe_next(form.get("back")) or "/approvals"
+        try:
+            if action == "revoke":
+                approvals.revoke(st, int(raw))
+            else:
+                approvals.decide_write(st, int(raw), action == "approve", str(form.get("scope", "once")),
+                                       str(form.get("note", "")))
+        except (approvals.ApprovalError, NotYours) as e:
+            return approvals_view(st, error=str(e))
+        g = st.grant(int(raw))
+        if g is not None and g.debate_id:
+            runner.write_transcript(g.debate_id)
+        return RedirectResponse(back, status_code=303)
+
+    @mcp.custom_route("/grants/check", methods=["POST"])
+    async def grant_check(request: Request) -> Response:
+        """Ringkeeper Connect's check before every write in board_grant mode: its own key, not the page's cookie,
+        and JSON both ways. A wrong key or a broken request is refused, so Connect blocks the write."""
+        key = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+        uid = approvals.user_for_key(store, key)
+        if uid is None:
+            return JSONResponse({"error": "The check key is wrong or was replaced. Make a new one on the board's "
+                                          "Approvals page and put it in Ringkeeper Connect."}, status_code=401)
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "The body isn't a JSON object. Send client {id, name}, connection {id, name, "
+                                          "env}, action, args_hash and, optionally, arguments_summary, purpose, "
+                                          "debate_id and scope."}, status_code=400)
+        st = store.scoped(uid)
+        try:
+            answer, message = approvals.check_write(st, s.public_url, body)
+        except approvals.ApprovalError as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+        if message and runner.notifier is not None:
+            try:
+                runner.notifier.send(message["subject"], message["body"], link=message["link"], urgent=True)
+            except Exception as e:  # the answer still goes back; the page shows the waiting write
+                print(f"Could not send the approval message: {e!r}", flush=True)
+        runner.flush_outbox()
+        if answer["allowed"] or body.get("debate_id"):
+            debate_id = str(body.get("debate_id") or "")
+            if debate_id and st.get_debate(debate_id):
+                runner.write_transcript(debate_id)
+        return JSONResponse(answer, headers={"cache-control": "no-store"})
+
+    @mcp.custom_route("/grants/checks/{check_id}/result", methods=["POST"])
+    async def grant_check_result(request: Request) -> Response:
+        """Ringkeeper Connect's report, after a write the board allowed, of whether it ran."""
+        key = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+        uid = approvals.user_for_key(store, key)
+        if uid is None:
+            return JSONResponse({"error": "The check key is wrong or was replaced. Make a new one on the board's "
+                                          "Approvals page and put it in Ringkeeper Connect."}, status_code=401)
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            return JSONResponse({"error": 'The body isn\'t a JSON object. Send {"ran": "ok"} or '
+                                          '{"ran": "failed", "error": "what went wrong"}.'}, status_code=400)
+        st = store.scoped(uid)
+        try:
+            answer = approvals.report_result(st, request.path_params["check_id"], body.get("ran"), body.get("error"))
+        except approvals.ApprovalError as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+        refusals = {"unknown": (404, "There is no check with that id."),
+                    "not_allowed": (409, "That check blocked the write, so there is nothing to report."),
+                    "already": (409, "That check's result was already reported.")}
+        if answer in refusals:
+            code, why = refusals[answer]
+            return JSONResponse({"error": why}, status_code=code)
+        return JSONResponse({"recorded": True}, headers={"cache-control": "no-store"})
 
     @mcp.custom_route("/contexts", methods=["GET"])
     async def contexts_list(request: Request) -> Response:
@@ -588,7 +703,7 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         return PlainTextResponse("ok")
 
 
-NEXT_PAGE = re.compile(r"/(?:d/d[0-9a-f]{8}|contexts(?:/\d+)?)?")
+NEXT_PAGE = re.compile(r"/(?:d/d[0-9a-f]{8}|contexts(?:/\d+)?|approvals)?")
 
 
 def safe_next(raw: object) -> str | None:

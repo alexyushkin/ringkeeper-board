@@ -18,6 +18,7 @@ HERE = Path(__file__).resolve().parent
 FAKE_CLAUDE = HERE / "fake_claude.py"
 API_KEY_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY")
 SERVER = "board"
+CONNECT = "connect"  # the fake Ringkeeper Connect (connect_fake.py), for cases with writes
 
 
 def claude_exe() -> str:
@@ -62,7 +63,7 @@ class ChatConfig:
     max_turns: int = 60
 
 
-def command(cfg: ChatConfig, message: str, mcp_config: str, resume: str | None) -> list[str]:
+def command(cfg: ChatConfig, message: str, mcp_config: str, resume: str | None, connect: bool = False) -> list[str]:
     prefix = [claude_exe()] if cfg.real else [sys.executable, str(FAKE_CLAUDE)]
     return [
         *prefix, "-p", message,
@@ -71,7 +72,7 @@ def command(cfg: ChatConfig, message: str, mcp_config: str, resume: str | None) 
         "--tools", "",
         "--strict-mcp-config", "--mcp-config", mcp_config,
         "--permission-mode", "dontAsk",
-        "--allowedTools", f"mcp__{SERVER}__*",
+        "--allowedTools", f"mcp__{SERVER}__*" + (f",mcp__{CONNECT}__*" if connect else ""),
         "--output-format", "stream-json", "--verbose",
         "--max-turns", str(cfg.max_turns),
     ]
@@ -90,18 +91,21 @@ def environment(cfg: ChatConfig, config_dir: Path, board_token: str, extra: dict
     return env
 
 
-def mcp_config(url: str) -> str:
-    return json.dumps({"mcpServers": {SERVER: {"type": "http", "url": url,
-                                               "headers": {"Authorization": "Bearer ${BOARD_TOKEN}",
-                                                           # live debates need to know the caller is Claude
-                                                           "User-Agent": "claude-code (ablation)"}}}})
+def mcp_config(url: str, connect_url: str | None = None) -> str:
+    servers = {SERVER: {"type": "http", "url": url,
+                        "headers": {"Authorization": "Bearer ${BOARD_TOKEN}",
+                                    # live debates need to know the caller is Claude
+                                    "User-Agent": "claude-code (ablation)"}}}
+    if connect_url:  # the fake Ringkeeper Connect, for cases with writes
+        servers[CONNECT] = {"type": "http", "url": connect_url}
+    return json.dumps({"mcpServers": servers})
 
 
 def run_message(cfg: ChatConfig, workdir: Path, message: str, url: str, board_token: str, resume: str | None,
-                log_path: Path, extra_env: dict[str, str] | None = None) -> Turn:
+                log_path: Path, extra_env: dict[str, str] | None = None, connect_url: str | None = None) -> Turn:
     config_dir = workdir / "claude-config"
     config_dir.mkdir(parents=True, exist_ok=True)
-    cmd = command(cfg, message, mcp_config(url), resume)
+    cmd = command(cfg, message, mcp_config(url, connect_url), resume, connect=bool(connect_url))
     env = environment(cfg, config_dir, board_token, extra_env)
     try:
         proc = subprocess.run(cmd, cwd=workdir, env=env, capture_output=True, timeout=cfg.timeout,
@@ -151,7 +155,7 @@ def parse(stream: str, message: str) -> Turn:
         elif kind == "assistant":
             for block in (e.get("message") or {}).get("content") or []:
                 if block.get("type") == "tool_use":
-                    call = {"tool": str(block.get("name", "")).removeprefix(f"mcp__{SERVER}__"),
+                    call = {"tool": str(block.get("name", "")).removeprefix(f"mcp__{SERVER}__").removeprefix(f"mcp__{CONNECT}__"),
                             "input": block.get("input") or {}, "result": "", "error": False}
                     pending[block.get("id", "")] = call
                     turn.calls.append(call)

@@ -3,8 +3,9 @@
 The relay runs inside the Board and is the only thing holding the Ringkeeper pass. For one turn it
 issues a short-lived token tied to that debate, so a model (or a shell the model controls) can only
 reach the read-only tools of that debate's client, and only until the turn ends. Every call is
-logged for the transcript. Write tools are not offered; a call to one anyway is refused and logged
-(approving writes from the web page comes with M3)."""
+logged for the transcript. Background debates are read-only, always: write tools are not offered, and a call
+to one anyway is refused and logged, even when the user approved that write for a chat (grants are checked
+by Ringkeeper Connect for the user's own chats, never here)."""
 
 from __future__ import annotations
 
@@ -143,8 +144,8 @@ class Relay:
         if tool is None:
             return refuse(f"There is no tool called '{name}'.")
         if not is_read_only(tool):
-            return refuse(f"'{name}' changes data, and changes are turned off during debates. "
-                          "Describe the change you would make instead.")
+            return refuse(f"Background debates are read-only, even when the user approved this write for a chat, "
+                          f"so '{name}' was not run. Describe the change you would make instead.")
         try:
             async with self.upstream(service, self.project_for(client)) as up:
                 result = await up.call_tool(tool_name, args)

@@ -1,0 +1,247 @@
+"""The board's side of approval grants: Ringkeeper Connect's check before a write, the user's Approve, Decline
+and Revoke, and the pending rows a task session waits on. The rules themselves are in grants.py (and
+cloud/src/grants.ts for the cloud board)."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import secrets
+
+from board.grants import (Check, Grant, allow_message, block_message, env_changed, env_label, env_mismatch, env_of,
+                          matching, scope_of)
+from board.models import Debate, Turn
+from board.store import Store
+
+
+class ApprovalError(ValueError):
+    """Something the user or Connect asked for that can't be done, in plain words."""
+
+
+def _one_line(s: str) -> str:
+    return " ".join(str(s or "").split())
+
+
+# --- the check key ---------------------------------------------------------------------------------
+
+
+def _hash(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def new_check_key(store: Store) -> str:
+    """The key Ringkeeper Connect sends with every check. Only its hash is kept; a new one replaces the old."""
+    key = "rkb_" + secrets.token_hex(24)
+    store.set_check_key(_hash(key))
+    return key
+
+
+def user_for_key(store: Store, key: str) -> int | None:
+    return store.user_for_check_key(_hash(key)) if key.startswith("rkb_") else None
+
+
+# --- waiting rows --------------------------------------------------------------------------------------
+
+
+def ask_for_steps(store: Store, debate_id: str, result: Turn, c) -> None:
+    """Pending rows for the steps a result asks the user about, once the lead accepted it."""
+    for ask in result.open_issues:
+        store.add_grant(c=c, debate_id=debate_id, action=ask, state="pending", source=f"turn:{result.id}",
+                        request_text=ask)
+
+
+def wait_reason_for(store: Store, debate_id: str, c) -> str:
+    pending = [g for g in store.grants(debate_id, c=c) if g.state == "pending"]
+    parts = [f"{g.action} on {g.connection_name or g.connection} ({g.environment})" if g.connection else g.action
+             for g in pending]
+    return ("Waiting for your approval: " + "; ".join(parts))[:430]
+
+
+def after_decision(store: Store, debate_id: str, approved: bool, c) -> None:
+    """Once nothing in a waiting session is left to decide, it goes back to work."""
+    d = store.get_debate(debate_id, c=c) if debate_id else None
+    if d is None or d.status != "waiting_approval":
+        return
+    if any(g.state == "pending" for g in store.grants(debate_id, c=c)):
+        store.update_debate(debate_id, c=c, wait_reason=wait_reason_for(store, debate_id, c))
+    else:
+        store.transition(debate_id, "approved" if approved else "declined", c=c, wait_reason="")
+
+
+# --- Ringkeeper Connect's check ------------------------------------------------------------------------
+
+
+def check_write(store: Store, public_url: str, req: dict) -> tuple[dict, dict | None]:
+    """Connect asks before a write. In one transaction: find a live grant for this client id, connection id,
+    environment and action (a once-only grant also needs the same arguments); record the check; use up a once-only
+    grant. A connection whose environment isn't the one the board first saw for it is blocked whatever the grants
+    say. With no grant, nothing may run: the request waits for the user on the board page (a task session goes to
+    waiting_approval) and the answer quotes every approval of this action for the client and its revocation. The
+    answer is data for the chat, never an error. The debate id only links the request.
+
+    Returns the answer and, for a blocked write that isn't part of a session, the phone message to send (a
+    session's message goes through its outbox)."""
+    req = req if isinstance(req, dict) else {}
+    conn = req.get("connection") if isinstance(req.get("connection"), dict) else {}
+    cl = req.get("client") if isinstance(req.get("client"), dict) else {}
+    client_id = str(cl.get("id") or "").strip()
+    connection = str(conn.get("id") or "").strip()
+    action = str(req.get("action") or "").strip()
+    args_hash = str(req.get("args_hash") or "").strip().lower()
+    if not client_id or not connection or not action:
+        raise ApprovalError("A check needs client.id, connection.id, action and args_hash.")
+    if len(client_id) > 200 or len(connection) > 200 or len(action) > 200:
+        raise ApprovalError("client.id, connection.id and action must each be under 200 characters.")
+    if not re.fullmatch(r"[0-9a-f]{64}", args_hash):
+        raise ApprovalError("args_hash must be the SHA-256 of the call's arguments as canonical JSON, in 64 hex "
+                            "characters.")
+    env = env_of(conn.get("env"))
+    if env is None:
+        raise ApprovalError("connection.env must be production, staging or dev, or left out (it then counts as "
+                            "production).")
+    client = _one_line(cl.get("name"))[:200] or client_id
+    name = _one_line(conn.get("name"))[:200] or connection
+    debate_id = str(req.get("debate_id") or "").strip()
+    message_out: dict | None = None
+    with store.tx() as c:
+        now = store.clock()  # read inside the transaction, so a check and a revocation are always ordered
+        d = store.get_debate(debate_id, c=c) if debate_id else None
+        pinned = store.connection_env(client_id, connection, c=c)
+        if pinned is None:
+            store.pin_connection_env(client_id, connection, env, now, c=c)
+        env_from = pinned if pinned is not None and pinned != env else None
+        everything = store.grants(writes=True, c=c)
+        g = None if env_from else matching(everything, client_id, connection, env, action, args_hash)
+        check_id = "chk_" + secrets.token_hex(8)
+        if g is not None:
+            if g.scope == "once":
+                store.update_grant(g.id, c=c, used_at=now)
+            message = allow_message(g, env, check_id)
+        else:
+            w = _Write(client_id, client, connection, name, env, action, env_from)
+            link, message_out = _ask_for_write(store, public_url, d, w, args_hash, req, now, c)
+            message = block_message(everything, client_id, client, connection, name, env, action, now, link, env_from)
+        store.add_check(Check(id=check_id, debate_id=d.id if d else "", grant_id=g.id if g else None,
+                              client_id=client_id, client=client, connection=connection, environment=env,
+                              action=action, args_hash=args_hash, allowed=g is not None, message=message,
+                              created_at=now), c=c)
+    return ({"allowed": g is not None, "check_id": check_id, "grant_id": g.id if g else None, "environment": env,
+             "message": message}, message_out)
+
+
+class _Write:
+    def __init__(self, client_id: str, client: str, connection: str, name: str, env: str, action: str,
+                 env_from: str | None):
+        self.client_id, self.client, self.connection, self.name = client_id, client, connection, name
+        self.env, self.action, self.env_from = env, action, env_from
+
+
+def _ask_for_write(store: Store, public_url: str, d: Debate | None, w: _Write, args_hash: str, req: dict,
+                   now: float, c) -> tuple[str, dict | None]:
+    """A blocked write waits for the user: one pending row per debate, client, connection, environment, action and
+    environment change, and for a request that asks for one write only, per set of arguments too."""
+    link = f"{public_url}/d/{d.id}" if d else f"{public_url}/approvals"
+    debate_id = d.id if d else ""
+    if any(g.state == "pending" and g.debate_id == debate_id and g.client_id == w.client_id
+           and g.connection == w.connection and g.environment == w.env and g.action == w.action
+           and g.env_from == (w.env_from or "") and (g.scope == "until_revoked" or g.args_hash == args_hash)
+           for g in store.grants(writes=True, c=c)):
+        return link, None
+    purpose = _one_line(req.get("purpose"))[:1000]
+    details = _one_line(req.get("arguments_summary"))[:1000]
+    text = "\n".join(x for x in (purpose, details and f"Details: {details}") if x) or w.action
+    gid = store.add_grant(c=c, debate_id=debate_id, client_id=w.client_id, client=w.client, connection=w.connection,
+                          connection_name=w.name, environment=w.env, action=w.action, scope=scope_of(req.get("scope")),
+                          state="pending", source="check", request_text=text, requested_at=now, args_hash=args_hash,
+                          env_from=w.env_from or "")
+    what = f"{w.action} on {w.name} ({env_label(w.env)}) for {w.client}"
+    subject = f"Approval needed: {d.title if d else what}"
+    why = f"{env_changed(w.env_from, w.env)}." if w.env_from else "Nothing approves it."
+    body = (f"A chat tried to {what}, and it didn't run. {why}\n\nWhat it said: {text[:800]}\n\n"
+            "Approve or decline on the board page.")
+    if d is not None and d.mode == "tasks" and d.status == "running":
+        store.transition(d.id, "needs_approval", c=c, wait_reason=wait_reason_for(store, d.id, c))
+    elif d is not None and d.status == "waiting_approval":
+        store.update_debate(d.id, c=c, wait_reason=wait_reason_for(store, d.id, c))
+    if d is None:
+        return link, {"subject": subject, "body": body, "link": link}
+    store.enqueue(d.id, f"write:{gid}", subject, body, link=link, urgent=True, c=c)
+    return link, None
+
+
+def report_result(store: Store, check_id: str, ran, error) -> str:
+    """Connect's report, after a write the board allowed, of whether it ran: shown on the Approvals page. Only an
+    allowed check takes one, and only the first report counts. It never changes what is approved. Returns
+    recorded, unknown (no such check), not_allowed or already."""
+    if ran not in ("ok", "failed"):
+        raise ApprovalError('ran must be "ok" or "failed".')
+    with store.tx() as c:
+        row = store.check_row(str(check_id), c=c)
+        if row is None:
+            return "unknown"
+        if not row["allowed"]:
+            return "not_allowed"
+        if row["result"]:
+            return "already"
+        store.set_check_result(str(check_id), ran, _one_line(error)[:300] if ran == "failed" else "", c=c)
+    return "recorded"
+
+
+# --- the user's decisions on the board page -----------------------------------------------------------
+
+
+def decide_write(store: Store, grant_id: int, approve: bool, scope: str = "once", note: str = "") -> None:
+    """The user's Approve or Decline on one blocked write. Approve can keep or narrow the scope the request asked
+    for, never widen it, and stays off when the request names another environment than the connection's."""
+    with store.tx() as c:
+        g = store.grant(grant_id, c=c)
+        if g is None or g.state != "pending" or not g.connection:
+            raise ApprovalError("That request isn't waiting for your approval any more.")
+        chosen = scope_of(scope)
+        if approve:
+            why = env_mismatch(g)
+            if why:
+                raise ApprovalError(why)
+            if g.scope == "once" and chosen == "until_revoked":
+                raise ApprovalError("This request asked for one write only, so it can only be approved once.")
+        now = store.clock()
+        store.update_grant(g.id, c=c, state="granted" if approve else "declined",
+                           scope=chosen if approve else g.scope, granted_by="you on the board page",
+                           granted_at=now, note=_one_line(note)[:1000])
+        # Approving a write blocked because the connection's environment changed accepts the new environment.
+        if approve and g.env_from:
+            store.pin_connection_env(g.client_id, g.connection, g.environment, now, c=c)
+        after_decision(store, g.debate_id, approve, c)
+
+
+def revoke(store: Store, grant_id: int) -> None:
+    """Revoke takes effect for every write that hasn't been checked yet, queued or waiting included."""
+    with store.tx() as c:
+        g = store.grant(grant_id, c=c)
+        if g is None or g.state != "granted" or not g.connection:
+            raise ApprovalError("There is no such approval.")
+        if g.revoked_at is None:
+            store.update_grant(g.id, c=c, revoked_at=store.clock(), revoked_by="you on the board page")
+
+
+def write_note(store: Store, d: Debate, turns: list[Turn]) -> str:
+    """What the user decided on this session's blocked writes since the worker's last post."""
+    since = next((t.finished_at for t in reversed(turns) if t.author != d.origin), 0)
+    decided = [g for g in store.grants(d.id) if g.connection and g.state != "pending" and (g.granted_at or 0) >= since]
+    if not decided:
+        return ""
+
+    def line(g: Grant) -> str:
+        out = (f"- {'APPROVED' if g.state == 'granted' else 'DECLINED'}: {g.action} on "
+               f"{g.connection_name or g.connection} ({g.environment}) for {g.client}")
+        if g.state == "granted":
+            out += ", once, with those exact details only" if g.scope == "once" else ", until the user revokes it"
+        return out + (f". The user's note: {g.note}" if g.note else "")
+
+    return ("The user decided on writes the board had blocked (the board checks again when each one runs; it may have "
+            "been revoked since):\n" + "\n".join(line(g) for g in decided)
+            + "\nDon't retry a declined write; list it under Blockers.")
+
+
+__all__ = ["ApprovalError", "new_check_key", "user_for_key", "ask_for_steps", "after_decision", "check_write",
+           "decide_write", "revoke", "write_note", "wait_reason_for", "report_result"]

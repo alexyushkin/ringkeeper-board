@@ -117,9 +117,9 @@ def approval_state(debate: Debate, turns: list[Turn], i: int) -> str:
     r = _result_before(turns, i)
     if r is None or not turns[r].open_issues:
         return "none"
-    st = debate.settings
-    if st.approval_turn == r and st.approval:
-        return st.approval if i < st.approval_decided_at else "after"
+    dec = debate.decision
+    if dec is not None and dec.result_turn_id == turns[r].id:
+        return dec.state if i < dec.decided_turns else "after"
     return "pending"
 
 

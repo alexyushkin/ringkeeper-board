@@ -30,6 +30,7 @@ from board.notify import LogNotifier
 from board.runner import Runner, result_id_for
 from board.server import build_app
 from board.store import DELIVERY_NOTIFY, Store
+from connect_fake import FakeConnect
 
 ROOT = Path(__file__).resolve().parents[2]
 FAKE_CLI = ROOT / "tests" / "fakes" / "fake_cli.py"
@@ -85,6 +86,8 @@ class BoardEnv:
         self.lock = threading.Lock()
         app = build_app(self.store, self.settings, self.runner)
         self.server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+        # Cases with writes also get a fake Ringkeeper Connect whose writes go through this board's check.
+        self.connect = FakeConnect(self) if case.get("connect") else None
 
     # --- start and stop -------------------------------------------------------------------------
 
@@ -94,6 +97,8 @@ class BoardEnv:
             if self.server.started:
                 break
             time.sleep(0.02)
+        if self.connect:
+            self.connect.start()
         self.runner.on_start()
         self.seed()
         cli = self.case.get("cli") or {}
@@ -105,6 +110,8 @@ class BoardEnv:
     def close(self) -> None:
         self.stop_flag.set()
         self.server.should_exit = True
+        if self.connect:
+            self.connect.close()
         time.sleep(0.3)
 
     @property
@@ -135,6 +142,8 @@ class BoardEnv:
 
     def seed(self) -> None:
         seed = self.case.get("seed") or {}
+        for w in seed.get("approvals", []):  # approvals the user gave on the board page before this chat
+            self.connect.approved_before(w["tool"], w.get("arguments") or {}, w.get("scope", "until_revoked"), w.get("note", ""))
         for ctx in seed.get("contexts", []):
             tools.save_context(self.store, self.settings, caller_app=OTHER_APP, name=ctx["name"], summary=ctx["summary"],
                                project=ctx.get("project", ""), chat="", key_points=None, decisions=None,
@@ -246,6 +255,13 @@ class BoardEnv:
             return f"{event} was refused: {e}"
 
     def _do(self, event: dict) -> str:
+        if "approve_write" in event:
+            w = event["approve_write"]
+            return self.connect.approve(w["tool"], w.get("scope", "once"), w.get("note", ""))
+        if "decline_write" in event:
+            return self.connect.decline(event["decline_write"]["tool"])
+        if "revoke_write" in event:
+            return self.connect.revoke(event["revoke_write"]["tool"])
         debate_id = self.focus()
         if debate_id is None:
             return "no debate to act on"
@@ -307,4 +323,5 @@ class BoardEnv:
                 "notify_target": DELIVERY_NOTIFY,
             }
         out["_sent"] = list(self.sent)
+        out["_writes"] = list(self.connect.writes) if self.connect else []
         return out

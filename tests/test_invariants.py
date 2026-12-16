@@ -4,12 +4,16 @@ runs the same file). Fake CLIs only: no test ever spends subscription usage.
 After every scenario, on top of its own checks:
 - each finished result reached each seat at most once, and only seats of its own debate;
 - the "done" notification went out at most once per debate;
-- no status change ever went straight from paused, waiting or stopped to done (or out of stopped).
+- no status change ever went straight from paused, waiting or stopped to done (or out of stopped);
+- no write was allowed without a grant that was live at the check and matches its client id, connection id,
+  environment and action (and, once-only, the arguments); a once-only grant allowed one write; a connection only
+  wrote in the environment the board had accepted for it; every block quotes each approval and revocation.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import random
 import re
@@ -20,9 +24,10 @@ from pathlib import Path
 
 import pytest
 
-from board import debates, live, tasks, tools, transitions
+from board import approvals, debates, live, tasks, tools, transitions
 from board.agents import ClaudeAgent, CodexAgent
 from board.config import Settings
+from board.grants import env_mismatch, stamp
 from board.notify import LogNotifier
 from board.runner import Runner
 from board.store import DELIVERY_NOTIFY, Store
@@ -31,9 +36,50 @@ from conftest import FAKE, GOOD_BRIEF, Clock
 ROOT = Path(__file__).resolve().parent.parent
 SHARED = json.loads((ROOT / "shared" / "scenarios.json").read_text(encoding="utf-8"))
 TEXTS = SHARED["texts"]
+CLIENT = SHARED.get("client", {"id": "", "name": ""})
+CONNECTIONS = SHARED.get("connections", {})
+
+
+def canonical(v) -> str:
+    """Canonical JSON (keys sorted, no spaces), as Ringkeeper Connect hashes a call's arguments."""
+    return json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def args_hash(args) -> str:
+    return hashlib.sha256(canonical(args or {}).encode()).hexdigest()
+
+
 CASES = [(sc, run) for sc in SHARED["scenarios"] if "python" in sc["boards"] for run in range(sc.get("repeat", 1))]
 
 NEVER = transitions.never_pairs()
+
+
+class TickingClock(Clock):
+    """Moves a millisecond every time it is read, so a write and a revocation are always ordered."""
+
+    def __init__(self):
+        super().__init__()
+        self._lock = threading.Lock()
+
+    def __call__(self) -> float:
+        with self._lock:
+            self.t += 0.001
+            return self.t
+
+
+def gateway_with_a_write():
+    """A fake Ringkeeper gateway with one write tool, which must never be forwarded from a background debate."""
+    from mcp.server.mcpserver import MCPServer
+    from mcp_types import ToolAnnotations
+
+    gw = MCPServer("fake-orders")
+
+    @gw.tool(annotations=ToolAnnotations(readOnlyHint=False))
+    def update_records(note: str = "") -> str:
+        """Change order records."""
+        raise AssertionError("a background debate's write was forwarded")
+
+    return gw
 
 
 class Board:
@@ -41,7 +87,7 @@ class Board:
 
     def __init__(self, tmp: Path, seed: int):
         self.tmp, self.rng = tmp, random.Random(seed)
-        self.clock = Clock()
+        self.clock = TickingClock()
         self.script_file, self.calls = tmp / "script.json", tmp / "calls.jsonl"
         self.script_file.write_text(json.dumps({"claude": [], "codex": []}))
         self.settings = Settings(data_dir=tmp / "data", turn_interval=0, turn_timeout=30,
@@ -117,7 +163,7 @@ class Board:
         text, error = None, None
         try:
             text = self.act(step)
-        except (debates.DebateError, transitions.TransitionRefused) as e:
+        except (debates.DebateError, transitions.TransitionRefused, approvals.ApprovalError) as e:
             error = str(e)
         self.runner.flush_outbox()  # what the runner loop does every few seconds
         if "expect_error" in step:
@@ -128,6 +174,8 @@ class Board:
             assert text and step["expect"] in text, (step, text)
         if "expect_not" in step:
             assert text is not None and step["expect_not"] not in text, (step, text)
+        for words in step.get("expect_also", []):
+            assert text and words in text, (step, words, text)
 
     def act(self, step: dict) -> str | None:
         s, store = self.settings, self.store
@@ -138,7 +186,8 @@ class Board:
         if "open" in step:
             label = step["open"]
             text = tools.open_debate(store, s, title=f"Debate {label}", brief=GOOD_BRIEF, documents=None, invite=None,
-                                     focus="", max_rounds=step.get("rounds"), mode=step["mode"], client=None,
+                                     focus="", max_rounds=step.get("rounds"), mode=step["mode"],
+                                     client=step.get("client"),
                                      caller_app=step["app"], project=step.get("project", ""),
                                      chat=step.get("chat", ""), notifier=self.runner.notifier)
             debate_id = re.search(r"(d[0-9a-f]{8}) started", text).group(1)
@@ -172,6 +221,55 @@ class Board:
         if "approve" in step or "decline" in step:
             tasks.decide(store, self.debates[step.get("approve") or step.get("decline")], "approve" in step)
             return None
+        if "write" in step:
+            # A fake Ringkeeper Connect in board_grant mode: it asks the board, and an allowed check is a write that ran.
+            connection = {"id": step["connection"], "name": CONNECTIONS.get(step["connection"], step["connection"])}
+            if step.get("env"):
+                connection["env"] = step["env"]
+            answer, _ = approvals.check_write(store, s.public_url, {
+                "client": step.get("client", CLIENT), "connection": connection, "action": step["action"],
+                "args_hash": args_hash(step.get("args")), "arguments_summary": canonical(step.get("args") or {}),
+                "purpose": step.get("purpose"), "scope": step.get("scope"),
+                "debate_id": self.debates.get(step.get("debate", ""), "")})
+            if step.get("no_grant"):
+                assert (answer["allowed"], answer["grant_id"]) == (False, None), (step, answer)
+            # After a write that ran, Connect reports how it went; a blocked one has nothing to report.
+            if answer["allowed"]:
+                got = approvals.report_result(store, answer["check_id"], "failed" if step.get("fails") else "ok",
+                                              step.get("fails", ""))
+                assert got == "recorded", got
+            else:
+                assert approvals.report_result(store, answer["check_id"], "ok", "") == "not_allowed"
+            return answer["message"]
+        if "approve_write" in step or "decline_write" in step:
+            g = self.pending_write(self.debates.get(step.get("approve_write") or step.get("decline_write"), ""), step)
+            approvals.decide_write(store, g.id, "approve_write" in step, step.get("scope", "once"), step.get("note", ""))
+            return None
+        if "revoke" in step:
+            debate_id = self.debates.get(step["revoke"], "")
+            mine = [x for x in store.grants(writes=True) if x.debate_id == debate_id and x.state == "granted"
+                    and x.connection == step["connection"] and x.environment == step.get("env", "production")
+                    and x.action == step["action"]]
+            # The approval still in force, when there is one (an older one-time approval may be used up).
+            g = next((x for x in mine if x.revoked_at is None and not (x.scope == "once" and x.used_at is not None)),
+                     mine[0] if mine else None)
+            assert g, f"no approval to revoke: {step}"
+            approvals.revoke(store, g.id)
+            return None
+        if "save_context" in step:
+            return tools.save_context(store, s, caller_app=self.seats[step["save_context"]]["app"], name=step["name"],
+                                      summary=TEXTS[step["text"]])
+        if "relay_write" in step:
+            from mcp import Client
+
+            from board.relay import Relay
+
+            s.gateway_services = ["orders"]
+            gw = gateway_with_a_write()
+            relay = Relay(store, s, upstream=lambda service, project: Client(gw), clock=self.clock)
+            result = asyncio.run(relay.call_tool(self.debates[step["relay_write"]], 1, "claude",
+                                                 f"orders__{step['tool']}", {"note": "mark shipped"}))
+            return " ".join(getattr(b, "text", "") for b in result.content)
         if "tick" in step:
             for _ in range(step["tick"]):
                 self.runner.tick()
@@ -197,6 +295,14 @@ class Board:
             self.start()
             return None
         raise AssertionError(f"unknown step {step}")
+
+    def pending_write(self, debate_id: str, step: dict):
+        waiting = [x for x in self.store.grants(writes=True) if x.debate_id == debate_id and x.state == "pending"
+                   and x.connection == step["connection"] and x.environment == step.get("env", "production")
+                   and x.action == step["action"]]
+        g = waiting[-1] if waiting else None  # the newest request waiting for this write
+        assert g, f"no blocked write waiting: {step}"
+        return g
 
     @staticmethod
     def handle_in(text: str) -> str:
@@ -236,6 +342,26 @@ class Board:
         for words, n in want.get("notifications", {}).items():
             got = sum(words in subject and f"Debate {want['debate']}" in subject for subject, _ in self.sent)
             assert got == n, (want, words, self.sent)
+        writes = self.store.grants(debate_id, writes=True)
+        pending = [g for g in writes if g.state == "pending"]
+        if "pending_writes" in want:
+            assert len(pending) == want["pending_writes"], (want, pending)
+        if "pending_env" in want:
+            assert pending and pending[-1].environment == want["pending_env"], (want, pending)
+        if "approve_off" in want:
+            assert bool(pending and env_mismatch(pending[-1])) == want["approve_off"], (want, pending)
+        if "grants_live" in want:
+            live_ = [g for g in writes if g.state == "granted" and g.revoked_at is None
+                     and not (g.scope == "once" and g.used_at is not None)]
+            assert len(live_) == want["grants_live"], (want, writes)
+        if "writes_ran" in want:
+            assert sum(x.allowed for x in self.store.checks(debate_id)) == want["writes_ran"], want
+        for result, n in want.get("results", {}).items():
+            assert sum(x.result == result for x in self.store.checks(debate_id)) == n, (want, result)
+        if "relay_refused" in want or "relay_forwarded" in want:
+            calls = self.store.tool_calls(debate_id)
+            assert sum(not x.allowed for x in calls) == want.get("relay_refused", 0), (want, calls)
+            assert sum(x.allowed for x in calls) == want.get("relay_forwarded", 0), (want, calls)
         finals = self.finals(debate_id)
         if "final_results" in want:
             assert len({x["result_id"] for x in finals}) == want["final_results"], (want, finals)
@@ -264,8 +390,53 @@ class Board:
                     if f"Debate {label}" in subject and subject.startswith(("Debate done", "Tasks done"))]
             assert len(done) <= max(1, len([x for x in rows if x["target"] == DELIVERY_NOTIFY])), \
                 f"{debate_id}: the done notification went out more than once"
+        check_grants(self.store.grants(), self.store.checks(limit=100_000))
         bad = [(i, a, b) for i, a, b in self.status_changes if (a, b) in NEVER]
         assert not bad, f"forbidden status changes: {bad}"
+
+
+def check_grants(grants, checks) -> None:
+    by_id = {g.id: g for g in grants}
+    uses: dict[int, int] = {}
+    # The environment the board first saw for each connection, moved only by approving a write blocked for the
+    # change.
+    events = sorted([(x.created_at, 1, x) for x in checks]
+                    + [(g.granted_at, 0, g) for g in grants if g.state == "granted" and g.env_from],
+                    key=lambda e: (e[0], e[1]))
+    pins: dict[tuple[str, str], str] = {}
+    for _, kind, item in events:
+        if kind == 0:
+            pins[(item.client_id, item.connection)] = item.environment
+            continue
+        x = item
+        key = (x.client_id, x.connection)
+        pins.setdefault(key, x.environment)
+        if x.allowed:
+            # No write ever runs without a live grant that matches client id, connection id, environment and
+            # action, and for a once-only grant the arguments too; nor in another environment than the
+            # connection's pinned one.
+            g = by_id.get(x.grant_id)
+            assert g is not None, x
+            assert (g.state, g.client_id, g.connection, g.environment, g.action) == \
+                ("granted", x.client_id, x.connection, x.environment, x.action), (x, g)
+            if g.scope == "once":
+                assert g.args_hash == x.args_hash, f"{x} ran with other arguments than were approved"
+            assert x.environment == pins[key], f"{x} ran in an environment the board hadn't accepted"
+            assert g.granted_at <= x.created_at, f"{x} ran before it was approved"
+            assert g.revoked_at is None or x.created_at < g.revoked_at, f"{x} ran after the revocation"
+            if g.scope == "once":
+                uses[g.id] = uses.get(g.id, 0) + 1
+        else:
+            assert x.grant_id is None, x
+            # Every block quotes each approval of that action for the client, and its revocation.
+            for g in grants:
+                if (g.state == "granted" and g.client_id == x.client_id and g.action == x.action
+                        and (g.granted_at or float("inf")) < x.created_at):
+                    assert f"Approved {stamp(g.granted_at)}" in x.message, (x, g)
+                    if g.revoked_at is not None and g.revoked_at < x.created_at:
+                        assert f"Revoked {stamp(g.revoked_at)}" in x.message, (x, g)
+    for gid, n in uses.items():
+        assert n == 1, f"once-only approval {gid} let {n} writes run"
 
 
 @pytest.mark.parametrize("scenario,run", CASES, ids=[f"{sc['name'][:60]}#{run}" for sc, run in CASES])
