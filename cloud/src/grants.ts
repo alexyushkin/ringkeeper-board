@@ -146,7 +146,8 @@ export function blockMessage(grants: Grant[], w: { clientId: string; client: str
   else if (!related.length) reason = `nothing approves ${action} on ${connectionName || connection} (${env}) for ${client}`;
   else if (!here.length) reason = `${env} isn't covered`;
   else if (here.some((g) => live(g) && g.scope === "once")) reason = `the one-time approval for ${env} was for other details: only the exact call that was approved can run`;
-  else if (here.every((g) => g.revokedAt != null)) reason = `the approval for ${env} was revoked`;
+  // The newest approval says why: revoked, or (a one-time one) already used.
+  else if (here[0].revokedAt != null) reason = `the approval for ${env} was revoked`;
   else reason = `the one-time approval for ${env} was already used`;
   const lines = related.slice(0, 5).map((g) => history(g, now));
   return [

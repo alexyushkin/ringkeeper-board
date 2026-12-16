@@ -183,7 +183,7 @@ def block_message(grants: list[Grant], client_id: str, client: str, connection: 
         reason = f"{env} isn't covered"
     elif any(live(g) and g.scope == "once" for g in here):
         reason = f"the one-time approval for {env} was for other details: only the exact call that was approved can run"
-    elif all(g.revoked_at is not None for g in here):
+    elif here[0].revoked_at is not None:  # the newest approval says why: revoked, or (one-time) already used
         reason = f"the approval for {env} was revoked"
     else:
         reason = f"the one-time approval for {env} was already used"

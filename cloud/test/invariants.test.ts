@@ -154,7 +154,9 @@ class Board {
       return (c.decideWrite(g.id, !!step.approve_write, step.scope ?? "once", step.note ?? ""), null);
     }
     if (step.revoke) {
-      const g = c.allGrants().find((x) => x.debateId === (this.debates[step.revoke] ?? "") && x.state === "granted" && x.connection === step.connection && x.environment === (step.env ?? "production") && x.action === step.action);
+      const mine = c.allGrants().filter((x) => x.debateId === (this.debates[step.revoke] ?? "") && x.state === "granted" && x.connection === step.connection && x.environment === (step.env ?? "production") && x.action === step.action);
+      // The approval still in force, when there is one (an older one-time approval may be used up).
+      const g = mine.find((x) => x.revokedAt == null && !(x.scope === "once" && x.usedAt != null)) ?? mine[0];
       if (!g) throw new Error(`no approval to revoke: ${JSON.stringify(step)}`);
       return (c.revokeGrant(g.id), null);
     }
@@ -165,7 +167,8 @@ class Board {
   }
 
   private pendingWrite(debateId: string, step: Step) {
-    const g = this.core.allGrants().find((x) => x.debateId === debateId && x.state === "pending" && x.connection === step.connection && x.environment === (step.env ?? "production") && x.action === step.action);
+    // The newest request waiting for this write.
+    const g = this.core.allGrants().filter((x) => x.debateId === debateId && x.state === "pending" && x.connection === step.connection && x.environment === (step.env ?? "production") && x.action === step.action).at(-1);
     if (!g) throw new Error(`no blocked write waiting: ${JSON.stringify(step)}`);
     return g;
   }

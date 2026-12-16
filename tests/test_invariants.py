@@ -247,9 +247,12 @@ class Board:
             return None
         if "revoke" in step:
             debate_id = self.debates.get(step["revoke"], "")
-            g = next((x for x in store.grants(writes=True) if x.debate_id == debate_id and x.state == "granted"
-                      and x.connection == step["connection"] and x.environment == step.get("env", "production")
-                      and x.action == step["action"]), None)
+            mine = [x for x in store.grants(writes=True) if x.debate_id == debate_id and x.state == "granted"
+                    and x.connection == step["connection"] and x.environment == step.get("env", "production")
+                    and x.action == step["action"]]
+            # The approval still in force, when there is one (an older one-time approval may be used up).
+            g = next((x for x in mine if x.revoked_at is None and not (x.scope == "once" and x.used_at is not None)),
+                     mine[0] if mine else None)
             assert g, f"no approval to revoke: {step}"
             approvals.revoke(store, g.id)
             return None
@@ -294,9 +297,10 @@ class Board:
         raise AssertionError(f"unknown step {step}")
 
     def pending_write(self, debate_id: str, step: dict):
-        g = next((x for x in self.store.grants(writes=True) if x.debate_id == debate_id and x.state == "pending"
-                  and x.connection == step["connection"] and x.environment == step.get("env", "production")
-                  and x.action == step["action"]), None)
+        waiting = [x for x in self.store.grants(writes=True) if x.debate_id == debate_id and x.state == "pending"
+                   and x.connection == step["connection"] and x.environment == step.get("env", "production")
+                   and x.action == step["action"]]
+        g = waiting[-1] if waiting else None  # the newest request waiting for this write
         assert g, f"no blocked write waiting: {step}"
         return g
 

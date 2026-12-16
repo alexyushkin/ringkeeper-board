@@ -485,7 +485,13 @@
         {"write": "B", "debate": "A", "connection": "orders-staging", "env": "staging", "action": "update_records", "args": {"ids": [101, 102, 103], "status": "shipped"}, "expect": "Blocked: the one-time approval for staging was for other details", "expect_also": ["'just those two'"]},
         {"write": "B", "debate": "A", "connection": "orders-staging", "env": "staging", "action": "update_records", "args": {"status": "shipped", "ids": [101, 102]}, "expect": "Allowed"},
         {"write": "B", "debate": "A", "connection": "orders-staging", "env": "staging", "action": "update_records", "args": {"ids": [101, 102], "status": "shipped"}, "expect": "Blocked: the one-time approval for staging was already used"},
-        {"expect": {"debate": "A", "writes_ran": 1, "grants_live": 0, "results": {"ok": 1}}}
+        {"expect": {"debate": "A", "writes_ran": 1, "grants_live": 0, "results": {"ok": 1}}},
+        {"write": "B", "debate": "A", "connection": "orders-staging", "env": "staging", "action": "update_records", "args": {"ids": [104]}, "scope": "until_revoked", "expect": "Blocked: the one-time approval for staging was already used"},
+        {"approve_write": "A", "connection": "orders-staging", "env": "staging", "action": "update_records", "scope": "until_revoked", "note": "any staging order"},
+        {"write": "B", "debate": "A", "connection": "orders-staging", "env": "staging", "action": "update_records", "args": {"ids": [104]}, "expect": "Allowed"},
+        {"revoke": "A", "connection": "orders-staging", "env": "staging", "action": "update_records"},
+        {"write": "B", "debate": "A", "connection": "orders-staging", "env": "staging", "action": "update_records", "args": {"ids": [105]}, "expect": "Blocked: the approval for staging was revoked", "expect_also": ["'just those two'", "'any staging order'", "Used", "Revoked"]},
+        {"expect": {"debate": "A", "writes_ran": 2, "grants_live": 0}}
       ]
     },
     {
