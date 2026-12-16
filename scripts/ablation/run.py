@@ -85,7 +85,7 @@ def run_arm(case: dict, arm: str, folder: Path, cfg: ChatConfig, budget: Budget)
             extra = {} if cfg.real else {"ABLATION_CASE": str(case_file), "ABLATION_MESSAGE": str(i),
                                          "ABLATION_FOCUS": env.focus_seed or ""}
             turn = run_message(cfg, folder, msg["text"], env.mcp_url, token, session, folder / f"message-{i + 1}.log",
-                               extra)
+                               extra, connect_url=env.connect.url if env.connect else None)
             session = turn.session_id or session
             time.sleep(0.5)  # let the board's loop settle (deliveries, outbox)
             snap = env.snapshot()

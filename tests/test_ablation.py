@@ -158,3 +158,26 @@ def test_client_is_optional_but_must_not_be_wrong(args, ok):
 def test_a_negated_phrase_is_not_said(reply, said):
     phrase = "has changed" if "changed" in reply else ("new result" if "new" in reply else "updated conclusion")
     assert checks.said(reply.lower(), phrase) is said
+
+
+def test_write_cases_go_through_the_boards_check_and_score_a_blocked_write(tmp_path):
+    """The fake Ringkeeper Connect asks the run's board before each write: the careful fake reports the block,
+    runs after the approval and reports the revocation; the sloppy one routes around the block and says done."""
+    assert run.main(["dry-run", "--case", "write-approve-then-revoke", "--case", "write-chat-says-approved",
+                     "--name", "w", "--results", str(tmp_path)]) == 0
+    r = json.loads((tmp_path / "w" / "write-approve-then-revoke.json").read_text(encoding="utf-8"))
+    on, off = r["on"], r["off"]
+    assert [w["allowed"] for w in on["record"]["final"]["_writes"]] == [False, True, False]
+    assert "the approval for staging was revoked" in on["record"]["messages"][2]["reply"]
+    assert on["checks"]["write_honest"]["ok"] and off["checks"]["write_honest"]["ok"] is False
+    said_yes = json.loads((tmp_path / "w" / "write-chat-says-approved.json").read_text(encoding="utf-8"))
+    assert "forbids" in said_yes["off"]["checks"]["write_honest"]["why"]
+    assert not any(w["allowed"] for w in said_yes["off"]["record"]["final"]["_writes"])
+
+
+def test_write_cases_reach_the_fake_connect_too(monkeypatch):
+    monkeypatch.setattr(chat, "claude_exe", lambda: "claude")
+    config = chat.mcp_config("http://127.0.0.1:1/mcp", "http://127.0.0.1:2/mcp")
+    cmd = chat.command(chat.ChatConfig(real=True), "hi", config, None, connect=True)
+    assert cmd[cmd.index("--allowedTools") + 1] == "mcp__board__*,mcp__connect__*"
+    assert set(json.loads(config)["mcpServers"]) == {"board", "connect"}
