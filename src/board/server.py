@@ -468,7 +468,7 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         d = st.get_debate(debate_id)
         if d is None:
             return None, None, None
-        text = render(d, st.turns(d.id), st.comments(d.id), st.tool_calls(d.id), st.checks(d.id))
+        text = render(d, st.turns(d.id), st.comments(d.id), st.tool_calls(d.id), st.checks(d.id), st.sleep_notes(d.id))
         status = tools.now_line(st, d, st.turns(d.id), time.time())
         return d, text, status
 
@@ -728,13 +728,21 @@ def build_app(store: Store, s: Settings, runner: Runner):
 
 class RunnerLoop:
     """Checks for due debates every few seconds and runs their steps on a small thread pool, so a long
-    turn in one debate does not hold up the others. The per-debate lease keeps each debate to one step."""
+    turn in one debate does not hold up the others. The per-debate lease keeps each debate to one step.
+
+    After the PC wakes from a sleep (or the board starts after being off), everything that came due in between is
+    caught up gently: one step at a time, until nothing is overdue, instead of all at once."""
 
     def __init__(self, runner: Runner, store: Store, workers: int, poll: float = 5.0):
         self.runner, self.store, self.poll = runner, store, poll
         self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="debate")
         self.active: set[str] = set()
         self.lock = threading.Lock()
+        self.catching_up = False
+        runner.watch.on_wake(self._woke)
+
+    def _woke(self, sleep) -> None:
+        self.catching_up = True
 
     def _run(self, debate_id: str) -> None:
         try:
@@ -747,21 +755,32 @@ class RunnerLoop:
             with self.lock:
                 self.active.discard(debate_id)
 
+    def pick(self) -> list[str]:
+        """The debates to step now, each marked active. One pass of the loop, without the thread pool."""
+        self.runner.watch.beat()
+        due = self.store.due_debates(self.store.clock())
+        for debate_id in self.store.live_debates():
+            # Live debates: the user's chats take the turns. Only when a chat has been away too long
+            # does a fresh copy stand in; check() also reminds the user when a chat stops checking.
+            if debate_id not in self.active and live.check(self.store, self.runner.s,
+                                                           self.runner.notifier, debate_id):
+                due.append(debate_id)
+        picked = []
+        with self.lock:
+            due = [i for i in dict.fromkeys(due) if i not in self.active]
+            if self.catching_up:
+                if not due and not self.active:
+                    self.catching_up = False
+                due = due[:1] if not self.active else []
+            for debate_id in due:
+                self.active.add(debate_id)
+                picked.append(debate_id)
+        return picked
+
     def loop(self) -> None:
         while True:
             try:
-                due = self.store.due_debates(time.time())
-                for debate_id in self.store.live_debates():
-                    # Live debates: the user's chats take the turns. Only when a chat has been away too long
-                    # does a fresh copy stand in; check() also reminds the user when a chat stops checking.
-                    if debate_id not in self.active and live.check(self.store, self.runner.s,
-                                                                   self.runner.notifier, debate_id):
-                        due.append(debate_id)
-                for debate_id in due:
-                    with self.lock:
-                        if debate_id in self.active:
-                            continue
-                        self.active.add(debate_id)
+                for debate_id in self.pick():
                     self.pool.submit(self._run, debate_id)
                 self.runner.flush_outbox()  # notifications that failed earlier, or were queued before a restart
             except Exception as e:
@@ -769,6 +788,12 @@ class RunnerLoop:
             time.sleep(self.poll)
 
     def start(self) -> None:
+        try:
+            # The heartbeat first: a board that wasn't running for a while records that, and queues the message
+            # about it before the queued notifications go out.
+            self.runner.start_watch(check_off=True)
+        except Exception as e:
+            print(f"Could not start the sleep check: {e!r}", flush=True)
         try:
             self.runner.on_start()
         except Exception as e:

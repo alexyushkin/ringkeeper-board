@@ -5,6 +5,7 @@ row; a broken answer format gets one immediate retry."""
 from __future__ import annotations
 
 import socket
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ from board.context import build_context, prepare_workdir
 from board.engine import Step, finished_debating, latest, next_step, stop_reason
 from board.models import DISPLAY, Debate, Turn
 from board.notify import Notifier
+from board.sleep import WAKE_GRACE, Sleep, SleepWatch
 from board.store import Store
 from board.transitions import TransitionRefused
 from board.turnfmt import FormatError, Parsed, parse_conclusion, parse_signoff, parse_turn
@@ -56,6 +58,25 @@ class Runner:
         self.clock = clock
         self.sleep = sleep
         self.owner = f"{socket.gethostname()}:{uuid.uuid4().hex[:8]}"
+        self.watch = SleepWatch(store, settings.public_url)
+        if store.watch is None:
+            store.watch = self.watch
+        self.watch.on_wake(self._after_sleep)
+
+    def start_watch(self, check_off: bool = False) -> None:
+        """Start the heartbeat on its own thread. Only on the real clock: tests move a fake clock by hand, and a
+        jump of theirs is a sleep only when a test arms the watch itself."""
+        if self.clock is time.time:
+            self.watch.start(check_off)
+
+    def _after_sleep(self, sleep: Sleep) -> None:
+        """A sleep was just recorded: each debate that was running shows the line about it, on its page now and in
+        its transcript file here."""
+        if sleep.new:
+            for debate_id in sleep.debates:
+                self.safe_transcript(debate_id)
+            print(f"The board was asleep (or not running) for {round((sleep.woke_at - sleep.started_at) / 60)} "
+                  f"minutes. {len(sleep.debates)} debate(s) pick up where they left off.", flush=True)
 
     # --- paths -------------------------------------------------------------------------
 
@@ -68,7 +89,8 @@ class Runner:
     def write_transcript(self, debate_id: str) -> Path:
         d = self.store.get_debate(debate_id)
         text = transcript.render(d, self.store.turns(debate_id), self.store.comments(debate_id),
-                                 self.store.tool_calls(debate_id), self.store.checks(debate_id))
+                                 self.store.tool_calls(debate_id), self.store.checks(debate_id),
+                                 self.store.sleep_notes(debate_id))
         path = self.transcript_path(debate_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
@@ -83,12 +105,14 @@ class Runner:
         return out
 
     def run_forever(self, poll: float = 30) -> None:
+        self.start_watch()
         while True:
             self.tick()
             self.sleep(poll)
 
     def run_until_done(self, debate_id: str, on_event=print, max_sleep: float = 60) -> Debate:
         """Drive one debate in the foreground until it is done, stopped or paused."""
+        self.start_watch()
         announced = 0.0
         while True:
             d = self.store.get_debate(debate_id)
@@ -151,6 +175,8 @@ class Runner:
             out = self._store_success(d, st, result, parsed, started, now, turns)
         elif result.status == "limit":
             out = self._store_limit(d, st, result, now)
+        elif self.interrupted(result, started, now):
+            out = self._store_interrupted(d, st, result, now)
         else:
             out = self._store_failure(d, st, result, now)
         self.safe_transcript(debate_id)
@@ -206,6 +232,7 @@ class Runner:
             except FormatError as e:
                 problems = e.problems
         result.status = "failed"
+        result.format_error = True
         result.error = "The answer was not in the required format, even after one retry: " + "; ".join(problems)
         return result, None
 
@@ -263,6 +290,26 @@ class Runner:
             return StepOutcome("idle", "")
         return StepOutcome("waiting", reason)
 
+    def interrupted(self, result: AgentResult, started: float, now: float) -> bool:
+        """A CLI run that failed while the PC was asleep, or just after it woke (the network isn't back yet), was
+        cut off by the sleep. It is tried again, and never counts toward pausing the debate. A wrong answer
+        format is the model's own doing and always counts."""
+        if result.format_error:
+            return False
+        self.watch.beat()  # this run may be the first to notice the sleep
+        return result.slept > 0 or self.store.woke_near(started, now, WAKE_GRACE)
+
+    def _store_interrupted(self, d: Debate, st: Step, result: AgentResult, now: float) -> StepOutcome:
+        name = DISPLAY[st.author]
+        reason = f"{name}'s turn was cut off while the PC was asleep. Trying it again now."
+        with self.store.tx() as c:
+            if self.store.status_of(d.id, c) in ("stopped", "failed", "done", "paused"):
+                return StepOutcome("idle", "")
+            # The status stays as it is (running or finalizing), and the failure count doesn't change.
+            self.store.update_debate(d.id, c=c, next_run_at=now, wait_reason=reason,
+                                     last_error=f"Cut off by the sleep: {result.error or 'no answer'}")
+        return StepOutcome("interrupted", reason)
+
     def _store_failure(self, d: Debate, st: Step, result: AgentResult, now: float) -> StepOutcome:
         failures = d.failures + 1
         name = DISPLAY[st.author]
@@ -297,18 +344,37 @@ class Runner:
         queue_done(self.store, self.s, d, conclusion, signoff, c)
 
     def flush_outbox(self) -> int:
-        """Send queued notifications. One that fails stays queued and is tried again later, so a notification
-        survives a notifier outage or a restart. Returns how many went out."""
+        return flush_outbox(self.store, self.notifier)
+
+
+_FLUSHING = threading.Lock()
+
+
+def flush_outbox(store: Store, notifier: Notifier) -> int:
+    """Send queued notifications. One that fails stays queued and is tried again later, so a notification
+    survives a notifier outage, a sleep or a restart; a retry goes only to the notifiers that didn't get it yet.
+    One sender at a time in this process, so a send that a sleep froze halfway is never sent again by another
+    thread after waking. Returns how many went out."""
+    with _FLUSHING:
         sent = 0
-        for item in self.store.due_outbox(self.clock()):
-            if not self.store.claim_outbox(item["id"], self.clock()):
+        for item in store.due_outbox(store.clock()):
+            if not store.claim_outbox(item["id"], store.clock()):
                 continue
-            try:
-                self.notifier.send(item["subject"], item["body"], link=item["link"] or None, urgent=bool(item["urgent"]))
-            except Exception as e:
-                self.store.outbox_failed(item, repr(e), min(60 * 2 ** item["attempts"], 3600))
-                continue
-            self.store.outbox_sent(item)
+            retry_in = min(60 * 2 ** item["attempts"], 3600)
+            link, urgent = item["link"] or None, bool(item["urgent"])
+            if hasattr(notifier, "send_each"):
+                done = set(filter(None, (item.get("sent_to") or "").split(",")))
+                got, problems = notifier.send_each(item["subject"], item["body"], link, urgent, skip=frozenset(done))
+                if problems:
+                    store.outbox_failed(item, "; ".join(problems), retry_in, sent_to=",".join(sorted(done | set(got))))
+                    continue
+            else:
+                try:
+                    notifier.send(item["subject"], item["body"], link=link, urgent=urgent)
+                except Exception as e:
+                    store.outbox_failed(item, repr(e), retry_in)
+                    continue
+            store.outbox_sent(item)
             sent += 1
         return sent
 

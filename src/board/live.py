@@ -418,19 +418,23 @@ def check(store: Store, s: Settings, notifier, debate_id: str, now: float | None
         return True
     ready = _turn_ready_at(d, turns)
     seen = seat.last_seen or 0.0
-    silent = now - max(seen, ready)
+    # Awake time only: while the board's PC was asleep nobody could reach it, so that time is no one's silence.
+    since = max(seen, ready)
+    silent = now - since - store.asleep_between(since, now)
+    away = now - seen - store.asleep_between(seen, now)
     if silent >= s.live_wait and stand_ins:
         store.set_seat(d.id, st.author, stand_in=True)
         app = DISPLAY[st.author]
-        _notify(notifier, f"Fresh {app} copy standing in: {d.title}",
+        _notify(store, notifier, f"standin:{d.id}:{st.author}:{len(turns)}:{int(now)}",
+                f"Fresh {app} copy standing in: {d.title}",
                 f"Your {app} chat didn't answer for {s.live_wait // 60} minutes, so a fresh {app} copy is taking "
                 f"its turns. To bring your chat back, open it and say: continue the board debate {d.id}.",
                 s, d.id)
         return True
-    if seat.joined and seat.nudged_for != len(turns) and now - seen >= s.live_nudge and silent >= s.live_nudge:
+    if seat.joined and seat.nudged_for != len(turns) and away >= s.live_nudge and silent >= s.live_nudge:
         store.set_seat(d.id, st.author, nudged_for=len(turns))
         app = DISPLAY[st.author]
-        _notify(notifier, f"Your {app} chat stopped: {d.title}",
+        _notify(store, notifier, f"nudge:{d.id}:{st.author}:{len(turns)}", f"Your {app} chat stopped: {d.title}",
                 f"It's your {app} chat's turn, but it stopped checking the board. Open it and say: continue the "
                 f"board debate {d.id}."
                 + (f" Otherwise a fresh {app} copy takes over in {max(1, int((s.live_wait - silent) // 60))} "
@@ -438,13 +442,16 @@ def check(store: Store, s: Settings, notifier, debate_id: str, now: float | None
     return False
 
 
-def _notify(notifier, subject: str, body: str, s: Settings, debate_id: str, link: str | None = None) -> None:
+def _notify(store: Store, notifier, key: str, subject: str, body: str, s: Settings, debate_id: str,
+            link: str | None = None) -> None:
+    """Through the outbox, like every other notification: one that can't go out now (the network is still coming
+    back after a sleep) is tried again until it does, and goes out once."""
     if notifier is None:
         return
-    try:
-        notifier.send(subject, body, link=link or f"{s.public_url}/d/{debate_id}")
-    except Exception as e:
-        print(f"Could not send a live-debate reminder: {e!r}", flush=True)
+    from board.runner import flush_outbox
+
+    store.enqueue(debate_id, key, subject, body, link=link or f"{s.public_url}/d/{debate_id}")
+    flush_outbox(store, notifier)
 
 
 def status_line(store: Store, d: Debate, st: Step | None) -> str | None:

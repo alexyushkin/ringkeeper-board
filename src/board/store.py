@@ -11,11 +11,15 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from board import transitions
 from board.grants import Check, Grant
 from board.models import Comment, Debate, DebateSettings, Decision, Document, SavedContext, Seat, ToolCall, Turn
 from board.transitions import TransitionRefused
+
+if TYPE_CHECKING:
+    from board.sleep import Sleep
 
 SCHEMA_VERSION = 5
 
@@ -225,6 +229,19 @@ CREATE TABLE IF NOT EXISTS check_keys (
     key_hash TEXT NOT NULL UNIQUE,
     made_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS sleeps (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    started_at REAL NOT NULL,
+    ended_at REAL NOT NULL,
+    woke_at REAL NOT NULL,
+    detected_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sleep_debates (
+    sleep_id INTEGER NOT NULL REFERENCES sleeps(id) ON DELETE CASCADE,
+    debate_id TEXT NOT NULL REFERENCES debates(id) ON DELETE CASCADE,
+    PRIMARY KEY (sleep_id, debate_id)
+);
 """
 
 DELIVERY_NOTIFY = "notify"  # the delivery target for the phone notification
@@ -278,6 +295,10 @@ def _add_v4(conn: sqlite3.Connection, now: float) -> None:
 
 
 _GRANT_COLUMNS = {
+    # Not grant columns, but added the same way: when the current lease was taken, and which notifiers already
+    # got a queued notification.
+    "debates": [("lease_at", "REAL NOT NULL DEFAULT 0")],
+    "outbox": [("sent_to", "TEXT NOT NULL DEFAULT ''")],
     "grants": [("client_id", "TEXT NOT NULL DEFAULT ''"), ("args_hash", "TEXT NOT NULL DEFAULT ''"),
                ("env_from", "TEXT NOT NULL DEFAULT ''")],
     "grant_checks": [("client_id", "TEXT NOT NULL DEFAULT ''"), ("args_hash", "TEXT NOT NULL DEFAULT ''"),
@@ -287,7 +308,8 @@ _GRANT_COLUMNS = {
 
 
 def _add_grant_columns(conn: sqlite3.Connection) -> None:
-    """Columns a board file from an earlier copy of version 5 (a test build) doesn't have yet."""
+    """Columns a board file from an earlier copy of version 5 (a test build, or one from before sleep handling)
+    doesn't have yet."""
     for table, cols in _GRANT_COLUMNS.items():
         have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
         for name, kind in cols:
@@ -384,6 +406,7 @@ class Store:
         self.clock = clock
         self.user_id: int | None = None
         self.backup: Path | None = None
+        self.watch = None  # the runner's SleepWatch, when one is running
         self.path.parent.mkdir(parents=True, exist_ok=True)
         version = stored_version(self.path)
         if version is not None and version < SCHEMA_VERSION:
@@ -516,6 +539,7 @@ class Store:
     def _with_decision(self, c: sqlite3.Connection, d: Debate) -> Debate:
         if d.mode == "tasks":
             d.decision = self.decision(d.id, c)
+        d.asleep = self.asleep_between(d.settings.restarted_at or d.created_at, float("inf"), c=c)
         return d
 
     def get_debate(self, debate_id: str, c: sqlite3.Connection | None = None) -> Debate | None:
@@ -614,19 +638,119 @@ class Store:
     # --- per-debate lease: never two turns of one debate at once, even across processes ---
 
     def acquire_lease(self, debate_id: str, owner: str, seconds: float) -> bool:
+        """Take the debate's lease for `seconds` of awake time. A lease taken before the PC slept is still held
+        after it wakes: its holder is alive and carries on, so the time asleep doesn't use the lease up."""
+        if self.watch is not None:
+            self.watch.beat()  # a sleep that just ended is recorded before anyone judges a lease by the clock
         now = self.clock()
         with self._conn() as c:
-            cur = c.execute(
-                """UPDATE debates SET lease_owner = ?, lease_until = ?
-                   WHERE id = ? AND (lease_until < ? OR lease_owner = ?)""",
-                (owner, now + seconds, debate_id, now, owner),
-            )
-            return cur.rowcount == 1
+            row = c.execute("SELECT lease_owner, lease_until, lease_at FROM debates WHERE id = ?",
+                            (debate_id,)).fetchone()
+            if row is None:
+                return False
+            if row["lease_owner"] and row["lease_owner"] != owner and row["lease_until"] >= now:
+                return False
+            if row["lease_owner"] and row["lease_owner"] != owner and row["lease_at"]:
+                # Only a sleep this process lived through counts: a holder that died while the board wasn't
+                # running ("off") never comes back, so its lease runs out by the clock.
+                held = row["lease_until"] - row["lease_at"]
+                awake = now - row["lease_at"] - self.asleep_between(row["lease_at"], now, kinds=("asleep",), c=c)
+                if awake < held:
+                    return False
+            c.execute("UPDATE debates SET lease_owner = ?, lease_until = ?, lease_at = ? WHERE id = ?",
+                      (owner, now + seconds, now, debate_id))
+            return True
 
     def release_lease(self, debate_id: str, owner: str) -> None:
         with self._conn() as c:
-            c.execute("UPDATE debates SET lease_owner = NULL, lease_until = 0 WHERE id = ? AND lease_owner = ?",
-                      (debate_id, owner))
+            c.execute("""UPDATE debates SET lease_owner = NULL, lease_until = 0, lease_at = 0
+                         WHERE id = ? AND lease_owner = ?""", (debate_id, owner))
+
+    # --- sleeps: time the board's PC was asleep, or the board wasn't running ---------------------
+
+    def heartbeat(self) -> float | None:
+        """When the board last saved its heartbeat."""
+        with self._conn() as c:
+            row = c.execute("SELECT value FROM meta WHERE key = 'heartbeat'").fetchone()
+        return float(row["value"]) if row else None
+
+    def save_heartbeat(self, now: float) -> None:
+        with self._conn() as c:
+            c.execute("INSERT OR REPLACE INTO meta VALUES ('heartbeat', ?)", (repr(now),))
+
+    def record_sleep(self, kind: str, started: float, ended: float, woke: float, public_url: str = "") -> Sleep:
+        """Store a sleep, in one transaction with a line for each debate that was running and, when it was long,
+        one phone message. A gap that starts just after the last sleep ended (the wall clock catching up late)
+        extends that sleep instead of making a second one."""
+        from board.sleep import MERGE_WITHIN, NOTIFY_AFTER, Sleep, phone_text
+
+        now = self.clock()
+        with self._conn() as c:
+            # The same sleep seen again: by a second board process, or as the wall clock catching up late.
+            last = c.execute("""SELECT * FROM sleeps WHERE started_at <= ? AND ended_at >= ?
+                                ORDER BY id DESC LIMIT 1""", (ended, started - MERGE_WITHIN)).fetchone()
+            if last is not None:
+                start = min(last["started_at"], started)
+                end, wake = max(last["ended_at"], ended), max(last["woke_at"], woke)
+                c.execute("UPDATE sleeps SET started_at = ?, ended_at = ?, woke_at = ? WHERE id = ?",
+                          (start, end, wake, last["id"]))
+                ids = [r[0] for r in c.execute("SELECT debate_id FROM sleep_debates WHERE sleep_id = ?",
+                                               (last["id"],))]
+                return Sleep(last["id"], last["kind"], start, end, wake, ids, new=False)
+            sleep_id = c.execute("""INSERT INTO sleeps (kind, started_at, ended_at, woke_at, detected_at)
+                                    VALUES (?,?,?,?,?)""", (kind, started, ended, woke, now)).lastrowid
+            ids = [r[0] for r in c.execute("""SELECT id FROM debates
+                                              WHERE status IN ('open','running','finalizing','waiting_limit')
+                                              ORDER BY created_at""")]
+            c.executemany("INSERT INTO sleep_debates (sleep_id, debate_id) VALUES (?, ?)",
+                          [(sleep_id, i) for i in ids])
+            if ids and woke - started >= NOTIFY_AFTER:
+                subject, body = phone_text(kind, started, woke, len(ids))
+                self.enqueue(ids[0], f"sleep:{sleep_id}", subject, body, link=f"{public_url}/" if public_url else "",
+                             c=c)
+        return Sleep(sleep_id, kind, started, ended, woke, ids)
+
+    def asleep_between(self, start: float, end: float, kinds: tuple[str, ...] = ("asleep", "off"),
+                       c: sqlite3.Connection | None = None) -> float:
+        """Seconds of start..end the board was asleep (or not running)."""
+        if end <= start:
+            return 0.0
+        marks = ",".join("?" * len(kinds))
+        with self._use(c) as c:
+            rows = c.execute(f"""SELECT started_at, ended_at FROM sleeps WHERE kind IN ({marks})
+                                 AND ended_at > ? AND started_at < ?""", (*kinds, start, end)).fetchall()
+        total, reach = 0.0, start  # the union of the overlaps, so two records of one sleep never count twice
+        for a, b in sorted((max(r["started_at"], start), min(r["ended_at"], end)) for r in rows):
+            if b > reach:
+                total += b - max(a, reach)
+                reach = b
+        return total
+
+    def woke_near(self, start: float, end: float, grace: float) -> bool:
+        """The board was asleep during start..end, or woke up less than `grace` seconds before start."""
+        with self._conn() as c:
+            row = c.execute("SELECT 1 FROM sleeps WHERE ended_at >= ? AND started_at <= ? LIMIT 1",
+                            (start - grace, end)).fetchone()
+        return row is not None
+
+    def sleeps(self, debate_id: str | None = None) -> list[Sleep]:
+        """Every sleep, or those a debate was running through, oldest first."""
+        from board.sleep import Sleep
+
+        with self._conn() as c:
+            if debate_id is None:
+                rows = c.execute("SELECT * FROM sleeps ORDER BY id").fetchall()
+            else:
+                self._guard(c, debate_id)
+                rows = c.execute("""SELECT s.* FROM sleeps s JOIN sleep_debates sd ON sd.sleep_id = s.id
+                                    WHERE sd.debate_id = ? ORDER BY s.id""", (debate_id,)).fetchall()
+        return [Sleep(r["id"], r["kind"], r["started_at"], r["ended_at"], r["woke_at"]) for r in rows]
+
+    def sleep_notes(self, debate_id: str) -> list[tuple[float, str]]:
+        """The "Paused while the PC was asleep" lines for a debate's page and transcript."""
+        from board.sleep import note_text
+
+        return [(x.started_at, note_text(x.kind, x.started_at, x.woke_at)) for x in self.sleeps(debate_id)]
 
     # --- documents, turns, comments ------------------------------------------------------
 
@@ -1016,10 +1140,13 @@ class Store:
                       (self.clock(), item["id"]))
             self.record_delivery(item["debate_id"], item["result_id"] or item["key"], DELIVERY_NOTIFY, item["subject"], c=c)
 
-    def outbox_failed(self, item: dict, error: str, retry_in: float) -> None:
+    def outbox_failed(self, item: dict, error: str, retry_in: float, sent_to: str | None = None) -> None:
+        """A send that didn't fully go through. `sent_to` names the notifiers that did get it, so the retry
+        goes only to the others."""
         with self._conn() as c:
-            c.execute("UPDATE outbox SET attempts = attempts + 1, last_error = ?, next_try_at = ? WHERE id = ?",
-                      (error[:300], self.clock() + retry_in, item["id"]))
+            c.execute("""UPDATE outbox SET attempts = attempts + 1, last_error = ?, next_try_at = ?,
+                         sent_to = COALESCE(?, sent_to) WHERE id = ?""",
+                      (error[:300], self.clock() + retry_in, sent_to, item["id"]))
 
     def retry_outbox_now(self) -> None:
         with self._conn() as c:

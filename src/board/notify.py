@@ -20,6 +20,8 @@ class Notifier(Protocol):
 
 
 class LogNotifier:
+    name = "log"
+
     def __init__(self, path: Path, echo: bool = True):
         self.path = path
         self.echo = echo
@@ -38,6 +40,8 @@ class LogNotifier:
 
 class NtfyNotifier:
     """Push to the ntfy app. Uses JSON publishing, so titles and text can hold any characters."""
+
+    name = "phone"
 
     def __init__(self, server: str, topic: str, token: str | None = None, timeout: float = 15, post=None):
         self.server = server.rstrip("/")
@@ -80,18 +84,33 @@ class Notifiers:
     def send(self, subject: str, body: str, link: str | None = None, urgent: bool = False) -> None:
         """Send to every notifier; one failing never stops the others. Raises afterwards if a phone push failed,
         so the board's outbox keeps the message and tries again later."""
-        problems = []
+        _, problems = self.send_each(subject, body, link, urgent)
+        if problems:
+            raise RuntimeError("; ".join(problems))
+
+    def send_each(self, subject: str, body: str, link: str | None = None, urgent: bool = False,
+                  skip: set[str] | frozenset[str] = frozenset()) -> tuple[list[str], list[str]]:
+        """Send to every notifier not in `skip`. Returns the names that got it and the problems, so a retry goes
+        only to the ones that failed and nobody gets the same message twice."""
+        sent, problems = [], []
         for n in self.notifiers:
+            name = notifier_name(n)
+            if name in skip:
+                continue
             try:
                 n.send(subject, body, link, urgent)
+                sent.append(name)
             except Exception as e:
                 problem = f"Could not send the notification '{subject}' ({type(n).__name__}): {e}"
                 print(problem, flush=True)
                 problems.append(problem)
                 if self.log and n is not self.log:
                     self.log.send("Notification not sent", problem)
-        if problems:
-            raise RuntimeError("; ".join(problems))
+        return sent, problems
+
+
+def notifier_name(n) -> str:
+    return getattr(n, "name", None) or type(n).__name__
 
 
 def build(s: Settings, echo: bool = True) -> Notifiers:

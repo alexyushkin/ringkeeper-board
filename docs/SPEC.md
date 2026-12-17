@@ -110,6 +110,16 @@ Background debates (Docker) stay read-only, always: the relay offers only read-o
 - Three real failures in a row pause the debate and notify the user. A broken answer format is retried once.
 - Every raw CLI output is logged for debugging.
 
+### When the PC sleeps (Docker board and desktop app)
+
+- A heartbeat on its own thread beats every 5 seconds. Two beats more than 2 minutes apart, by the wall clock or the monotonic clock, mean the board was asleep; the gap is stored in the `sleeps` table. Both clocks are compared because they act differently: on Windows both jump forward on wake; on Linux the monotonic clock doesn't count the sleep; under WSL2 (Docker Desktop) the wall clock can lag and catch up a few minutes later, which extends the same sleep instead of making a second one. When the board starts and its last saved beat is long past, the gap is stored as "wasn't running".
+- Awake time only: a CLI turn's 20-minute timeout (the board checks both clocks itself instead of Python's timeout), the live reminder (3 minutes) and stand-in (15 minutes), and a debate's time limit. A lease is held for awake time, so one taken before a sleep is never taken over after it; a lease whose process died while the board wasn't running runs out by the clock.
+- A CLI run that fails while the PC was asleep, or within 3 minutes of waking, was cut off by the sleep: it is tried again on the next pass and never counts toward the three failures. A wrong answer format always counts.
+- After waking (or starting after being off), everything that came due is caught up one step at a time until nothing is overdue.
+- No new statuses: a cut-off turn stays `running` (or `finalizing`) with a plain reason. Each debate that was running shows one line on its page and in its transcript ("Paused while the PC was asleep, 14:05 to 16:20."), and a sleep over 15 minutes with something running sends one phone message through the outbox.
+- Every notification, live reminders included, goes through the outbox, which remembers which notifiers already got it, so a retry after waking never sends the same message twice. One sender at a time per process.
+- Not covered: a system where neither clock moves until minutes after waking. Then nothing is noticed until the wall clock jumps, and a CLI failure in those minutes counts as a real one.
+
 ## Debate rules and formats
 
 - Roles swap each round: the proposer refines, the critic names at least 2 concrete weaknesses or better alternatives with evidence before it may agree.
@@ -130,7 +140,7 @@ OAuth 2.1 with dynamic client registration and PKCE, and a password page as the 
 
 ## Notifications
 
-Phone push through ntfy (free, no account), on a private topic. Sent through the outbox on: debate done, task session done, approval needed, paused after failures; also reminders to bring in or continue a chat. A message names the debate and links to the board page.
+Phone push through ntfy (free, no account), on a private topic. Sent through the outbox on: debate done, task session done, approval needed, paused after failures, a long sleep of the board's PC with something running; also reminders to bring in or continue a chat. A message names the debate and links to the board page.
 
 **Open:** the original spec asked for email over SMTP too; it was never built. Drop it from the plan, or build it if ntfy isn't enough.
 
@@ -146,6 +156,7 @@ Phone push through ntfy (free, no account), on a private topic. Sent through the
 - Tests never call the real `claude` or `codex`: fake CLI scripts return canned answers, so no test spends subscription usage.
 - `shared/scenarios.json` holds the handoff scenarios both boards run (clean run, repeated calls, cross-talk between debates, pause and stop races, task approval, a worker that stops, usage limits, racing runner steps, a crash before the notification). Each runs 20 times with random timing, and after each one the tests check that every result reached its chat once, the done notification went out at most once, and no status ever went from paused, waiting or stopped to done.
 - Unit tests cover the state machine, stop rules, brief validation, turn parsing and usage-limit backoff on both boards.
+- Sleep (`tests/test_sleep.py`): nine scenarios with a fake clock that jumps the way a sleep does on Windows, Linux and WSL2, 20 runs each: a sleep mid-CLI-turn, between ticks, 2 hours in a live debate, while waiting for a usage limit, with a queued notification, with a held lease, with several debates overdue, during finalizing, and a real CLI error after a clean wake (which still counts). Each checks that nothing is lost or duplicated, nothing fails or stands in falsely, and no status leaves the table.
 - **Checklist A/B** (`scripts/ablation/`): replays handoff prompts with the checklist on and off, each on a fresh board, scores both runs by code (delivered once, right debate, never "done" while it isn't, plus the checklist steps) and has a blind `claude -p` judge compare them, calibrated on pairs labeled by hand. Only the chat under test and the judge use a model; the debaters and the other chat are fakes. It has a dry run on fakes and a cap on Claude calls, and real runs use only approved cases. Its own tests run on fakes.
 
 ## Things that may need to change

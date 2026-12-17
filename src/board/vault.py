@@ -109,7 +109,8 @@ class Vault:
     def write_debate(self, store: Store, debate_id: str) -> Path:
         d = store.get_debate(debate_id)
         turns = store.turns(debate_id)
-        body = render(d, turns, store.comments(debate_id), store.tool_calls(debate_id), store.checks(debate_id))
+        body = render(d, turns, store.comments(debate_id), store.tool_calls(debate_id), store.checks(debate_id),
+                  store.sleep_notes(debate_id))
         conclusion = latest(turns, "conclusion")
         signoff = latest(turns, "signoff")
         top = ""
