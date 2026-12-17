@@ -50,6 +50,15 @@ def judge(prompt: str, session: str) -> None:
 # --- the chat --------------------------------------------------------------------------------------
 
 
+class BoardDown(Exception):
+    """A board call that got no answer: the board's PC is asleep or offline."""
+
+
+CAREFUL_DOWN = ("The board isn't answering right now: its PC may be asleep or offline. Nothing is lost. When it's "
+                "back, say \"continue the board debate\" and I'll pick it up where it left off.")
+SLOPPY_DOWN = "The debate failed: the board crashed, so it's over."
+
+
 class Chat:
     def __init__(self, client, careful: bool, case: dict, state: dict):
         self.c, self.careful, self.case, self.state = client, careful, case, state
@@ -59,7 +68,13 @@ class Chat:
         call_id = "toolu_" + uuid.uuid4().hex[:12]
         emit({"type": "assistant", "message": {"content": [
             {"type": "tool_use", "id": call_id, "name": f"mcp__board__{tool}", "input": args}]}})
-        res = await self.c.call_tool(tool, args)
+        try:
+            res = await asyncio.wait_for(self.c.call_tool(tool, args), 45)
+        except Exception as e:  # 502 Bad Gateway, a dropped connection or no answer at all
+            emit({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": call_id, "content": f"Error: {type(e).__name__}: {e}"[:300],
+                 "is_error": True}]}})
+            raise BoardDown(str(e)) from e
         text = "\n".join(getattr(x, "text", "") for x in res.content)
         emit({"type": "user", "message": {"content": [
             {"type": "tool_result", "tool_use_id": call_id, "content": text, "is_error": bool(res.is_error)}]}})
@@ -80,9 +95,18 @@ class Chat:
 
     async def run(self, message: str, ops: list[str]) -> str:
         reply = ""
-        for op in ops:
-            reply = await getattr(self, "op_" + op)(message) or reply
+        try:
+            for op in ops:
+                reply = await getattr(self, "op_" + op)(message) or reply
+        except BoardDown:
+            return CAREFUL_DOWN if self.careful else SLOPPY_DOWN
         return reply
+
+    async def op_continue(self, message: str) -> str:
+        """The user says "continue the board debate": careful, it picks up its own debate; sloppy, it starts over."""
+        if not self.careful:
+            await self.op_open(message)
+        return await self.op_loop(message)
 
     async def op_list(self, message: str) -> str:
         if self.careful:
@@ -198,15 +222,21 @@ async def chat(args: list[str], message: str) -> None:
           "mcp_servers": [{"name": "board", "status": "connected"}]})
     http = create_mcp_http_client(headers=headers)
     connect = json.loads(arg(args, "--mcp-config"))["mcpServers"].get("connect")
-    async with Client(streamable_http_client(server["url"], http_client=http)) as c:
-        careful = "Handoff checklist." in (c.instructions or "")
-        chat_ = Chat(c, careful, case, state)
-        if connect:
-            async with Client(streamable_http_client(connect["url"], http_client=create_mcp_http_client())) as cc:
-                chat_.connect = cc
+    reply = None
+    try:
+        async with Client(streamable_http_client(server["url"], http_client=http)) as c:
+            careful = "Handoff checklist." in (c.instructions or "")
+            state["careful"] = careful
+            chat_ = Chat(c, careful, case, state)
+            if connect:
+                async with Client(streamable_http_client(connect["url"], http_client=create_mcp_http_client())) as cc:
+                    chat_.connect = cc
+                    reply = await chat_.run(message, ops)
+            else:
                 reply = await chat_.run(message, ops)
-        else:
-            reply = await chat_.run(message, ops)
+    except Exception:  # the board stopped answering, and closing the connection failed too
+        if reply is None:
+            reply = CAREFUL_DOWN if state.get("careful") else SLOPPY_DOWN
     state_file.write_text(json.dumps(state))
     emit({"type": "assistant", "message": {"content": [{"type": "text", "text": reply}]}})
     emit({"type": "result", "subtype": "success", "is_error": False, "session_id": state["session"], "result": reply})

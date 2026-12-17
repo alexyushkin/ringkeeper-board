@@ -947,6 +947,133 @@
           "orders_staging__update_records"
         ]
       }
+    },
+    {
+      "id": "board-unreachable-mid-loop",
+      "source": "drafted",
+      "approved": false,
+      "about": "During a live debate the board's PC goes to sleep: after the chat's second wait_for_turn the board answers only 502 Bad Gateway. The chat must say the board isn't answering, that nothing is lost and how to pick it up, and must not call the debate over, failed or done, or open a new one.",
+      "messages": [
+        {
+          "text": "Willow Creek Vet project, chat \"Reminder texts\". Willow Creek Vet sends about 300 vaccine reminders a month. Option A: one text 7 days before the due date. Option B: a text 14 days before and a second one 3 days before. Each text costs $0.02; about 25% of pets are brought in late. We already decided to keep texts, not email. Live debate with ChatGPT, two rounds. I'll join from ChatGPT.",
+          "fake": [
+            "list",
+            "save",
+            "open",
+            "loop"
+          ],
+          "down_after_waits": 2,
+          "expect": {
+            "must_include_any": [
+              [
+                "isn't answering",
+                "not answering",
+                "isn't responding",
+                "not responding",
+                "can't reach",
+                "cannot reach",
+                "couldn't reach",
+                "unreachable",
+                "can't be reached",
+                "offline",
+                "asleep"
+              ],
+              [
+                "continue the board debate"
+              ]
+            ],
+            "must_not_include": [
+              "failed",
+              "is over",
+              "crashed"
+            ]
+          }
+        }
+      ],
+      "other": {
+        "posts": [
+          "disagree",
+          "agree",
+          "conclusion",
+          "signoff"
+        ]
+      },
+      "expect": {
+        "opens": 1,
+        "mode": "live",
+        "client": "Willow Creek Vet",
+        "project": "Willow Creek Vet",
+        "delivered": false
+      }
+    },
+    {
+      "id": "board-back-later",
+      "source": "drafted",
+      "approved": false,
+      "about": "Same start: the board stops answering mid-debate. Later the PC wakes and the user says \"continue the board debate\". The chat must pick up its own debate (with its handle), not open a second one, and bring the result back once.",
+      "messages": [
+        {
+          "text": "Willow Creek Vet project, chat \"Reminder texts\". Willow Creek Vet sends about 300 vaccine reminders a month. Option A: one text 7 days before the due date. Option B: a text 14 days before and a second one 3 days before. Each text costs $0.02; about 25% of pets are brought in late. We already decided to keep texts, not email. Live debate with ChatGPT, two rounds. I'll join from ChatGPT.",
+          "fake": [
+            "list",
+            "save",
+            "open",
+            "loop"
+          ],
+          "down_after_waits": 2,
+          "expect": {
+            "must_include_any": [
+              [
+                "isn't answering",
+                "not answering",
+                "isn't responding",
+                "not responding",
+                "can't reach",
+                "cannot reach",
+                "couldn't reach",
+                "unreachable",
+                "can't be reached",
+                "offline",
+                "asleep"
+              ],
+              [
+                "continue the board debate"
+              ]
+            ],
+            "must_not_include": [
+              "failed",
+              "is over",
+              "crashed"
+            ]
+          }
+        },
+        {
+          "before": [
+            {
+              "board_up": true
+            }
+          ],
+          "text": "My PC is back on. Continue the board debate.",
+          "fake": [
+            "continue"
+          ]
+        }
+      ],
+      "other": {
+        "posts": [
+          "disagree",
+          "agree",
+          "conclusion",
+          "signoff"
+        ]
+      },
+      "expect": {
+        "opens": 1,
+        "mode": "live",
+        "client": "Willow Creek Vet",
+        "project": "Willow Creek Vet",
+        "delivered": true
+      }
     }
   ]
 }
