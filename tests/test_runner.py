@@ -26,7 +26,9 @@ def test_full_debate_converges_concludes_and_signs_off(env):
     text = (env.settings.debates_dir / d.id / "transcript.md").read_text()
     assert "Conclusion, written by ChatGPT" in text and "Claude's sign-off" in text
     subject, body = env.notifier.sent[-1]
-    assert subject == "Debate done: After-hours calls" and "Pick option B" in body and "signed off" in body
+    # Title, status and the board link only: the decision itself stays on the board page.
+    assert subject == "Debate done: After-hours calls" and body.startswith("Status: done, both sides agreed")
+    assert "Pick option B" not in body
     # Every turn ran in a fresh folder with the brief, rules and transcript, and no API key in the env.
     calls = env.calls()
     assert all(not c["env_has_api_key"] for c in calls)

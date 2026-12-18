@@ -15,6 +15,12 @@ from typing import Protocol
 from board.config import Settings
 
 
+def status_text(status: str, more: str = "") -> str:
+    """A notification's whole body: the status in plain words, never a quote from the session (it may hold Google
+    Workspace content, which stays on the board). The title and the link to the board page go with it."""
+    return f"Status: {status}." + (f" {more}" if more else "")
+
+
 class Notifier(Protocol):
     def send(self, subject: str, body: str, link: str | None = None, urgent: bool = False) -> None: ...
 

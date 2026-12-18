@@ -19,7 +19,7 @@ from board.context import build_context, prepare_workdir
 from board.engine import Step, finished_debating, latest, next_step, stop_reason
 from board.comments import after_turn, check_replies, must_answer
 from board.models import DISPLAY, Comment, Debate, Turn
-from board.notify import Notifier
+from board.notify import Notifier, status_text
 from board.sleep import WAKE_GRACE, Sleep, SleepWatch
 from board.store import Store
 from board.transitions import TransitionRefused
@@ -103,7 +103,17 @@ class Runner:
     def tick(self) -> list[StepOutcome]:
         out = [self.step(i) for i in self.store.due_debates(self.clock())]
         self.flush_outbox()
+        self.housekeeping()
         return out
+
+    def housekeeping(self) -> None:
+        """The daily clean-up (retention.py). A failure is logged and never stops the debates."""
+        from board import retention
+
+        try:
+            retention.maybe_run(self.store, self.s, self.clock())
+        except Exception as e:
+            print(f"The daily clean-up failed: {e!r}", flush=True)
 
     def run_forever(self, poll: float = 30) -> None:
         self.start_watch()
@@ -331,7 +341,8 @@ class Runner:
                     self.store.transition(d.id, "failures", c=c, failures=failures, last_error=error,
                                           wait_reason=reason)
                     self.store.enqueue(d.id, f"paused:{d.id}:{now}", f"Debate paused: {d.title}",
-                                       f"{reason}\n\nFix the problem, then resume the debate on the board page.",
+                                       status_text(f"paused after {failures} failed tries in a row",
+                                                   "The board page says why. Fix it, then resume there."),
                                        link=self._link(d.id), urgent=True, c=c)
                 return StepOutcome("paused", reason)
             at = now + self.s.failure_retry_delay
@@ -405,18 +416,16 @@ def flush_outbox(store: Store, notifier: Notifier) -> int:
 
 
 def queue_done(store: Store, s: Settings, d: Debate, conclusion: Turn | None, signoff: Turn, c) -> None:
-    """Queue the "debate done" notification in the transaction that marks the debate done."""
-    decision = (conclusion.sections.get("Decision", "") if conclusion else "").strip()
-    summary = " ".join(decision.split())[:700]
-    v = signoff.sections.get("Verdict")
-    verdict = (f"{DISPLAY[signoff.author]} signed off on it." if v == "sign-off"
-               else f"{DISPLAY[signoff.author]} dissented: " + " ".join(signoff.sections.get('Notes', '').split())[:400])
+    """Queue the "debate done" notification in the transaction that marks the debate done. Title, status and the board
+    link only: the conclusion itself stays on the board page."""
     from board.tools import agreed
 
-    more = ("" if agreed(conclusion, signoff) else
-            "\n\nThey did not fully agree. To let them keep going, tap Continue on the board page or ask "
-            "your chat to extend the debate.")
-    store.enqueue(d.id, f"done:{d.id}:{signoff.id}", f"Debate done: {d.title}", f"{summary}\n\n{verdict}".strip() + more,
+    body = (status_text("done, both sides agreed", "The conclusion is on the board page.")
+            if agreed(conclusion, signoff) else
+            status_text(f"done, {DISPLAY[signoff.author]} {'dissented' if signoff.sections.get('Verdict') != 'sign-off' else 'signed off with open points'}",
+                        "The conclusion is on the board page. To let them keep going, tap Continue there or ask "
+                        "your chat to extend the debate."))
+    store.enqueue(d.id, f"done:{d.id}:{signoff.id}", f"Debate done: {d.title}", body,
                   link=f"{s.public_url}/d/{d.id}", result_id=result_id_for(signoff), c=c)
     from board.team import notify_done
 

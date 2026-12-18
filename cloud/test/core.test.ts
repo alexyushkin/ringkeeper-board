@@ -74,7 +74,8 @@ describe("live debates", () => {
     core.postTurn("claude", id, CONCLUSION);
     expect(core.postTurn("gpt", id, "## Verdict\nsign-off\n\n## Notes\nok\n")).toContain("OUTCOME: AGREED");
     expect(sent().at(-1)).toBe("Debate done: First change");
-    expect(drain().at(-1)!.body).toContain("Test the click-to-call button first.");
+    // Title, status and the board link only: the decision itself stays on the board page.
+    expect(drain().at(-1)!.body).toBe("Status: done, both sides agreed. The conclusion is on the board page.");
     expect(core.hasActive()).toBe(false);
   });
 
@@ -389,6 +390,49 @@ describe("Ringkeeper Connect's check key", () => {
     expect(answer.allowed).toBe(false);
     expect(answer.message).toContain("https://board.example.test/approvals");
     expect(core.grantsView().grants.map((g) => [g.state, g.environment])).toEqual([["pending", "production"]]);
-    expect(drain().map((m) => m.subject)).toEqual(["Approval needed: update_records on Orders (production) for Harbor Bakery"]);
+    expect(drain().map((m) => [m.subject, m.body])).toEqual([["Approval needed: a write outside any session", "Status: a write is waiting for approval. Approve or decline on the board page."]]);
+  });
+});
+
+describe("retention: the daily clean-up and notifications without quotes", () => {
+  const DAY = 86_400_000;
+
+  it("drops a version change's backup tables 30 days after it first saw them, once a day", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql: Sql = (q, ...args) => db.prepare(q).all(...(args as never[])) as Record<string, never>[];
+    const board = new BoardCore(sql, () => t);
+    sql("CREATE TABLE backup_v3_turns AS SELECT * FROM turns");
+    sql("CREATE TABLE backup_v3_comments AS SELECT * FROM comments");
+    const tables = () => sql("SELECT name FROM sqlite_master WHERE name LIKE 'backup_v%' ORDER BY name").map((r) => r.name);
+    expect(board.dailyRetention()).toEqual({ backups: [], redacted: {} }); // first seen now
+    t += DAY / 2;
+    expect(board.dailyRetention()).toBeNull(); // not due yet
+    t += 30 * DAY;
+    expect(board.dailyRetention()!.backups.sort()).toEqual(["backup_v3_comments", "backup_v3_turns"]);
+    expect(tables()).toEqual([]);
+    expect(board.debateView("nothing")).toBeNull(); // the board itself is untouched
+  });
+
+  it("a shorter setting is kept, a longer one is capped at 30 days, and redactors plug in", () => {
+    const board = new BoardCore(memory(), () => t);
+    const seen: number[] = [];
+    board.redactors["Workspace tool result(s)"] = (cutoff) => (seen.push(cutoff), 2);
+    expect(board.dailyRetention(90)!.redacted).toEqual({ "Workspace tool result(s)": 2 });
+    t += DAY;
+    board.dailyRetention(7);
+    expect(seen).toEqual([1_000_000 - 30 * DAY, 1_000_000 + DAY - 7 * DAY]);
+  });
+
+  it("phone messages carry the title, a status and the link, never the conclusion or the steps", () => {
+    const id = idOf(core.openDebate("claude", { title: "Garage", brief: BRIEF, maxRounds: 1 }));
+    core.join("gpt", id, "", "");
+    const turn = (issues = "") => `## Position\nPick option B, a click-to-call button on every page.\n\n## Evidence\n- x\n\n## Objections\n- a\n- b\n\n## Alternatives\n- c\n\n## Open issues\n${issues}\n\n## Agree\nyes\n`;
+    wait("claude", id); core.postTurn("claude", id, turn());
+    wait("gpt", id); core.postTurn("gpt", id, turn());
+    wait("claude", id); core.postTurn("claude", id, "## Decision\nPick option B: a click-to-call button on every page.\n\n## Reasoning\nx\n\n## Tradeoffs\nx\n\n## Unresolved disagreements\nnone\n\n## Next steps\n- go\n");
+    wait("gpt", id); core.postTurn("gpt", id, "## Verdict\nsign-off\n\n## Notes\nFair.\n");
+    const done = drain().find((m) => m.subject.startsWith("Debate done"))!;
+    expect(done.body).toBe("Status: done, both sides agreed. The conclusion is on the board page.");
+    expect(done.link).toContain(`/d/${id}`);
   });
 });

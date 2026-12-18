@@ -145,9 +145,13 @@ OAuth 2.1 with dynamic client registration and PKCE, and a password page as the 
 
 ## Notifications
 
-Phone push through ntfy (free, no account), on a private topic. Sent through the outbox on: debate done, task session done, approval needed, paused after failures, a long sleep of the board's PC with something running; also reminders to bring in or continue a chat. A message names the debate and links to the board page.
+Phone push through ntfy (free, no account), on a private topic. Sent through the outbox on: debate done, task session done, approval needed, paused after failures, a long sleep of the board's PC with something running; also reminders to bring in or continue a chat. A message carries the debate's title, its status and the link to the board page only: never the conclusion, a step, a comment or what a chat said (see WORKSPACE.md).
 
 Email (team rooms). Cloud board: Cloudflare Email Sending through a `send_email` binding named EMAIL and an EMAIL_FROM address. On the free plan it reaches only addresses verified in Email Routing; anything else is kept unsent with the reason, and the Team page always shows the link to copy. Python board: with BOARD_SMTP_HOST (and PORT, USER, PASSWORD, FROM, SECURITY) set, the board emails invites and sign-in links, @mentions, approvals waiting (to the Owner, when they gave an email, and the client's Approvers) and sessions done. Each person picks all, mentions only or none. An email names who, the client and what happened, and links to the board: it never quotes a comment, a turn or a title. The SMTP password is never logged or put in an error.
+
+## Retention (Google Workspace content)
+
+See [WORKSPACE.md](WORKSPACE.md). Once a day each board deletes raw CLI logs and old board-file backups older than the retention period (`BOARD_RETENTION_DAYS` or the cloud's `RETENTION_DAYS`, 30 days by default and at most), whatever they contain. Notifications carry only the title, the status and the board link. Redacting Workspace content in transcripts and tool results plugs into the same daily job once Ringkeeper tags each tool result with its source.
 
 ## Install
 

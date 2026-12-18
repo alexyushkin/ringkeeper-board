@@ -933,6 +933,15 @@ class Store:
 
     # --- sleeps: time the board's PC was asleep, or the board wasn't running ---------------------
 
+    def meta_value(self, key: str) -> str | None:
+        with self._conn() as c:
+            row = c.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else None
+
+    def set_meta_value(self, key: str, value: str) -> None:
+        with self._conn() as c:
+            c.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, value))
+
     def heartbeat(self) -> float | None:
         """When the board last saved its heartbeat."""
         with self._conn() as c:
