@@ -1,6 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
 import { BoardCore } from "./core";
-import type { ContextArgs, Message, OpenArgs, Value } from "./core";
+import type { ContextArgs, Message, OpenArgs, OutboxItem, Value } from "./core";
+import { asResult, asResultAsync } from "./result";
+export type { PageResult } from "./result";
 import type { CheckRequest } from "./grants";
 import type { App } from "./rules";
 
@@ -27,6 +29,27 @@ export async function push(topic: string, m: Message): Promise<boolean> {
   }
 }
 
+type Mail = { send(message: unknown): Promise<void> };
+type Mailer = { EMAIL?: Mail; EMAIL_FROM?: string };
+
+/** One email through Cloudflare's Email Sending (the send_email binding). On the free plan it reaches only addresses
+ * verified in Email Routing; to anyone else it fails, and the board page shows the link to copy instead. Returns ""
+ * when it went, or the problem in plain words. */
+export async function sendEmail(env: Mailer, to: string, subject: string, body: string, link: string): Promise<string> {
+  if (!env.EMAIL || !env.EMAIL_FROM) return "This board has no email set up, so copy the link and send it yourself.";
+  try {
+    const { EmailMessage } = await import("cloudflare:email");
+    const id = `<${crypto.randomUUID()}@${env.EMAIL_FROM.split("@")[1] ?? "board"}>`;
+    const raw = [`From: Ringkeeper Board <${env.EMAIL_FROM}>`, `To: ${to}`, `Subject: ${subject.replace(/[\r\n]+/g, " ").slice(0, 200)}`,
+      `Message-ID: ${id}`, `Date: ${new Date().toUTCString()}`, "MIME-Version: 1.0", "Content-Type: text/plain; charset=utf-8", "", `${body}\n\n${link}\n`].join("\r\n");
+    await env.EMAIL.send(new EmailMessage(env.EMAIL_FROM, to, raw));
+    return "";
+  } catch (e) {
+    console.log(`Could not email "${subject}": ${e instanceof Error ? e.message : e}`);
+    return "The email didn't go out. On the free plan Cloudflare only sends to addresses verified in Email Routing. Copy the link and send it yourself.";
+  }
+}
+
 /**
  * The board's storage: one instance per board, so every change is in one place and a chat waiting for its
  * turn is woken the moment the other side posts. The logic lives in BoardCore.
@@ -48,6 +71,10 @@ export class Board extends DurableObject<Env> {
     if (due.length) {
       const topic = this.core.topic();
       for (const item of due) {
+        if (item.channel === "email") {
+          await this.sendQueued(item, off);
+          continue;
+        }
         if (off || (await push(topic, item))) this.core.outboxSent(item);
         else this.core.outboxFailed(item, "ntfy did not accept it");
       }
@@ -66,6 +93,17 @@ export class Board extends DurableObject<Env> {
       await this.after(null);
       throw e;
     }
+  }
+
+  /** A queued team email: sent once, or kept with the reason (an unverified address won't start working by itself). */
+  private async sendQueued(item: OutboxItem, off: boolean): Promise<void> {
+    if (off || !item.to) {
+      this.core.outboxSkipped(item, off ? "Not sent (NTFY_OFF)." : "No email address.");
+      return;
+    }
+    const problem = await sendEmail(this.env as unknown as Mailer, item.to, item.subject, item.body, item.link);
+    if (problem) this.core.outboxSkipped(item, problem);
+    else this.core.outboxSent(item);
   }
 
   async alarm(): Promise<void> {
@@ -87,10 +125,37 @@ export class Board extends DurableObject<Env> {
   listContexts(search: string, app: App | undefined, base: string) { return this.run(base, () => this.core.listContexts(search, app)); }
   readContext(name: string, app: App | undefined, base: string) { return this.run(base, () => this.core.readContext(name, app)); }
 
-  // --- board page ---
-  listView() { return this.core.listView(); }
-  debateView(id: string) { return this.core.debateView(id); }
-  contextsView() { return this.core.contextsView(); }
+  // --- board page, as a person (the Owner is user 1) ---
+  listView(userId: number) { return this.core.listView(userId); }
+  debateView(id: string, userId: number) { return this.core.debateView(id, userId); }
+  contextsView(userId: number) { return this.core.contextsView(userId); }
+  contextView(userId: number, id: number) { return asResult(() => this.core.pageContext(userId, id)); }
+  comment(userId: number, id: string, text: string, base: string) { return this.run(base, () => asResult(() => this.core.pageComment(userId, id, text))); }
+  control(userId: number, id: string, action: "stop" | "pause" | "resume" | "finalize", base: string) { return this.run(base, () => asResult(() => this.core.pageControl(userId, id, action))); }
+  decideSteps(userId: number, id: string, approve: boolean, note: string, base: string) { return this.run(base, () => asResult(() => this.core.pageDecide(userId, id, approve, note))); }
+  decideWriteAs(userId: number, id: number, approve: boolean, scope: string, note: string, base: string) { return this.run(base, () => asResult(() => this.core.pageDecideWrite(userId, id, approve, scope, note))); }
+  revokeAs(userId: number, id: number, base: string) { return this.run(base, () => asResult(() => this.core.pageRevoke(userId, id))); }
+  deleteContextAs(userId: number, id: number) { return asResult(() => this.core.pageDeleteContext(userId, id)); }
+  grantsViewAs(userId: number) { return this.core.grantsView(userId); }
+
+  // --- team rooms ---
+  sessionOk(userId: number, issuedAt: number) { return this.core.sessionOk(userId, issuedAt); }
+  isTeammate(userId: number) { return this.core.isTeammate(userId); }
+  myClients(userId: number) { return this.core.myClients(userId); }
+  person(userId: number) { return this.core.person(userId); }
+  clients() { return this.core.clients(); }
+  teamView(clientId: number) { return this.core.teamView(clientId); }
+  addClient(by: number, name: string) { return asResult(() => this.core.addClient(by, name)); }
+  renameClient(by: number, clientId: number, name: string) { return asResult(() => this.core.renameClient(by, clientId, name)); }
+  invite(by: number, clientId: number, email: string, name: string, role: string) { return asResultAsync(() => this.core.invite(by, clientId, email, name, role)); }
+  setRole(by: number, clientId: number, userId: number, role: string) { return asResult(() => this.core.setRole(by, clientId, userId, role)); }
+  remove(by: number, clientId: number, userId: number) { return asResult(() => this.core.remove(by, clientId, userId)); }
+  signInFor(by: number, clientId: number, userId: number) { return asResultAsync(() => this.core.signInFor(by, clientId, userId)); }
+  signInLink(email: string) { return this.core.signInLink(email); }
+  linkInfo(token: string) { return this.core.linkInfo(token); }
+  useLink(token: string, kind: "invite" | "sign_in") { return asResultAsync(() => this.core.useLink(token, kind)); }
+  updatePerson(userId: number, f: { name?: string; email?: string | null; notify?: string }) { return asResult(() => this.core.updatePerson(userId, f)); }
+  email(to: string, subject: string, body: string, link: string) { return sendEmail(this.env as unknown as Mailer, to, subject, body, link); }
   stop(id: string, base: string) { return this.run(base, () => this.core.stop(id)); }
   pause(id: string, base: string) { return this.run(base, () => this.core.pause(id)); }
   resume(id: string, base: string) { return this.run(base, () => this.core.resume(id)); }

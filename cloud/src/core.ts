@@ -10,10 +10,16 @@ import {
   RESULT_FORMAT, REVIEW_FORMAT, SIGNOFF_FORMAT, TASK_FORMAT, TASK_RULES, TURN_FORMAT, agreed, approvalState,
   briefFrom, briefMarkdown, current, currentTask, debateTurns, finishedDebating, latest, nextStep, other, outcomeLine,
   parseConclusion, parseResult, parseReview, parseSignoff, parseTask, parseTurn, revisions, stopReason, taskCount, taskSummary,
-  validateBrief, waitingForApproval,
+  validateBrief, waitingForApproval, afterTurnComments, checkReplies, liveBlock, mustAnswer, needsReplyFrom, parseTags, replyFormat,
+  unread, visibleTo, waitingBlock,
 } from "./rules";
-import type { App, Brief, DebateInfo, Decision, Kind, Mode, Parsed, Settings, Status, Step, Turn } from "./rules";
-import { allowMessage, blockMessage, envChanged, envLabel, envMismatch, envOf, matching, scopeOf } from "./grants";
+import type { App, Brief, DebateInfo, Decision, Kind, Mode, Parsed, Settings, Side, Status, Step, TeamComment, Turn } from "./rules";
+import { allowMessage, blockMessage, envChanged, envLabel, envMismatch, envOf, matching, person, scopeOf } from "./grants";
+import {
+  COMMENT_LIMIT, INVITE_TTL, NotFound, OWNER_ID, ROLES, SIGN_IN_TTL, TeamError, approvalEmail, checkEmail, clientKey, doneEmail,
+  mentionEmail, need, wants,
+} from "./team";
+import type { Access, Role } from "./team";
 import type { Check, CheckRequest, Env, Grant, GrantState, Scope } from "./grants";
 import { ENDED, STATUS_WORDS, TASK_OUTCOMES, TRIGGERS, TransitionRefused, check as checkTransition } from "./transitions";
 
@@ -24,7 +30,7 @@ export type Sql = (query: string, ...args: Value[]) => Row[];
 /** Runs `fn` in one transaction (Cloudflare: storage.transactionSync). */
 export type Tx = <T>(fn: () => T) => T;
 export type Message = { subject: string; body: string; link: string; urgent: boolean };
-export type OutboxItem = Message & { id: number; debateId: string; key: string; resultId: string; attempts: number };
+export type OutboxItem = Message & { id: number; debateId: string; key: string; resultId: string; attempts: number; channel: "phone" | "email"; to: string };
 
 export const DEFAULT_ROUNDS = 3;
 export const ROUNDS_CAP = 4;
@@ -41,11 +47,11 @@ export const CONTEXT_MIN_SUMMARY = 80;
 export const CONTEXT_MAX_NAME = 80;
 export const CONTEXT_MAX_CHARS = 100_000;
 export const CONTEXTS_PER_DEBATE = 5;
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 /** The delivery target for the phone notification. */
 export const NOTIFY = "notify";
 
-export type Debate = DebateInfo & { id: string; mode: Mode; title: string; focus: string; brief: Brief; waitReason: string; updatedAt: number; outcome: string };
+export type Debate = DebateInfo & { id: string; mode: Mode; title: string; focus: string; brief: Brief; waitReason: string; updatedAt: number; outcome: string; clientId: number | null };
 export type Seat = {
   app: App; joinedAt: number | null; lastSeen: number | null; project: string; chat: string; link: string; nudgedFor: number | null;
   /** The board-issued key the chat passes back on every call: neither app says which chat is calling. */
@@ -54,21 +60,28 @@ export type Seat = {
   openaiSession: string;
   sessionMismatches: number;
 };
-export type Comment = { id: number; text: string; createdAt: number; usedInTurn: number | null };
+/** A comment from the Owner or a teammate, or a note the board added itself (no author). */
+export type Comment = TeamComment & { usedInTurn: number | null; status?: string };
+export type Person = { id: number; name: string; email: string; notify: string; lastSeenAt: number | null; signedOutAt: number | null };
+export type Member = { userId: number; clientId: number; role: Role; name: string; email: string; notify: string; clientName: string };
+export type Client = { id: number; name: string; connectId: string; people: number };
 export type Doc = { name: string; content: string; kind?: "document" | "context" };
 export type SavedContext = {
   id: number; app: App | "other"; name: string; project: string; chat: string; summary: string;
   keyPoints: string[]; decisions: string[]; openQuestions: string[]; documents: Doc[]; createdAt: number; updatedAt: number;
+  clientId?: number | null;
 };
 export type Delivery = { resultId: string; target: string; deliveredAt: number };
 
 export type OpenArgs = {
   title: string; brief: Record<string, unknown>; mode?: Mode; documents?: Doc[]; focus?: string; maxRounds?: number;
   otherChat?: string; otherChatLink?: string; savedContexts?: string[]; project?: string; chat?: string; session?: string;
+  /** The client this session is for: its team on the board page can see it. */
+  client?: string;
 };
 export type ContextArgs = {
   name: string; summary: string; project?: string; chat?: string; keyPoints?: string[]; decisions?: string[];
-  openQuestions?: string[]; documents?: Doc[];
+  openQuestions?: string[]; documents?: Doc[]; client?: string;
 };
 
 /** What the board page shows for one debate. */
@@ -80,6 +93,8 @@ export type DebateView = {
   /** Every approval of a write in this debate, with its state, so each live one has a Revoke button. */
   grants: Grant[];
   checks: Check[];
+  /** Who is looking, as what (team rooms), and the session's client. */
+  role: Role; client: string;
 };
 /** The answer to Ringkeeper Connect's check before a write. */
 export type CheckAnswer = { allowed: boolean; check_id: string; grant_id: number | null; environment: string; message: string };
@@ -150,6 +165,18 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS connection_envs (
     client_id TEXT NOT NULL, connection TEXT NOT NULL, environment TEXT NOT NULL, first_seen_at INTEGER NOT NULL, changed_at INTEGER,
     PRIMARY KEY (client_id, connection))`,
+  // Team rooms (version 4): people, the board's clients, per-client roles and one-time links (only their hash).
+  `CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY, email TEXT UNIQUE, name TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, last_seen_at INTEGER,
+    signed_out_at INTEGER, notify TEXT NOT NULL DEFAULT 'all')`,
+  `CREATE TABLE IF NOT EXISTS clients (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, key TEXT NOT NULL UNIQUE, connect_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS memberships (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, client_id INTEGER NOT NULL, role TEXT NOT NULL, invited_by INTEGER,
+    invited_at INTEGER NOT NULL, removed_at INTEGER, removed_by INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS invites (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, token_hash TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, email TEXT NOT NULL, client_id INTEGER,
+    role TEXT NOT NULL DEFAULT '', invited_by INTEGER, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER)`,
 ];
 /** Columns added after the first cloud version; adding one that exists fails harmlessly. */
 const ADDED = [
@@ -170,8 +197,25 @@ const ADDED = [
   `ALTER TABLE grant_checks ADD COLUMN result TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE grant_checks ADD COLUMN result_error TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE grant_checks ADD COLUMN result_at INTEGER`,
+  // Version 4: team rooms.
+  `ALTER TABLE debates ADD COLUMN client_id INTEGER`,
+  `ALTER TABLE contexts ADD COLUMN client_id INTEGER`,
+  `ALTER TABLE comments ADD COLUMN author_id INTEGER`,
+  `ALTER TABLE comments ADD COLUMN author_role TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE comments ADD COLUMN addressed_to TEXT NOT NULL DEFAULT 'both'`,
+  `ALTER TABLE comments ADD COLUMN mentions_json TEXT NOT NULL DEFAULT '[]'`,
+  `ALTER TABLE comments ADD COLUMN read_by_claude_turn INTEGER`,
+  `ALTER TABLE comments ADD COLUMN read_by_gpt_turn INTEGER`,
+  `ALTER TABLE comments ADD COLUMN answered_turn INTEGER`,
+  `ALTER TABLE comments ADD COLUMN shown_claude_at INTEGER`,
+  `ALTER TABLE comments ADD COLUMN shown_gpt_at INTEGER`,
+  `ALTER TABLE grants ADD COLUMN granted_by_user INTEGER`,
+  `ALTER TABLE grants ADD COLUMN revoked_by_user INTEGER`,
+  `ALTER TABLE grants ADD COLUMN revoke_reason TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE outbox ADD COLUMN to_user INTEGER`,
+  `ALTER TABLE outbox ADD COLUMN channel TEXT NOT NULL DEFAULT 'phone'`,
 ];
-const BACKED_UP = ["debates", "turns", "seats", "comments", "documents", "contexts"];
+const BACKED_UP = ["debates", "turns", "seats", "comments", "documents", "contexts", "grants"];
 
 export class BoardCore {
   private waiters = new Set<() => void>();
@@ -194,6 +238,7 @@ export class BoardCore {
     });
     for (const q of SCHEMA) this.sql(q);
     this.migrate();
+    this.sql("INSERT OR IGNORE INTO users (id, email, name, created_at) VALUES (?, NULL, '', ?)", OWNER_ID, this.clock());
   }
 
   /** Runs `fn` in one transaction; nested calls join the outer one. */
@@ -241,6 +286,9 @@ export class BoardCore {
         for (const id of ids) this.sql("UPDATE turns SET superseded = 1 WHERE id = ? AND kind IN ('conclusion', 'signoff')", id);
       }
       this.approvalsToGrants();
+      // Version 4: notes from before stay read by both sides, and none needs a reply (they have no author).
+      this.sql(`UPDATE comments SET read_by_claude_turn = used_in_turn, read_by_gpt_turn = used_in_turn
+                WHERE used_in_turn IS NOT NULL AND read_by_claude_turn IS NULL AND read_by_gpt_turn IS NULL`);
       const after = {
         step_grants: count("SELECT COUNT(*) AS n FROM grants WHERE source LIKE 'turn:%'"),
         granted: count("SELECT COUNT(*) AS n FROM grants WHERE source LIKE 'turn:%' AND state = 'granted'"),
@@ -332,7 +380,7 @@ export class BoardCore {
       id: String(r.id), title: String(r.title), status: r.status as Status, mode: (r.mode as Mode) ?? "live", origin: r.origin as App,
       brief: JSON.parse(String(r.brief_json)), focus: String(r.focus), settings: JSON.parse(String(r.settings_json)) as Settings,
       waitReason: String(r.wait_reason), createdAt: Number(r.created_at), updatedAt: Number(r.updated_at), outcome: String(r.outcome ?? ""),
-      decision: String(r.mode) === "tasks" ? this.decisionFor(String(r.id)) : null,
+      decision: String(r.mode) === "tasks" ? this.decisionFor(String(r.id)) : null, clientId: r.client_id == null ? null : Number(r.client_id),
     };
   }
 
@@ -347,6 +395,7 @@ export class BoardCore {
       requestText: String(r.request_text), requestedAt: Number(r.requested_at), grantedAt: n(r.granted_at), grantedBy: String(r.granted_by),
       note: String(r.note), decidedTurns: n(r.decided_turns), revokedAt: n(r.revoked_at), revokedBy: String(r.revoked_by), usedAt: n(r.used_at),
       argsHash: String(r.args_hash ?? ""), envFrom: String(r.env_from ?? "") as Grant["envFrom"],
+      grantedByUser: n(r.granted_by_user ?? null), revokedByUser: n(r.revoked_by_user ?? null), revokeReason: String(r.revoke_reason ?? ""),
     };
   }
 
@@ -435,6 +484,8 @@ export class BoardCore {
     const asked = this.debate(String(req.debate_id ?? ""));
     const answer = this.run(() => {
       const now = this.clock();
+      // Connect's id for the client, noted on the Team page. It never gives anyone access.
+      if (asked?.clientId != null) this.sql("UPDATE clients SET connect_id = ? WHERE id = ? AND connect_id = ''", clientId, asked.clientId);
       const pin = this.sql("SELECT environment FROM connection_envs WHERE client_id = ? AND connection = ?", clientId, connection)[0];
       if (!pin) this.sql("INSERT INTO connection_envs (client_id, connection, environment, first_seen_at) VALUES (?, ?, ?, ?)", clientId, connection, env, now);
       const envFrom = pin && String(pin.environment) !== env ? (String(pin.environment) as Env) : null;
@@ -480,12 +531,13 @@ export class BoardCore {
     const why = w.envFrom ? `${envChanged(w.envFrom, w.env)}.` : "Nothing approves it.";
     this.enqueue(debateId, `write:${row.id}`, `Approval needed: ${d ? d.title : what}`,
       `A chat tried to ${what}, and it didn't run. ${why}\n\nWhat it said: ${text.slice(0, 800)}\n\nApprove or decline on the board page.`, link, true);
+    if (d) this.notifyApproval(d, `write:${row.id}`);
     return { link };
   }
 
   /** The user's Approve or Decline on one blocked write. Approve can keep or narrow the scope the request asked
    * for, never widen it, and stays off when the request names another environment than the connection's. */
-  decideWrite(grantId: number, approve: boolean, scope: string, note: string): void {
+  decideWrite(grantId: number, approve: boolean, scope: string, note: string, by = OWNER_ID): void {
     this.run(() => {
       const g = this.grant(grantId);
       if (!g || g.state !== "pending" || !g.connection) throw new BoardError("That request isn't waiting for your approval any more.");
@@ -496,8 +548,8 @@ export class BoardCore {
         if (g.scope === "once" && chosen === "until_revoked") throw new BoardError("This request asked for one write only, so it can only be approved once.");
       }
       const now = this.clock();
-      this.sql("UPDATE grants SET state = ?, scope = ?, granted_by = ?, granted_at = ?, note = ? WHERE id = ?",
-        approve ? "granted" : "declined", approve ? chosen : g.scope, "you on the board page", now, oneLine(note).slice(0, 1000), g.id);
+      this.sql("UPDATE grants SET state = ?, scope = ?, granted_by = ?, granted_by_user = ?, granted_at = ?, note = ? WHERE id = ?",
+        approve ? "granted" : "declined", approve ? chosen : g.scope, this.displayName(by), by, now, oneLine(note).slice(0, 1000), g.id);
       // Approving a write blocked because the connection's environment changed accepts the new environment.
       if (approve && g.envFrom) {
         this.sql("UPDATE connection_envs SET environment = ?, changed_at = ? WHERE client_id = ? AND connection = ?", g.environment, now, g.clientId, g.connection);
@@ -516,22 +568,31 @@ export class BoardCore {
   }
 
   /** Revoke takes effect for every write that hasn't been checked yet, queued or waiting included. */
-  revokeGrant(grantId: number): void {
+  revokeGrant(grantId: number, by = OWNER_ID): void {
     this.run(() => {
       const g = this.grant(grantId);
       if (!g || g.state !== "granted" || !g.connection) throw new BoardError("There is no such approval.");
       if (g.revokedAt != null) return;
-      this.sql("UPDATE grants SET revoked_at = ?, revoked_by = ? WHERE id = ? AND revoked_at IS NULL", this.clock(), "you on the board page", g.id);
+      this.sql("UPDATE grants SET revoked_at = ?, revoked_by = ?, revoked_by_user = ? WHERE id = ? AND revoked_at IS NULL", this.clock(), this.displayName(by), by, g.id);
     });
     this.changed();
   }
 
   /** Every approval of a write and every blocked write waiting, newest first, for the Approvals page. */
-  grantsView(): { grants: Grant[]; checks: Check[]; keyMade: number | null; titles: Record<string, string> } {
-    const grants = this.writeGrants().reverse();
-    const titles: Record<string, string> = {};
-    for (const id of new Set(grants.map((g) => g.debateId).filter(Boolean))) titles[id] = this.debate(id)?.title ?? id;
-    return { grants, checks: this.checks("", 50), keyMade: this.checkKeyMade(), titles };
+  grantsView(userId = OWNER_ID): { grants: Grant[]; checks: Check[]; keyMade: number | null; titles: Record<string, string>; owner: boolean; canApprove: number[] } {
+    if (userId === OWNER_ID) {
+      const grants = this.writeGrants().reverse();
+      const titles: Record<string, string> = {};
+      for (const id of new Set(grants.map((g) => g.debateId).filter(Boolean))) titles[id] = this.debate(id)?.title ?? id;
+      return { grants, checks: this.checks("", 50), keyMade: this.checkKeyMade(), titles, owner: true, canApprove: grants.map((g) => g.id) };
+    }
+    // A teammate sees the approvals and checks of their clients' sessions only, and approves only as that client's Approver.
+    const ds = this.visibleDebates(userId);
+    const approver = new Set(this.myClients(userId).filter((c) => c.role === "Approver").map((c) => c.id));
+    const grants = ds.flatMap((d) => this.grantsOf(d.id).filter((g) => g.connection)).sort((a, b) => b.id - a.id);
+    const checks = ds.flatMap((d) => this.checks(d.id)).sort((a, b) => b.createdAt - a.createdAt).slice(0, 50);
+    const canApprove = grants.filter((g) => approver.has(this.debate(g.debateId)?.clientId ?? -1)).map((g) => g.id);
+    return { grants, checks, keyMade: null, titles: Object.fromEntries(ds.map((d) => [d.id, d.title])), owner: false, canApprove };
   }
 
   private checks(debateId: string, limit = 200): Check[] {
@@ -662,13 +723,400 @@ export class BoardCore {
   }
 
   private comments(id: string): Comment[] {
-    return this.sql("SELECT * FROM comments WHERE debate_id = ? ORDER BY id", id).map((r) => ({
-      id: Number(r.id), text: String(r.text), createdAt: Number(r.created_at), usedInTurn: r.used_in_turn == null ? null : Number(r.used_in_turn),
+    const n = (v: Value) => (v == null ? null : Number(v));
+    return this.sql("SELECT m.*, u.name AS author_name FROM comments m LEFT JOIN users u ON u.id = m.author_id WHERE m.debate_id = ? ORDER BY m.id", id).map((r) => ({
+      id: Number(r.id), text: String(r.text), createdAt: Number(r.created_at), usedInTurn: n(r.used_in_turn),
+      authorId: n(r.author_id), author: r.author_id == null ? "" : this.displayName(Number(r.author_id)), authorRole: String(r.author_role ?? ""),
+      addressedTo: (String(r.addressed_to ?? "both") as Side), readBy: { claude: n(r.read_by_claude_turn), gpt: n(r.read_by_gpt_turn) },
+      answeredTurn: n(r.answered_turn), shown: { claude: n(r.shown_claude_at), gpt: n(r.shown_gpt_at) },
     }));
   }
 
+  /** A note the board adds itself (an extension, a decision): no author, so no turn has to answer it. */
   private addNote(id: string, text: string): void {
     this.sql("INSERT INTO comments (debate_id, text, created_at) VALUES (?, ?, ?)", id, text.slice(0, 4000), this.clock());
+  }
+
+  private markShown(debateId: string, side: App, ids: number[]): void {
+    for (const id of ids) this.sql(`UPDATE comments SET shown_${side}_at = COALESCE(shown_${side}_at, ?) WHERE id = ? AND debate_id = ?`, this.clock(), id, debateId);
+  }
+
+  private markRead(debateId: string, side: App, turnId: number, read: number[], answered: number[]): void {
+    for (const id of read) {
+      this.sql(`UPDATE comments SET read_by_${side}_turn = COALESCE(read_by_${side}_turn, ?), used_in_turn = COALESCE(used_in_turn, ?) WHERE id = ? AND debate_id = ?`, turnId, turnId, id, debateId);
+    }
+    for (const id of answered) this.sql("UPDATE comments SET answered_turn = ? WHERE id = ? AND debate_id = ? AND answered_turn IS NULL", turnId, id, debateId);
+  }
+
+  /** The team's comments for a live chat's turn text, marked as shown to it. */
+  private teamComments(d: Debate, me: App): { block: string; required: Comment[] } {
+    const cs = this.comments(d.id);
+    const required = mustAnswer(d, me, cs) as Comment[];
+    const block = liveBlock(d, me, cs, required);
+    this.markShown(d.id, me, [...unread(d, me, cs).map((c) => c.id), ...required.map((c) => c.id)]);
+    return { block, required };
+  }
+
+  // --- team rooms: people, clients, memberships, one-time links ---------------------------------------
+
+  displayName(userId: number | null): string {
+    if (userId == null) return "the board";
+    const r = this.sql("SELECT name FROM users WHERE id = ?", userId)[0];
+    const name = r ? oneLine(String(r.name ?? "")) : "";
+    return name || (userId === OWNER_ID ? "the Owner" : "someone");
+  }
+
+  private toPerson(r: Row): Person {
+    const n = (v: Value) => (v == null ? null : Number(v));
+    return { id: Number(r.id), name: String(r.name ?? ""), email: String(r.email ?? ""), notify: String(r.notify ?? "all"), lastSeenAt: n(r.last_seen_at), signedOutAt: n(r.signed_out_at) };
+  }
+
+  person(userId: number): Person | null {
+    const r = this.sql("SELECT * FROM users WHERE id = ?", userId)[0];
+    return r ? this.toPerson(r) : null;
+  }
+
+  private personByEmail(email: string): Person | null {
+    const r = this.sql("SELECT * FROM users WHERE email = ?", email.trim().toLowerCase())[0];
+    return r ? this.toPerson(r) : null;
+  }
+
+  clients(): Client[] {
+    return this.sql(`SELECT c.*, (SELECT COUNT(*) FROM memberships m WHERE m.client_id = c.id AND m.removed_at IS NULL) AS people
+                     FROM clients c ORDER BY c.name COLLATE NOCASE`).map((r) => ({ id: Number(r.id), name: String(r.name), connectId: String(r.connect_id), people: Number(r.people) }));
+  }
+
+  client(id: number | null): Client | null {
+    return id == null ? null : this.clients().find((c) => c.id === id) ?? null;
+  }
+
+  /** The board's client with this name (case and spacing don't matter), made the first time it's used. */
+  clientForName(name: string, create = true): number | null {
+    const key = clientKey(name);
+    if (!key) return null;
+    const r = this.sql("SELECT id FROM clients WHERE key = ?", key)[0];
+    if (r || !create) return r ? Number(r.id) : null;
+    return Number(this.sql("INSERT INTO clients (name, key, created_at) VALUES (?, ?, ?) RETURNING id", oneLine(name).slice(0, 120), key, this.clock())[0].id);
+  }
+
+  members(clientId: number | null = null, userId: number | null = null, active = true): Member[] {
+    let q = `SELECT m.*, u.name, u.email, u.notify, c.name AS client_name FROM memberships m JOIN users u ON u.id = m.user_id
+             JOIN clients c ON c.id = m.client_id WHERE 1`;
+    const args: Value[] = [];
+    if (clientId != null) { q += " AND m.client_id = ?"; args.push(clientId); }
+    if (userId != null) { q += " AND m.user_id = ?"; args.push(userId); }
+    if (active) q += " AND m.removed_at IS NULL";
+    return this.sql(q + " ORDER BY m.id", ...args).map((r) => ({
+      userId: Number(r.user_id), clientId: Number(r.client_id), role: r.role as Role, name: String(r.name ?? ""), email: String(r.email ?? ""),
+      notify: String(r.notify ?? "all"), clientName: String(r.client_name),
+    }));
+  }
+
+  private roleOf(userId: number, clientId: number | null): Role | null {
+    if (clientId == null) return null;
+    const r = this.sql("SELECT role FROM memberships WHERE user_id = ? AND client_id = ? AND removed_at IS NULL ORDER BY id DESC LIMIT 1", userId, clientId)[0];
+    const role = r ? (String(r.role) as Role) : null;
+    return role && ROLES.includes(role) ? role : null;
+  }
+
+  /** Someone who came in through an invite (still on a team or not). */
+  isTeammate(userId: number): boolean {
+    return userId !== OWNER_ID && this.sql("SELECT 1 FROM memberships WHERE user_id = ? LIMIT 1", userId).length > 0;
+  }
+
+  myClients(userId: number): { id: number; name: string; role: Role }[] {
+    return this.members(null, userId).map((m) => ({ id: m.clientId, name: m.clientName, role: m.role }));
+  }
+
+  /** The only rule for who may see what: the Owner sees everything; anyone else needs an active membership on the
+   * row's board client. Rows with no client are the Owner's only. */
+  access(userId: number, clientId: number | null): Access | null {
+    if (userId === OWNER_ID) return { userId, role: "Owner", clientId };
+    const role = this.roleOf(userId, clientId);
+    return role ? { userId, role, clientId } : null;
+  }
+
+  debateAccess(userId: number, debateId: string): Access {
+    const d = this.debate(debateId);
+    const a = d ? this.access(userId, d.clientId) : null;
+    if (!a) throw new NotFound(`There is no debate ${debateId}.`);
+    return a;
+  }
+
+  /** An approval is reached through its session's client. One with no session is the Owner's only, whatever client
+   * id Ringkeeper Connect sent with it. */
+  grantAccess(userId: number, grantId: number): Access {
+    const g = this.grant(grantId);
+    if (!g) throw new NotFound("There is no such approval.");
+    if (userId === OWNER_ID) return { userId, role: "Owner", clientId: null };
+    if (!g.debateId) throw new NotFound("There is no such approval.");
+    try {
+      return this.debateAccess(userId, g.debateId);
+    } catch {
+      throw new NotFound("There is no such approval.");
+    }
+  }
+
+  contextAccess(userId: number, contextId: number): Access {
+    const r = this.sql("SELECT client_id FROM contexts WHERE id = ?", contextId)[0];
+    const a = r ? this.access(userId, r.client_id == null ? null : Number(r.client_id)) : null;
+    if (!a) throw new NotFound("There is no such saved context.");
+    return a;
+  }
+
+  /** A web session is good while (for a teammate) it was made after they were last signed out and they still belong
+   * to some client. */
+  sessionOk(userId: number, issuedAt: number): boolean {
+    if (userId === OWNER_ID) return true;
+    const u = this.person(userId);
+    if (!u) return false;
+    if (u.signedOutAt != null && issuedAt <= u.signedOutAt) return false;
+    return this.myClients(userId).length > 0;
+  }
+
+  private async newLink(kind: "invite" | "sign_in", email: string, clientId: number | null, role: string, by: number, ttl: number): Promise<string> {
+    const token = hex(32);
+    const now = this.clock();
+    this.sql("INSERT INTO invites (token_hash, kind, email, client_id, role, invited_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      await sha256(token), kind, email, clientId, role, by, now, now + ttl);
+    return token;
+  }
+
+  /** The Owner invites a person to one client with one role. Returns the one-time link's token (valid 7 days). */
+  async invite(by: number, clientId: number, email: string, name: string, role: string): Promise<string> {
+    if (by !== OWNER_ID) throw new TeamError("Only the Owner can invite people.");
+    if (!ROLES.includes(role as Role)) throw new TeamError("Pick a role: Viewer, Commenter or Approver.");
+    if (!this.client(clientId)) throw new NotFound("There is no such client.");
+    const mail = checkEmail(email);
+    const who = oneLine(name ?? "").slice(0, 80);
+    if (!who) throw new TeamError("Give the person's name, so comments show who wrote them.");
+    const found = this.personByEmail(mail);
+    if (found?.id === OWNER_ID) throw new TeamError("That is your own email. You are already the Owner of every client.");
+    if (found) this.sql("UPDATE users SET name = ? WHERE id = ?", who, found.id);
+    else this.sql("INSERT INTO users (email, name, created_at) VALUES (?, ?, ?)", mail, who, this.clock());
+    return this.newLink("invite", mail, clientId, role, by, INVITE_TTL);
+  }
+
+  /** A sign-in link (15 minutes) for a teammate still on a team; null for anyone else. */
+  async signInLink(email: string): Promise<{ token: string; person: Person } | null> {
+    let mail: string;
+    try { mail = checkEmail(email); } catch { return null; }
+    const u = this.personByEmail(mail);
+    if (!u || u.id === OWNER_ID || !this.myClients(u.id).length) return null;
+    return { token: await this.newLink("sign_in", mail, null, "", u.id, SIGN_IN_TTL), person: u };
+  }
+
+  async signInFor(by: number, clientId: number, userId: number): Promise<{ token: string; person: Person }> {
+    if (by !== OWNER_ID) throw new TeamError("Only the Owner can make sign-in links.");
+    if (!this.roleOf(userId, clientId)) throw new NotFound("That person isn't on this client's team.");
+    const u = this.person(userId)!;
+    return { token: await this.newLink("sign_in", u.email, null, "", userId, SIGN_IN_TTL), person: u };
+  }
+
+  async linkInfo(token: string): Promise<{ kind: string; client: string; role: string; name: string; used: boolean; expired: boolean } | null> {
+    const r = this.sql("SELECT * FROM invites WHERE token_hash = ?", await sha256(token ?? ""))[0];
+    if (!r) return null;
+    return {
+      kind: String(r.kind), client: this.client(r.client_id == null ? null : Number(r.client_id))?.name ?? "", role: String(r.role),
+      name: this.personByEmail(String(r.email))?.name ?? "", used: r.used_at != null, expired: Number(r.expires_at) <= this.clock(),
+    };
+  }
+
+  /** Use an invite or sign-in link: once, before it expires. Returns the person's user id. */
+  async useLink(token: string, kind: "invite" | "sign_in"): Promise<number> {
+    const h = await sha256(token ?? "");
+    return this.run(() => {
+      const r = this.sql("SELECT * FROM invites WHERE token_hash = ?", h)[0];
+      if (!r || String(r.kind) !== kind) throw new TeamError("This link isn't valid. Ask the Owner for a new one.");
+      if (r.used_at != null) throw new TeamError("This link was already used. Each link works once. Ask the Owner for a new one, or get a sign-in link on the sign-in page.");
+      if (Number(r.expires_at) <= this.clock()) throw new TeamError("This link has expired. Ask the Owner for a new one, or get a sign-in link on the sign-in page.");
+      this.sql("UPDATE invites SET used_at = ? WHERE id = ?", this.clock(), Number(r.id));
+      const u = this.personByEmail(String(r.email));
+      if (!u) throw new TeamError("This link isn't valid any more. Ask the Owner for a new one.");
+      if (kind === "invite") {
+        const clientId = Number(r.client_id);
+        if (!this.client(clientId)) throw new TeamError("The client this link was for is gone. Ask the Owner for a new link.");
+        this.addMembership(u.id, clientId, String(r.role) as Role, Number(r.invited_by ?? OWNER_ID));
+      } else if (!this.myClients(u.id).length) {
+        throw new TeamError("You aren't on any client's team any more. Ask the Owner to invite you again.");
+      }
+      this.sql("UPDATE users SET last_seen_at = ? WHERE id = ?", this.clock(), u.id);
+      return u.id;
+    });
+  }
+
+  private addMembership(userId: number, clientId: number, role: Role, by: number): void {
+    const changed = this.sql("UPDATE memberships SET role = ? WHERE user_id = ? AND client_id = ? AND removed_at IS NULL RETURNING id", role, userId, clientId);
+    if (!changed.length) this.sql("INSERT INTO memberships (user_id, client_id, role, invited_by, invited_at) VALUES (?, ?, ?, ?, ?)", userId, clientId, role, by, this.clock());
+  }
+
+  openInvites(clientId: number): { email: string; role: string; expiresAt: number }[] {
+    return this.sql("SELECT * FROM invites WHERE client_id = ? AND kind = 'invite' AND used_at IS NULL AND expires_at > ? ORDER BY id", clientId, this.clock())
+      .map((r) => ({ email: String(r.email), role: String(r.role), expiresAt: Number(r.expires_at) }));
+  }
+
+  setRole(by: number, clientId: number, userId: number, role: string): void {
+    if (by !== OWNER_ID) throw new TeamError("Only the Owner can change roles.");
+    if (!ROLES.includes(role as Role)) throw new TeamError("Pick a role: Viewer, Commenter or Approver.");
+    const was = this.roleOf(userId, clientId);
+    if (!was) throw new NotFound("That person isn't on this client's team.");
+    this.run(() => {
+      this.addMembership(userId, clientId, role as Role, by);
+      if (was === "Approver" && role !== "Approver") {
+        this.revokeTheirs(by, clientId, userId, `${this.displayName(userId)} is no longer an Approver for ${this.client(clientId)!.name}`);
+      }
+    });
+    this.changed();
+  }
+
+  /** Remove a person from a client, at once: their web sessions end, and the approvals they gave for this client
+   * that could still let a write run are revoked, with the removal quoted as the reason. */
+  remove(by: number, clientId: number, userId: number): number {
+    if (by !== OWNER_ID) throw new TeamError("Only the Owner can remove people.");
+    if (userId === OWNER_ID) throw new TeamError("The Owner can't be removed.");
+    const n = this.run(() => {
+      const c = this.client(clientId);
+      const ended = c ? this.sql("UPDATE memberships SET removed_at = ?, removed_by = ? WHERE user_id = ? AND client_id = ? AND removed_at IS NULL RETURNING id",
+        this.clock(), by, userId, clientId) : [];
+      if (!c || !ended.length) throw new NotFound("That person isn't on this client's team.");
+      this.sql("UPDATE users SET signed_out_at = ? WHERE id = ?", this.clock(), userId);
+      return this.revokeTheirs(by, clientId, userId, `${this.displayName(userId)} was removed from ${c.name}`);
+    });
+    this.changed();
+    return n;
+  }
+
+  private revokeTheirs(by: number, clientId: number, userId: number, reason: string): number {
+    let n = 0;
+    for (const g of this.sql("SELECT * FROM grants WHERE granted_by_user = ? AND state = 'granted' AND revoked_at IS NULL AND debate_id != ''", userId).map((r) => this.toGrant(r))) {
+      if (this.debate(g.debateId)?.clientId !== clientId || (g.scope === "once" && g.usedAt != null)) continue;
+      this.sql("UPDATE grants SET revoked_at = ?, revoked_by = ?, revoked_by_user = ?, revoke_reason = ? WHERE id = ?", this.clock(), this.displayName(by), by, reason.slice(0, 300), g.id);
+      n++;
+    }
+    return n;
+  }
+
+  addClient(by: number, name: string): number {
+    if (by !== OWNER_ID) throw new TeamError("Only the Owner can add a client.");
+    const id = this.clientForName(name);
+    if (id == null) throw new TeamError("Give the client a name.");
+    return id;
+  }
+
+  renameClient(by: number, clientId: number, name: string): void {
+    if (by !== OWNER_ID) throw new TeamError("Only the Owner can rename a client.");
+    const clean = oneLine(name ?? "").slice(0, 120);
+    if (!clientKey(clean)) throw new TeamError("Give the client a name.");
+    const otherId = this.clientForName(clean, false);
+    if (otherId != null && otherId !== clientId) throw new TeamError("Another client already has that name.");
+    this.sql("UPDATE clients SET name = ?, key = ? WHERE id = ?", clean, clientKey(clean), clientId);
+  }
+
+  updatePerson(userId: number, f: { name?: string; email?: string | null; notify?: string }): void {
+    if (f.notify != null && !["all", "mentions", "none"].includes(f.notify)) throw new TeamError("Pick all, mentions only or none.");
+    if (f.email) {
+      const mail = checkEmail(f.email);
+      const found = this.personByEmail(mail);
+      if (found && found.id !== userId) throw new TeamError("A teammate already uses that email.");
+      f.email = mail;
+    }
+    for (const [k, v] of Object.entries(f)) if (v !== undefined) this.sql(`UPDATE users SET ${k} = ? WHERE id = ?`, k === "name" ? oneLine(String(v ?? "")).slice(0, 80) : v, userId);
+  }
+
+  // --- the board page's actions, as a person: each checks access first -------------------------------
+
+  pageComment(userId: number, debateId: string, text: string): void {
+    this.comment(this.debateAccess(userId, debateId), debateId, text);
+  }
+
+  pageControl(userId: number, debateId: string, action: "stop" | "pause" | "resume" | "finalize"): void {
+    need(this.debateAccess(userId, debateId), "control");
+    if (action === "stop") this.stop(debateId);
+    else if (action === "pause") this.pause(debateId);
+    else if (action === "resume") this.resume(debateId);
+    else this.finalizeNow(debateId);
+  }
+
+  pageDecide(userId: number, debateId: string, approve: boolean, note: string): void {
+    need(this.debateAccess(userId, debateId), "approve");
+    this.decide(debateId, approve, note, userId);
+  }
+
+  pageDecideWrite(userId: number, grantId: number, approve: boolean, scope: string, note: string): void {
+    need(this.grantAccess(userId, grantId), "approve");
+    this.decideWrite(grantId, approve, scope, note, userId);
+  }
+
+  pageRevoke(userId: number, grantId: number): void {
+    need(this.grantAccess(userId, grantId), "approve");
+    this.revokeGrant(grantId, userId);
+  }
+
+  pageDeleteContext(userId: number, contextId: number): boolean {
+    need(this.contextAccess(userId, contextId), "control");
+    return this.deleteContext(contextId);
+  }
+
+  pageContext(userId: number, contextId: number): SavedContext | null {
+    this.contextAccess(userId, contextId);
+    return this.allContexts().find((c) => c.id === contextId) ?? null;
+  }
+
+  teamView(clientId: number): { client: Client; members: Member[]; invites: { email: string; role: string; expiresAt: number }[] } | null {
+    const client = this.client(clientId);
+    return client ? { client, members: this.members(clientId), invites: this.openInvites(clientId) } : null;
+  }
+
+  // --- comments and team email ------------------------------------------------------------------------
+
+  /** A comment from the board page or the Owner's chat. It never approves, never turns on write tools, never changes a
+   * connection or environment and never widens a grant: it is only stored and shown to the models as input. */
+  comment(a: Access, debateId: string, text: string): Comment {
+    need(a, "comment");
+    const body = (text ?? "").trim();
+    if (!body) throw new BoardError("The comment is empty.");
+    if (body.length > COMMENT_LIMIT) throw new BoardError(`The comment is too long: keep it under ${COMMENT_LIMIT} characters.`);
+    const d = this.mustDebate(debateId);
+    if (ENDED.includes(d.status)) throw new BoardError("This session has ended, so a comment would not be read.");
+    const people = [{ userId: OWNER_ID, name: this.displayName(OWNER_ID) }, ...(d.clientId != null ? this.members(d.clientId).map((m) => ({ userId: m.userId, name: m.name })) : [])];
+    const { to, mentions } = parseTags(body, people);
+    const others = mentions.filter((m) => m !== a.userId);
+    const id = this.run(() => {
+      const row = this.sql("INSERT INTO comments (debate_id, text, created_at, author_id, author_role, addressed_to, mentions_json) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        d.id, body, this.clock(), a.userId, a.role, to, JSON.stringify(others))[0];
+      const client = this.client(d.clientId)?.name ?? "a client";
+      const who = this.displayName(a.userId);
+      for (const uid of others) {
+        if (!this.access(uid, d.clientId)) continue;
+        const m = mentionEmail(who, client);
+        this.email(d.id, `mention:${row.id}:${uid}`, uid, m.subject, m.body, "mention");
+      }
+      return Number(row.id);
+    });
+    this.changed();
+    return this.comments(d.id).find((c) => c.id === id)!;
+  }
+
+  /** Queue an email to one person, if they gave an address and want this kind. */
+  private email(debateId: string, key: string, userId: number, subject: string, body: string, kind: "mention" | "approval" | "done"): void {
+    const u = this.person(userId);
+    if (!u?.email || !wants(u.notify, kind)) return;
+    const now = this.clock();
+    this.sql(`INSERT OR IGNORE INTO outbox (debate_id, key, result_id, subject, body, link, urgent, created_at, next_try_at, to_user, channel)
+              VALUES (?, ?, '', ?, ?, ?, 0, ?, ?, ?, 'email')`, debateId, key, subject, body, this.link(debateId), now, now, userId);
+  }
+
+  private notifyApproval(d: Debate, key: string): void {
+    const client = this.client(d.clientId)?.name ?? "";
+    const m = approvalEmail(client);
+    const people = [OWNER_ID, ...(d.clientId != null ? this.members(d.clientId).filter((x) => x.role === "Approver").map((x) => x.userId) : [])];
+    for (const uid of new Set(people)) this.email(d.id, `${key}:email:${uid}`, uid, m.subject, m.body, "approval");
+  }
+
+  private notifyDone(d: Debate, key: string): void {
+    if (d.clientId == null) return;
+    const m = doneEmail(this.client(d.clientId)?.name ?? "a client");
+    for (const x of this.members(d.clientId)) this.email(d.id, `${key}:email:${x.userId}`, x.userId, m.subject, m.body, "done");
   }
 
   private documents(id: string): Doc[] {
@@ -726,14 +1174,21 @@ export class BoardCore {
     return this.sql("SELECT * FROM outbox WHERE sent_at IS NULL AND next_try_at <= ? ORDER BY id", this.clock()).map((r) => ({
       id: Number(r.id), debateId: String(r.debate_id), key: String(r.key), resultId: String(r.result_id), subject: String(r.subject),
       body: String(r.body), link: String(r.link), urgent: Number(r.urgent) === 1, attempts: Number(r.attempts),
+      channel: r.channel === "email" ? "email" : "phone", to: r.to_user == null ? "" : this.person(Number(r.to_user))?.email ?? "",
     }));
   }
 
   outboxSent(item: OutboxItem): void {
     this.run(() => {
       this.sql("UPDATE outbox SET sent_at = ?, attempts = attempts + 1, last_error = '' WHERE id = ?", this.clock(), item.id);
-      this.recordDelivery(item.debateId, item.resultId || item.key, NOTIFY, item.subject);
+      if (item.channel === "phone") this.recordDelivery(item.debateId, item.resultId || item.key, NOTIFY, item.subject);
     });
+  }
+
+  /** A message that can't be sent at all (no email set up, or an address Cloudflare hasn't verified): kept with the
+   * reason, never retried. */
+  outboxSkipped(item: OutboxItem, why: string): void {
+    this.sql("UPDATE outbox SET sent_at = ?, last_error = ? WHERE id = ?", this.clock(), why.slice(0, 300), item.id);
   }
 
   outboxFailed(item: OutboxItem, error: string): void {
@@ -815,11 +1270,6 @@ export class BoardCore {
     return `${d.waitReason}. The user approves or declines on the board page. Call wait_for_turn again with debate_id "${d.id}"; keep the loop going.`;
   }
 
-  private unusedNotes(id: string): string | null {
-    const notes = this.comments(id).filter((c) => c.usedInTurn == null);
-    return notes.length ? "Notes from the user (take them into account):\n" + notes.map((c) => `- ${c.text}`).join("\n") : null;
-  }
-
   private yourTurn(d: Debate, st: Step, turns: Turn[], me: App): string {
     if (d.mode === "tasks") return this.taskText(d, st, turns, me);
     const them = DISPLAY[other(me)];
@@ -831,8 +1281,8 @@ export class BoardCore {
       parts.push(`New from the ${them} side since your last turn:`);
       for (const t of fresh) parts.push(`### ${DISPLAY[t.author]} (${this.label(t)})\n\n${t.content.trim()}`);
     }
-    const notes = this.unusedNotes(d.id);
-    if (notes) parts.push(notes);
+    const { block, required } = this.teamComments(d, me);
+    if (block) parts.push(block);
     let job: string;
     let fmt: string;
     if (st.kind === "turn") {
@@ -845,7 +1295,7 @@ export class BoardCore {
       job = `The ${them} side wrote the conclusion above. If it fairly states what was decided, sign off; if not, dissent briefly.`;
       fmt = SIGNOFF_FORMAT;
     }
-    parts.push(`${job}\n\nWrite it from everything you know in this chat, in exactly this format:\n\n\`\`\`markdown\n${fmt}\`\`\`\n\nThen call post_turn with debate_id "${d.id}" and the full text. Do not stop to ask the user first.`);
+    parts.push(`${job}\n\nWrite it from everything you know in this chat, in exactly this format:\n\n\`\`\`markdown\n${fmt}${replyFormat(required)}\`\`\`\n\nThen call post_turn with debate_id "${d.id}" and the full text. Do not stop to ask the user first.`);
     return parts.join("\n\n");
   }
 
@@ -853,11 +1303,12 @@ export class BoardCore {
     const them = DISPLAY[other(me)];
     const n = taskCount(turns, d);
     const parts: string[] = [];
-    const notes = this.unusedNotes(d.id);
-    if (notes) parts.push(notes);
+    const { block, required } = this.teamComments(d, me);
+    if (block) parts.push(block);
+    const replies = replyFormat(required);
     const last = turns[turns.length - 1];
     if (st.kind === "task") {
-      parts.push(`You lead this collaboration. Write task 1 of at most ${d.settings.maxRounds} for the ${them} chat, toward the goal in the brief. Keep it concrete and checkable.\n\n\`\`\`markdown\n${TASK_FORMAT}\`\`\``);
+      parts.push(`You lead this collaboration. Write task 1 of at most ${d.settings.maxRounds} for the ${them} chat, toward the goal in the brief. Keep it concrete and checkable.\n\n\`\`\`markdown\n${TASK_FORMAT}${replies}\`\`\``);
     } else if (st.kind === "result") {
       parts.push(`Task ${n} from the ${them} chat:\n\n${currentTask(turns)}`);
       if (last?.kind === "review" && last.sections.Verdict === "revise") parts.push(`The ${them} chat sent your result back. Change exactly this:\n\n${last.sections.Notes ?? ""}`);
@@ -867,18 +1318,18 @@ export class BoardCore {
       }
       const writes = this.writeNote(d, turns);
       if (writes) parts.push(writes);
-      parts.push(`Do the work now in this chat, with your own tools and access. Never spend money, contact anyone outside, or change production systems unless the user approved it on the board; list such steps under Needs approval instead. The lead reviews your result first, then the board asks the user about anything the lead accepts.\n\nReport in exactly this format:\n\n\`\`\`markdown\n${RESULT_FORMAT}\`\`\``);
+      parts.push(`Do the work now in this chat, with your own tools and access. Never spend money, contact anyone outside, or change production systems unless the user approved it on the board; list such steps under Needs approval instead. The lead reviews your result first, then the board asks the user about anything the lead accepts.\n\nReport in exactly this format:\n\n\`\`\`markdown\n${RESULT_FORMAT}${replies}\`\`\``);
     } else {
       const result = [...turns].reverse().find((t) => t.kind === "result")!;
       const left = d.settings.maxRounds - n;
       if (last?.kind === "review") {
-        parts.push(`The user DECLINED the actions you accepted:\n${result.openIssues.map((x) => `- ${x}`).join("\n")}\n\nDecide what is next: accept with the next task toward the goal (${left} more task(s) allowed) or stop.\n\n\`\`\`markdown\n${REVIEW_FORMAT}\`\`\``);
+        parts.push(`The user DECLINED the actions you accepted:\n${result.openIssues.map((x) => `- ${x}`).join("\n")}\n\nDecide what is next: accept with the next task toward the goal (${left} more task(s) allowed) or stop.\n\n\`\`\`markdown\n${REVIEW_FORMAT}${replies}\`\`\``);
       } else {
         parts.push(`The ${them} chat's result for task ${n}:\n\n${result.content.trim()}`);
         const ask = result.openIssues.length
           ? "\n\nIt lists actions that need the user's approval. If you accept, the board asks the user about exactly those; leave out a next task in that review (you can assign it once the user has decided). Revise or stop if they shouldn't be asked."
           : "";
-        parts.push(`Check it against the task's acceptance criteria:\n\n${currentTask(turns)}\n\nThen accept (and, if more work toward the goal is worth doing, assign the next task; ${left} more task(s) allowed), revise (${MAX_REVISIONS - revisions(turns)} send-back(s) left for this task), or stop.${ask}\n\n\`\`\`markdown\n${REVIEW_FORMAT}\`\`\``);
+        parts.push(`Check it against the task's acceptance criteria:\n\n${currentTask(turns)}\n\nThen accept (and, if more work toward the goal is worth doing, assign the next task; ${left} more task(s) allowed), revise (${MAX_REVISIONS - revisions(turns)} send-back(s) left for this task), or stop.${ask}\n\n\`\`\`markdown\n${REVIEW_FORMAT}${replies}\`\`\``);
       }
     }
     parts.push(`Then call post_turn with debate_id "${d.id}" and the full text. Do not stop to ask the user first.`);
@@ -959,8 +1410,9 @@ export class BoardCore {
     const handle = this.run(() => {
       const settings: Settings = { maxRounds: rounds, timeLimitHours: mode === "live" ? DEBATE_HOURS : null, restartAtTurn: 0, restartedAt: null };
       this.sql(
-        "INSERT INTO debates (id, title, status, mode, origin, brief_json, focus, settings_json, wait_reason, created_at, updated_at) VALUES (?, ?, 'open', ?, ?, ?, ?, ?, '', ?, ?)",
+        "INSERT INTO debates (id, title, status, mode, origin, brief_json, focus, settings_json, wait_reason, created_at, updated_at, client_id) VALUES (?, ?, 'open', ?, ?, ?, ?, ?, '', ?, ?, ?)",
         id, a.title.trim().slice(0, 200), mode, caller, JSON.stringify(brief), (a.focus ?? "").trim(), JSON.stringify(settings), now, now,
+        a.client && clientKey(a.client) ? this.clientForName(a.client) : null,
       );
       for (const doc of docs) this.sql("INSERT INTO documents (debate_id, name, content, kind) VALUES (?, ?, ?, ?)", id, doc.name, doc.content, doc.kind ?? "document");
       const h = this.takeSeat(this.mustDebate(id), caller, a.project, a.chat, a.session);
@@ -1044,7 +1496,10 @@ export class BoardCore {
       if (this.clock() >= deadline) {
         this.setSeat(d.id, caller, { lastSeen: this.clock() });
         const who = st ? this.seatLabel(this.seats(d.id).get(other(caller)), other(caller)) : "the board";
-        return `Still ${who}'s turn in debate ${d.id}. Call wait_for_turn again now with debate_id "${d.id}"; keep the loop going without asking the user.` + tail;
+        const news = waitingBlock(d, caller, this.comments(d.id));
+        this.markShown(d.id, caller, news.ids);
+        return `Still ${who}'s turn in debate ${d.id}. Call wait_for_turn again now with debate_id "${d.id}"; keep the loop going without asking the user.` +
+          (news.text ? `\n\n${news.text}` : "") + tail;
       }
       await this.sleep(deadline - this.clock());
     }
@@ -1075,6 +1530,9 @@ export class BoardCore {
       if (st.kind === "review" && parsed.sections.Verdict === "revise" && revisions(turns) >= MAX_REVISIONS) {
         throw new FormatError([`this task was already sent back ${MAX_REVISIONS} times; accept it or stop`]);
       }
+      // The team's comments addressed to this side that were put in front of it need an answer.
+      const missing = checkReplies(content, visibleTo(d, caller, this.comments(d.id)).filter((c) => c.shown[caller] != null && needsReplyFrom(c, caller)));
+      if (missing.length) throw new FormatError(missing);
     } catch (e) {
       if (e instanceof FormatError) {
         return "Not posted: the turn doesn't follow the required format.\n" + e.problems.map((p) => `- ${p}`).join("\n") + "\n\nFix these and call post_turn again with the whole text." + tail;
@@ -1094,7 +1552,9 @@ export class BoardCore {
         d.id, st.round, caller, st.role, st.kind, content.trim(), st.kind === "turn" ? (parsed.agree ? 1 : 0) : null,
         JSON.stringify(parsed.openIssues), JSON.stringify(parsed.sections), seat.lastSeen ?? now, now,
       )[0];
-      this.sql("UPDATE comments SET used_in_turn = ? WHERE debate_id = ? AND used_in_turn IS NULL", Number(row.id), d.id);
+      const shown = visibleTo(d, caller, this.comments(d.id)).filter((c) => c.shown[caller] != null);
+      const done = afterTurnComments(d, caller, shown, content);
+      this.markRead(d.id, caller, Number(row.id), done.read, done.answered);
       const all = this.turns(d.id);
       return d.mode === "tasks" ? this.afterTask(d, parsed, all) : this.afterTurn(d, st, parsed, all, caller);
     });
@@ -1132,6 +1592,7 @@ export class BoardCore {
     if (!signoff) return;
     const decision = latest(live, "conclusion")?.sections.Decision ?? "";
     this.enqueue(d.id, `done:${d.id}:${signoff.id}`, `Debate done: ${d.title}`, `${outcomeLine(live)}\n\n${oneLine(decision).slice(0, 1500)}`, this.link(d.id), false, resultIdFor(signoff));
+    this.notifyDone(d, `done:${d.id}:${signoff.id}`);
   }
 
   /** How a finished task session ended: the lead accepted the last task, stopped, or went past the task limit. */
@@ -1154,6 +1615,7 @@ export class BoardCore {
       this.enqueue(d.id, `approval:${d.id}:${turn.id}`, `Approval needed: ${d.title}`,
         `Your ${DISPLAY[turn.author]} chat accepted the result. Your ${DISPLAY[pending.author]} chat wants to: ${pending.openIssues.join("; ").slice(0, 800)}` + (notes ? `\n\nReview: ${notes}` : "") + "\n\nApprove or decline on the board page.",
         this.link(d.id), true);
+      this.notifyApproval(d, `approval:${d.id}:${turn.id}`);
       return "Posted. You accepted a result that lists actions needing the user's approval, so the board asked the user. Call wait_for_turn again; it continues once they approve or decline.";
     }
     if (turn.kind === "result" && parsed.openIssues.length) return "Posted. The lead reviews it first; the user is asked only about actions the lead accepts. Call wait_for_turn again.";
@@ -1161,6 +1623,7 @@ export class BoardCore {
       const outcome = this.outcomeOf(turns);
       this.transition(d.id, "tasks_ended", { outcome, waitReason: "" });
       this.enqueue(d.id, `tasks_done:${d.id}:${turn.id}`, `Tasks done: ${d.title}`, taskSummary(turns, running), this.link(d.id), false, `outcome:${turn.id}`);
+      this.notifyDone(d, `tasks_done:${d.id}:${turn.id}`);
       return "Posted. The collaboration is finished.\n\n" + taskSummary(turns, running);
     }
     return "Posted. Now call wait_for_turn again.";
@@ -1246,13 +1709,27 @@ export class BoardCore {
     return out.join("\n\n");
   }
 
+  /** The Owner's comment from a chat: tagged like any other (@claude, @gpt, @name). */
   addComment(debateId: string, text: string): string {
     const d = this.mustDebate(debateId);
-    if (!(text ?? "").trim()) throw new BoardError("The note is empty.");
-    if (ENDED.includes(d.status)) throw new BoardError("This debate has ended, so a note would not be read.");
-    this.addNote(d.id, text.trim());
-    this.changed();
-    return `Added. The next turn in ${d.id} will read your note.`;
+    if (!(text ?? "").trim()) throw new BoardError("The comment is empty.");
+    if (ENDED.includes(d.status)) throw new BoardError("This debate has ended, so a comment would not be read.");
+    this.comment({ userId: OWNER_ID, role: "Owner", clientId: d.clientId }, d.id, text);
+    return `Added. The next turn in ${d.id} will read your comment, and the side it is addressed to answers it.`;
+  }
+
+  /** Comments with their status for the page: waiting, read by Claude, answered by GPT. */
+  private commentsWithStatus(debateId: string, turns: Turn[]): Comment[] {
+    const by = new Map(turns.map((t) => [t.id, t.author]));
+    return this.comments(debateId).map((c) => {
+      let status = "waiting";
+      if (c.answeredTurn != null && by.has(c.answeredTurn)) status = `answered by ${DISPLAY[by.get(c.answeredTurn)!]}`;
+      else {
+        const readers = APPS.filter((x) => c.readBy[x] != null).map((x) => DISPLAY[x]);
+        if (readers.length) status = "read by " + readers.join(" and ");
+      }
+      return { ...c, status };
+    });
   }
 
   extend(debateId: string, rounds: number, note: string): string {
@@ -1301,15 +1778,16 @@ export class BoardCore {
   // --- the user's decisions on the board page ---------------------------------------------------
 
   /** The user's approval or refusal of the actions a task session is waiting on. Only the board page calls it. */
-  decide(debateId: string, approve: boolean, note = ""): void {
+  decide(debateId: string, approve: boolean, note = "", by = OWNER_ID): void {
     const d = this.debate(debateId);
     const turns = d ? this.turns(d.id) : [];
     const pending = d && d.mode === "tasks" && d.status === "waiting_approval" ? waitingForApproval(d, turns) : null;
     if (!d || !pending) throw new BoardError("Nothing in this session is waiting for your approval.");
     this.run(() => {
-      this.sql("UPDATE grants SET state = ?, granted_by = ?, granted_at = ?, note = ?, decided_turns = ? WHERE debate_id = ? AND source = ? AND state = 'pending'",
-        approve ? "granted" : "declined", "you on the board page", this.clock(), oneLine(note).slice(0, 1000), turns.length, d.id, `turn:${pending.id}`);
-      this.addNote(d.id, `The user ${approve ? "approved" : "declined"}: ${pending.openIssues.join("; ")}` + (note.trim() ? `. Note: ${note.trim()}` : ""));
+      this.sql("UPDATE grants SET state = ?, granted_by = ?, granted_by_user = ?, granted_at = ?, note = ?, decided_turns = ? WHERE debate_id = ? AND source = ? AND state = 'pending'",
+        approve ? "granted" : "declined", this.displayName(by), by, this.clock(), oneLine(note).slice(0, 1000), turns.length, d.id, `turn:${pending.id}`);
+      const who = by === OWNER_ID ? "The user" : this.displayName(by);
+      this.addNote(d.id, `${who} ${approve ? "approved" : "declined"}: ${pending.openIssues.join("; ")}` + (note.trim() ? `. Note: ${note.trim()}` : ""));
       this.afterDecision(d.id, approve);
     });
     this.changed();
@@ -1345,24 +1823,33 @@ export class BoardCore {
     this.changed();
   }
 
-  listView(): { id: string; title: string; mode: Mode; status: string; createdAt: number }[] {
-    return this.sql("SELECT * FROM debates ORDER BY created_at DESC LIMIT 100").map((r) => this.toDebate(r))
-      .map((d) => ({ id: d.id, title: d.title, mode: d.mode, status: this.summaryLine(d), createdAt: d.createdAt }));
+  private visibleDebates(userId: number): Debate[] {
+    if (userId === OWNER_ID) return this.sql("SELECT * FROM debates ORDER BY created_at DESC LIMIT 100").map((r) => this.toDebate(r));
+    const ids = this.myClients(userId).map((c) => c.id);
+    if (!ids.length) return [];
+    return this.sql(`SELECT * FROM debates WHERE client_id IN (${ids.map(() => "?").join(",")}) ORDER BY created_at DESC LIMIT 100`, ...ids).map((r) => this.toDebate(r));
   }
 
-  debateView(debateId: string): DebateView | null {
+  listView(userId = OWNER_ID): { id: string; title: string; mode: Mode; status: string; createdAt: number }[] {
+    return this.visibleDebates(userId).map((d) => ({ id: d.id, title: d.title, mode: d.mode, status: this.summaryLine(d), createdAt: d.createdAt }));
+  }
+
+  debateView(debateId: string, userId = OWNER_ID): DebateView | null {
     const d = this.debate(debateId);
     if (!d) return null;
+    const a = this.access(userId, d.clientId);
+    if (!a) return null;
     const turns = this.turns(d.id);
     const pending = d.mode === "tasks" && d.status === "waiting_approval" ? waitingForApproval(d, turns) : null;
     const review = turns[turns.length - 1];
     const live = turns.filter((t) => !t.superseded);
     const writes = this.grantsOf(d.id).filter((g) => g.connection);
     return {
-      debate: d, turns, seats: APPS.map((a) => this.seats(d.id).get(a)).filter((s): s is Seat => !!s), comments: this.comments(d.id),
+      debate: d, turns, seats: APPS.map((x) => this.seats(d.id).get(x)).filter((s): s is Seat => !!s), comments: this.commentsWithStatus(d.id, turns),
       documents: this.documents(d.id), now: this.nowLine(d, turns), outcome: d.mode === "live" ? outcomeLine(live) : taskSummary(turns, d),
       approval: pending ? { asks: pending.openIssues, by: pending.author, leadNotes: review?.sections.Notes ?? "", result: pending.content } : null,
       requests: writes.filter((g) => g.state === "pending"), grants: writes.filter((g) => g.state === "granted"), checks: this.checks(d.id),
+      role: a.role, client: this.client(d.clientId)?.name ?? "",
     };
   }
 
@@ -1402,7 +1889,7 @@ export class BoardCore {
       id: Number(r.id), app: r.app as SavedContext["app"], name: String(r.name), project: String(r.project), chat: String(r.chat),
       summary: String(r.summary), keyPoints: JSON.parse(String(r.key_points_json)), decisions: JSON.parse(String(r.decisions_json)),
       openQuestions: JSON.parse(String(r.open_questions_json)), documents: JSON.parse(String(r.documents_json)),
-      createdAt: Number(r.created_at), updatedAt: Number(r.updated_at),
+      createdAt: Number(r.created_at), updatedAt: Number(r.updated_at), clientId: r.client_id == null ? null : Number(r.client_id),
     };
   }
 
@@ -1456,10 +1943,11 @@ export class BoardCore {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (app, key) DO UPDATE SET name = excluded.name, project = excluded.project, chat = excluded.chat, summary = excluded.summary,
          key_points_json = excluded.key_points_json, decisions_json = excluded.decisions_json, open_questions_json = excluded.open_questions_json,
-         documents_json = excluded.documents_json, updated_at = excluded.updated_at`,
+         documents_json = excluded.documents_json, updated_at = excluded.updated_at, client_id = excluded.client_id`,
       ctx.app, name.toLowerCase(), name, ctx.project, ctx.chat, summary, JSON.stringify(ctx.keyPoints), JSON.stringify(ctx.decisions),
       JSON.stringify(ctx.openQuestions), JSON.stringify(ctx.documents), now, now,
     );
+    if (a.client && clientKey(a.client)) this.sql("UPDATE contexts SET client_id = ? WHERE app = ? AND key = ?", this.clientForName(a.client), ctx.app, name.toLowerCase());
     const otherApp = ctx.app === "claude" ? "ChatGPT" : ctx.app === "gpt" ? "Claude" : "Claude or ChatGPT";
     return `${replaced ? "Updated" : "Saved"} "${name}" (from ${this.where(ctx)}).\n\nTo use it, open any chat in ${otherApp} and ask it to read the saved context "${name}" from Ringkeeper Board, or to start a debate with it as background. Saving again under the same name replaces it. All saved contexts: ${this.base}/contexts`;
   }
@@ -1508,8 +1996,10 @@ export class BoardCore {
     return docs;
   }
 
-  contextsView(): SavedContext[] {
-    return this.allContexts();
+  contextsView(userId = OWNER_ID): SavedContext[] {
+    if (userId === OWNER_ID) return this.allContexts();
+    const ids = new Set(this.myClients(userId).map((c) => c.id));
+    return this.allContexts().filter((c) => c.clientId != null && ids.has(c.clientId));
   }
 
   deleteContext(id: number): boolean {

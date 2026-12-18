@@ -56,7 +56,7 @@ Both boards follow the same status table and run the same handoff scenarios (`sh
 - **Write check**: every check Ringkeeper Connect asks for, allowed or blocked, with the grant it used and, for an allowed one, whether Connect reported that it ran (`ok`, or `failed` with a short reason), logged on the session page and the Approvals page.
 - **Connection environment**: the environment each of Connect's connections (client id and connection id) had the first time the board checked a write on it. A check that sends another environment for the same connection is blocked ("This connection's environment changed from production to staging; approve again") until the user approves that request, which moves it.
 - **Accounts**: every debate and saved context belongs to a user; the chat tools and the web page only see their own, plus (on the web page) the clients a teammate was invited to.
-- **Schema versions**: Python board 6 (team rooms; a copy of the file is kept before the move, each client name a debate used becomes a client, and old notes stay read).
+- **Schema versions**: Python board 6, cloud board 4 (team rooms). Each keeps a copy first (the Python board a file next to the board file, the cloud board `backup_v3_*` tables), and old notes stay read. On the Python board each client name a debate used becomes a client; the cloud board had no client names before, so its sessions start with none.
 
 ### Statuses
 
@@ -147,7 +147,7 @@ OAuth 2.1 with dynamic client registration and PKCE, and a password page as the 
 
 Phone push through ntfy (free, no account), on a private topic. Sent through the outbox on: debate done, task session done, approval needed, paused after failures, a long sleep of the board's PC with something running; also reminders to bring in or continue a chat. A message names the debate and links to the board page.
 
-Email (team rooms, Python board): with BOARD_SMTP_HOST (and PORT, USER, PASSWORD, FROM, SECURITY) set, the board emails invites and sign-in links, @mentions, approvals waiting (to the Owner, when they gave an email, and the client's Approvers) and sessions done. Each person picks all, mentions only or none. An email names who, the client and what happened, and links to the board: it never quotes a comment, a turn or a title. The SMTP password is never logged or put in an error.
+Email (team rooms). Cloud board: Cloudflare Email Sending through a `send_email` binding named EMAIL and an EMAIL_FROM address. On the free plan it reaches only addresses verified in Email Routing; anything else is kept unsent with the reason, and the Team page always shows the link to copy. Python board: with BOARD_SMTP_HOST (and PORT, USER, PASSWORD, FROM, SECURITY) set, the board emails invites and sign-in links, @mentions, approvals waiting (to the Owner, when they gave an email, and the client's Approvers) and sessions done. Each person picks all, mentions only or none. An email names who, the client and what happened, and links to the board: it never quotes a comment, a turn or a title. The SMTP password is never logged or put in an error.
 
 ## Install
 

@@ -224,8 +224,10 @@ class Board:
             method, path, form = "POST", f"/join/{self.links[who]}", {}
         else:
             method, path, form = step.get("method", "GET"), step["path"], step.get("form")
-        status, body, _ = self.web(who, method, self.path(path), form)
-        if "expect_status" in step:
+        status, body, hdrs = self.web(who, method, self.path(path), form)
+        if step.get("expect_signed_out"):  # this board sends a signed-out visitor to the sign-in page
+            assert status == 303 and hdrs.get("location", [""])[0].startswith("/login"), (step, status, hdrs)
+        elif "expect_status" in step:
             assert status == step["expect_status"], (step, status, body[:600])
         elif status >= 400:
             raise AssertionError(f"{step} answered {status}: {body[:600]}")

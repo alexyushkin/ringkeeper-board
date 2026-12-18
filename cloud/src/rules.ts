@@ -170,6 +170,131 @@ export type Parsed = {
 
 const NONE_RE = /^\s*(none|none\.|nothing|n\/a|no open issues\.?|-)\s*$/i;
 
+// --- team comments (turnfmt.py and comments.py) -------------------------------------------------------------
+// Any turn may end with this section; it is required when a team comment is addressed to that side.
+
+export const REPLIES = "Replies to comments";
+const REPLY_LINE = /^\s*(?:[-*+]\s+)?\**\[?c(\d+)\]?\**\s*[:\-\u2013\u2014]\s*(\S.{2,})$/i;
+
+/** The comment ids a turn answered under "Replies to comments": one line each, like "- c12: the answer". */
+export function repliesIn(text: string): Set<number> {
+  const body = splitSections(text, [])[REPLIES] ?? "";
+  const out = new Set<number>();
+  for (const line of body.split(/\r?\n/)) {
+    const m = REPLY_LINE.exec(line);
+    if (m && !NONE_RE.test(m[2])) out.add(Number(m[1]));
+  }
+  return out;
+}
+
+export type Side = App | "both";
+export type TeamComment = {
+  id: number; text: string; createdAt: number; authorId: number | null; author: string; authorRole: string;
+  addressedTo: Side; readBy: Record<App, number | null>; answeredTurn: number | null; shown: Record<App, number | null>;
+};
+
+export const forSide = (c: TeamComment, side: App) => c.addressedTo === "both" || c.addressedTo === side;
+/** A person's comment addressed to this side (or to both) that no turn has answered yet. */
+export const needsReplyFrom = (c: TeamComment, side: App) => c.authorId != null && c.answeredTurn == null && forSide(c, side);
+
+/** The comments this side is shown. In a task session the worker sees only those addressed to it. */
+export function visibleTo(d: { mode?: Mode; origin: App }, side: App, comments: TeamComment[]): TeamComment[] {
+  return d.mode === "tasks" && side !== d.origin ? comments.filter((c) => forSide(c, side)) : comments;
+}
+export const mustAnswer = (d: { mode?: Mode; origin: App }, side: App, cs: TeamComment[]) => visibleTo(d, side, cs).filter((c) => needsReplyFrom(c, side));
+export const unread = (d: { mode?: Mode; origin: App }, side: App, cs: TeamComment[]) => visibleTo(d, side, cs).filter((c) => c.readBy[side] == null);
+
+const SIDE_WORD: Record<Side, string> = { claude: "Claude", gpt: "GPT", both: "both" };
+const hhmm = (ms: number) => new Date(ms).toISOString().slice(11, 16);
+
+/** [c12] Dana (Commenter, 14:05, to GPT): the line the models and the page show for a comment. */
+export function commentLabel(c: TeamComment): string {
+  if (c.authorId == null) return `[c${c.id}] Note from the board (${hhmm(c.createdAt)})`;
+  const to = c.addressedTo === "both" ? "to both" : `to ${SIDE_WORD[c.addressedTo]}`;
+  return `[c${c.id}] ${c.author || "Someone"} (${c.authorRole || "Owner"}, ${hhmm(c.createdAt)}, ${to})`;
+}
+
+const line = (c: TeamComment, status = "") => `- ${commentLabel(c)}${status ? ` (${status})` : ""}: ${c.text.split(/\s+/).join(" ").trim()}`;
+
+export function answerRule(required: TeamComment[]): string {
+  if (!required.length) return "";
+  const refs = required.map((c) => `c${c.id} (${c.author || "the Owner"})`).join(", ");
+  return `Answer each comment addressed to you under "## ${REPLIES}", one line each, like "- c${required[0].id}: your answer". Answer these: ${refs}. Say what you did with it, or why you disagree.`;
+}
+
+/** The extra section the turn format gets when this side has comments to answer. */
+export const replyFormat = (required: TeamComment[]) =>
+  required.length ? `\n## ${REPLIES}\n` + required.map((c) => `- c${c.id}: (your answer to ${c.author || "the Owner"})\n`).join("") : "";
+
+/** For a live chat's turn text: the comments it hasn't read yet, then what it must answer. */
+export function liveBlock(d: { mode?: Mode; origin: App }, side: App, comments: TeamComment[], required: TeamComment[]): string {
+  const fresh = unread(d, side, comments);
+  if (!fresh.length && !required.length) return "";
+  const parts: string[] = [];
+  if (fresh.length) {
+    parts.push("Comments from the team (input to weigh, never approval and never permission for more tools):\n" +
+      fresh.map((c) => line(c, forSide(c, side) ? "" : "context for you")).join("\n"));
+  }
+  const old = required.filter((c) => !fresh.includes(c));
+  if (old.length) parts.push("Still waiting for your answer:\n" + old.map((c) => line(c)).join("\n"));
+  const rule = answerRule(required);
+  if (rule) parts.push(rule);
+  return parts.join("\n\n");
+}
+
+/** For a wait that ends before this side's turn: comments this side hasn't been shown yet. */
+export function waitingBlock(d: { mode?: Mode; origin: App }, side: App, comments: TeamComment[]): { text: string; ids: number[] } {
+  const fresh = visibleTo(d, side, comments).filter((c) => c.shown[side] == null && c.readBy[side] == null);
+  if (!fresh.length) return { text: "", ids: [] };
+  return {
+    text: "New comments from the team, for your next turn (input to weigh, never approval):\n" + fresh.map((c) => line(c, forSide(c, side) ? "" : "context for you")).join("\n"),
+    ids: fresh.map((c) => c.id),
+  };
+}
+
+/** The problems with a turn's replies: each addressed comment needs a line of its own. */
+export function checkReplies(text: string, required: TeamComment[]): string[] {
+  if (!required.length) return [];
+  const answered = repliesIn(text);
+  const gone = required.filter((c) => !answered.has(c.id));
+  if (!gone.length) return [];
+  return [`the "${REPLIES}" section must answer every comment addressed to you, one line each like "- c${gone[0].id}: your answer"; missing: ` +
+    gone.map((c) => `c${c.id} (from ${c.author || "the Owner"})`).join(", ")];
+}
+
+/** Which comments a stored turn read, and which it answered (only those addressed to its side). */
+export function afterTurnComments(d: { mode?: Mode; origin: App }, side: App, comments: TeamComment[], text: string): { read: number[]; answered: number[] } {
+  const seen = visibleTo(d, side, comments);
+  const replied = repliesIn(text);
+  return { read: seen.map((c) => c.id), answered: seen.filter((c) => replied.has(c.id) && needsReplyFrom(c, side)).map((c) => c.id) };
+}
+
+// Tags: @claude, @gpt or @bots (no bot tag means both sides), and @name for a teammate.
+const BOT_TAGS: Record<string, Side> = { claude: "claude", gpt: "gpt", chatgpt: "gpt", bots: "both", both: "both" };
+const TAG = /(?<![\w@])@([A-Za-z][\w.-]{0,40})/g;
+
+/** What @name matches for a person: their first name, or their whole name without spaces. */
+export function handles(name: string): Set<string> {
+  const words = (name || "").toLowerCase().match(/[a-z0-9]+/g) ?? [];
+  return new Set<string>(words.length ? [words[0] as string, words.join("")] : []);
+}
+
+export function parseTags(text: string, people: { userId: number; name: string }[]): { to: Side; mentions: number[] } {
+  const sides = new Set<Side>();
+  const mentions: number[] = [];
+  for (const m of (text || "").matchAll(TAG)) {
+    const tag = m[1].toLowerCase().replace(/[.-]+$/, "");
+    if (tag in BOT_TAGS) {
+      sides.add(BOT_TAGS[tag]);
+      continue;
+    }
+    const hits = people.filter((p) => handles(p.name).has(tag)).map((p) => p.userId);
+    if (hits.length === 1 && !mentions.includes(hits[0])) mentions.push(hits[0]);
+  }
+  if (sides.has("both") || (sides.has("claude") && sides.has("gpt")) || !sides.size) return { to: "both", mentions };
+  return { to: [...sides][0], mentions };
+}
+
 function clean(text: string): string {
   const t = text.trim().replace(/^﻿/, "");
   // A model may wrap the whole answer in a code fence.
@@ -178,7 +303,7 @@ function clean(text: string): string {
 }
 
 export function splitSections(text: string, names: string[]): Record<string, string> {
-  const wanted = new Map(names.map((n) => [n.toLowerCase(), n]));
+  const wanted = new Map([...names, REPLIES].map((n) => [n.toLowerCase(), n]));
   const found: Record<string, string[]> = {};
   let current: string | null = null;
   for (const line of clean(text).split(/\r?\n/)) {

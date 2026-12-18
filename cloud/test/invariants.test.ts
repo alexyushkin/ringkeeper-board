@@ -12,7 +12,12 @@ import type { Message, Sql } from "../src/core";
 import { BoardError } from "../src/rules";
 import type { App } from "../src/rules";
 import { neverPairs } from "../src/transitions";
-import { envMismatch, stamp } from "../src/grants";
+import { boardPages } from "../src/pages";
+import type { BoardApi } from "../src/pages";
+import { asResult, asResultAsync } from "../src/result";
+import { makeSession } from "../src/session";
+import { OWNER_ID } from "../src/team";
+import { approvedLine, envMismatch, revokedLine } from "../src/grants";
 
 const SHARED = new URL("../../shared/", import.meta.url);
 const present = existsSync(new URL("scenarios.json", SHARED));
@@ -22,6 +27,8 @@ const TEXTS: Record<string, string> = shared.texts;
 const CLIENT: { id: string; name: string } = shared.client ?? { id: "", name: "" };
 const CONNECTIONS: Record<string, string> = shared.connections ?? {};
 const SCENARIOS: { name: string; boards: string[]; repeat?: number; steps: Step[] }[] = shared.scenarios.filter((s: { boards: string[] }) => s.boards.includes("cloud"));
+const PASSWORD = "board-test-password";
+const ORIGIN = "https://board.example.test";
 const NEVER = neverPairs();
 
 /** Canonical JSON (keys sorted, no spaces), as Ringkeeper Connect hashes a call's arguments. */
@@ -53,6 +60,11 @@ class Board {
   seats: Record<string, { debate: string; app: App; handle: string }> = {};
   debates: Record<string, string> = {};
   private seed: number;
+  /** Team rooms: web sessions ("owner", or a teammate's label), invite links, and every email that went out. */
+  cookies: Record<string, string> = {};
+  links: Record<string, string> = {};
+  emails: { to: string; subject: string; body: string }[] = [];
+  api: BoardApi;
 
   constructor(seed: number) {
     this.seed = seed * 7919 + 17;
@@ -60,6 +72,92 @@ class Board {
     this.core = new BoardCore(memory(), () => ++this.t);
     this.core.useBase("https://board.example.test");
     this.core.onTransition = (id, from, to) => this.changes.push([id, from, to]);
+    // The board page's view of the board: what the Durable Object exposes, on the core directly.
+    const c = this.core;
+    const mail = async (to: string, subject: string, body: string) => { this.emails.push({ to, subject, body }); return ""; };
+    this.api = {
+      signInLocked: () => c.signInLocked(), wrongPassword: () => c.wrongPassword(), rightPassword: () => c.rightPassword(),
+      sessionOk: (u: number, at: number) => c.sessionOk(u, at), isTeammate: (u: number) => c.isTeammate(u), myClients: (u: number) => c.myClients(u),
+      listView: (u: number) => c.listView(u), topic: () => c.topic(), sendTest: () => true, contextsView: (u: number) => c.contextsView(u),
+      deleteContextAs: (u: number, id: number) => asResult(() => c.pageDeleteContext(u, id)), grantsViewAs: (u: number) => c.grantsView(u),
+      newCheckKey: () => c.newCheckKey(),
+      decideWriteAs: (u: number, id: number, a: boolean, sc: string, n: string) => asResult(() => c.pageDecideWrite(u, id, a, sc, n)),
+      revokeAs: (u: number, id: number) => asResult(() => c.pageRevoke(u, id)), debateView: (id: string, u: number) => c.debateView(id, u),
+      comment: (u: number, id: string, t: string) => asResult(() => c.pageComment(u, id, t)),
+      control: (u: number, id: string, a: "stop") => asResult(() => c.pageControl(u, id, a)),
+      decideSteps: (u: number, id: string, a: boolean, n: string) => asResult(() => c.pageDecide(u, id, a, n)),
+      person: (u: number) => c.person(u), clients: () => c.clients(), teamView: (id: number) => c.teamView(id),
+      addClient: (by: number, n: string) => asResult(() => c.addClient(by, n)), renameClient: (by: number, id: number, n: string) => asResult(() => c.renameClient(by, id, n)),
+      invite: (by: number, id: number, e: string, n: string, r: string) => asResultAsync(() => c.invite(by, id, e, n, r)),
+      setRole: (by: number, id: number, u: number, r: string) => asResult(() => c.setRole(by, id, u, r)),
+      remove: (by: number, id: number, u: number) => asResult(() => c.remove(by, id, u)),
+      signInFor: (by: number, id: number, u: number) => asResultAsync(() => c.signInFor(by, id, u)),
+      signInLink: (e: string) => c.signInLink(e), linkInfo: (t: string) => c.linkInfo(t),
+      useLink: (t: string, k: "invite") => asResultAsync(() => c.useLink(t, k)),
+      updatePerson: (u: number, f: Record<string, string>) => asResult(() => c.updatePerson(u, f)), email: mail,
+    };
+  }
+
+  /** Fill in {A} (a debate), {pending:A} and {grant:A} (its newest waiting or granted write; {pending:} for one outside
+   * any debate), {client:Name}, {user:label} and {context:Name}. */
+  private path(raw: string): string {
+    return raw.replace(/\{([^}]*)\}/g, (_, inner: string) => {
+      const [kind, arg] = inner.includes(":") ? [inner.slice(0, inner.indexOf(":")), inner.slice(inner.indexOf(":") + 1)] : ["", inner];
+      if (!kind) return this.debates[arg];
+      if (kind === "pending" || kind === "grant") {
+        const debateId = this.debates[arg] ?? "";
+        const gs = this.core.allGrants().filter((g) => g.connection && g.debateId === debateId && g.state === (kind === "pending" ? "pending" : "granted"));
+        if (!gs.length) throw new Error(`no ${kind} write for ${arg}`);
+        return String(gs[gs.length - 1].id);
+      }
+      if (kind === "client") return String(this.core.clientForName(arg));
+      if (kind === "user") return String(this.core.members(null, null, false).find((m) => m.email === `${arg}@example.com`)!.userId);
+      if (kind === "context") return String(this.core.contextsView().find((x) => x.name === arg)!.id);
+      throw new Error(raw);
+    });
+  }
+
+  /** One request to the board's page routes as `who`, the way the browser sends it. */
+  async web(who: string, method: string, path: string, form?: Record<string, string>): Promise<{ status: number; body: string }> {
+    if (who === "owner" && !this.cookies.owner) this.cookies.owner = await makeSession(PASSWORD, this.t);
+    const headers = new Headers({ "Content-Type": "application/x-www-form-urlencoded" });
+    if (this.cookies[who]) headers.set("Cookie", `__Host-board=${this.cookies[who]}`);
+    const request = new Request(ORIGIN + path, { method, headers, body: method === "POST" ? new URLSearchParams(form ?? {}).toString() : undefined });
+    const res = await boardPages(request, this.api, PASSWORD, new URL(request.url), true, () => this.t);
+    const cookie = res.headers.get("Set-Cookie")?.match(/__Host-board=([^;]*)/);
+    if (cookie && cookie[1]) this.cookies[who] = cookie[1];
+    return { status: res.status, body: await res.text() };
+  }
+
+  private async webStep(step: Step): Promise<string> {
+    const who = step.web ?? step.comment ?? step.accept;
+    let method = step.method ?? "GET";
+    let path = step.path;
+    let form = step.form;
+    if (step.comment) [method, path, form] = ["POST", `/d/{${step.debate}}/comment`, { text: TEXTS[step.text] ?? step.text }];
+    if (step.accept) [method, path, form] = ["POST", `/join/${this.links[who]}`, {}];
+    const { status, body } = await this.web(who, method, this.path(path), form);
+    const where = JSON.stringify(step);
+    // Signed out (removed, or never signed in): this board shows the sign-in page in place of the page asked for.
+    if (step.expect_signed_out) expect(status === 200 && body.includes('action="/signin"'), `${where} ${status}`).toBe(true);
+    else if (step.expect_status !== undefined) expect(status, `${where} ${body.slice(0, 400)}`).toBe(step.expect_status);
+    else if (status >= 400) throw new Error(`${where} answered ${status}: ${body.slice(0, 400)}`);
+    for (const words of step.expect_text ?? []) expect(body, where).toContain(words);
+    for (const words of step.expect_no_text ?? []) expect(body, where).not.toContain(words);
+    return body;
+  }
+
+  private async invite(step: Step): Promise<string> {
+    const label: string = step.invite;
+    const cid = this.core.clientForName(step.client);
+    const { status, body } = await this.web("owner", "POST", `/team/${cid}/invite`, { name: step.name ?? label, email: `${label}@example.com`, role: step.role });
+    expect(status, body.slice(0, 400)).toBe(200);
+    this.links[label] = body.match(/\/join\/([0-9a-f]{64})/)![1];
+    if (step.accept !== false) {
+      const r = await this.web(label, "POST", `/join/${this.links[label]}`);
+      expect(r.status, r.body.slice(0, 400)).toBe(303);
+    }
+    return body;
   }
 
   private random(): number {
@@ -70,7 +168,8 @@ class Board {
   /** What the Durable Object does after every call: send what waits in the outbox. */
   private flush(): void {
     for (const item of this.core.dueOutbox()) {
-      this.sent.push(item);
+      if (item.channel === "email") this.emails.push({ to: item.to, subject: item.subject, body: item.body });
+      else this.sent.push(item);
       this.core.outboxSent(item);
     }
   }
@@ -108,8 +207,14 @@ class Board {
 
   private async act(step: Step): Promise<string | null> {
     const c = this.core;
+    if (step.invite) return this.invite(step);
+    if (step.web || step.comment || step.accept) return this.webStep(step);
+    if (step.comments_burst) {
+      for (let i = 0; i < step.comments_burst; i++) await this.webStep({ comment: step.by, debate: step.debate, text: `${step.text} ${i + 1}` });
+      return null;
+    }
     if (step.open) {
-      const text = c.openDebate(step.app, { title: `Debate ${step.open}`, brief: BRIEF, mode: step.mode, maxRounds: step.rounds, project: step.project, chat: step.chat });
+      const text = c.openDebate(step.app, { title: `Debate ${step.open}`, brief: BRIEF, mode: step.mode, maxRounds: step.rounds, project: step.project, chat: step.chat, client: step.client });
       const id = text.match(/(d[0-9a-f]{8}) started/)![1];
       this.debates[step.open] = id;
       this.seats[step.open] = { debate: id, app: step.app, handle: this.handleIn(text) };
@@ -126,7 +231,17 @@ class Board {
       const seat = this.seats[label];
       const id = step.debate ? this.debates[step.debate] : seat.debate;
       if (step.post) return c.postTurn(seat.app, id, TEXTS[step.text], seat.handle);
-      if (step.wait) return c.waitForTurn(seat.app, id, 0, seat.handle);
+      if (step.wait && !step.wait_seconds) return c.waitForTurn(seat.app, id, 0, seat.handle);
+      if (step.wait) {
+        // A wait that holds: the board sleeps in real time, so the test clock moves meanwhile, four times as fast,
+        // so a slow machine can't hold the wait past the test's time limit (a comment 300 ms in still lands inside it).
+        const moving = setInterval(() => { this.t += 20; }, 5);
+        try {
+          return await c.waitForTurn(seat.app, id, step.wait_seconds, seat.handle);
+        } finally {
+          clearInterval(moving);
+        }
+      }
       return c.getConclusion(id, seat.handle);
     }
     const id = (key: string) => this.debates[step[key]];
@@ -160,7 +275,7 @@ class Board {
       if (!g) throw new Error(`no approval to revoke: ${JSON.stringify(step)}`);
       return (c.revokeGrant(g.id), null);
     }
-    if (step.save_context) return c.saveContext(this.seats[step.save_context].app, { name: step.name, summary: TEXTS[step.text] });
+    if (step.save_context) return c.saveContext(this.seats[step.save_context].app, { name: step.name, summary: TEXTS[step.text], client: step.client });
     if (step.advance_minutes) return ((this.t += step.advance_minutes * 60_000), null);
     if (step.check) return (c.check(), null);
     throw new Error(`step not supported on the cloud board: ${JSON.stringify(step)}`);
@@ -214,6 +329,23 @@ class Board {
       const allowed = new Set((want.delivered_only_to as string[]).map((l) => this.target(l)));
       for (const x of finals) expect(allowed.has(x.target), where).toBe(true);
     }
+    const comments = view.comments.filter((x) => x.authorId != null);
+    if (want.comments !== undefined) expect(comments.length, where).toBe(want.comments);
+    if (want.unanswered !== undefined) expect(comments.filter((x) => x.answeredTurn == null).length, where).toBe(want.unanswered);
+    if (want.last_comment) {
+      const last = comments[comments.length - 1];
+      const by = new Map(turns.map((t) => [t.id, t.author]));
+      if (want.last_comment.to) expect(last.addressedTo, where).toBe(want.last_comment.to);
+      if (want.last_comment.answered_by) expect(by.get(last.answeredTurn ?? -1), where).toBe(want.last_comment.answered_by);
+      if (want.last_comment.read_by) expect(Object.entries(last.readBy).filter(([, v]) => v != null).map(([k]) => k).sort(), where).toEqual([...want.last_comment.read_by].sort());
+    }
+    for (const [author, n] of Object.entries(want.replies_from ?? {})) {
+      expect(turns.filter((t) => t.author === author && "Replies to comments" in t.sections).length, `${where} ${author}`).toBe(n);
+    }
+    for (const [author, words] of Object.entries(want.turn_text ?? {})) expect(turns.some((t) => t.author === author && t.content.includes(words as string)), where).toBe(true);
+    for (const [label, n] of Object.entries(want.emails ?? {})) {
+      expect(this.emails.filter((m) => m.to === `${label}@example.com` && !m.subject.startsWith("You're invited")).length, `${where} ${label}`).toBe(n);
+    }
     for (const [label, n] of Object.entries(want.results_delivered ?? {})) {
       for (const r of turns.filter((t) => t.kind === "result")) {
         expect(this.core.deliveries(id).filter((x) => x.resultId === `result:${r.id}` && x.target === this.target(label)).length, `${where} result ${r.id}`).toBe(n);
@@ -223,6 +355,23 @@ class Board {
 
   grantInvariants(): void {
     checkGrants(this.core.allGrants(), this.core.allChecks());
+  }
+
+  /** Every decision on a grant came from the Owner or an Approver of that session's client; no email quotes a comment or
+   * a turn. */
+  teamInvariants(): void {
+    const members = this.core.members(null, null, false);
+    for (const g of this.core.allGrants()) {
+      if (g.state === "pending" || g.grantedByUser == null || g.grantedByUser === OWNER_ID) continue;
+      const clientId = this.core.debateView(g.debateId)?.debate.clientId;
+      expect(clientId, `a teammate decided approval ${g.id}, which has no session`).not.toBeNull();
+      expect(members.some((m) => m.userId === g.grantedByUser && m.clientId === clientId && m.role === "Approver"), `approval ${g.id} was decided by someone who isn't the client's Approver`).toBe(true);
+    }
+    const said = Object.values(this.debates).flatMap((id) => {
+      const v = this.core.debateView(id)!;
+      return [...v.comments.filter((x) => x.authorId != null).map((x) => x.text), ...v.turns.map((t) => t.content)];
+    });
+    for (const m of this.emails) for (const words of said) expect(m.body + m.subject, m.subject).not.toContain(words.slice(0, 20));
   }
 
   invariants(): void {
@@ -237,6 +386,7 @@ class Board {
       expect(done.length, `${id}: the done notification went out more than once`).toBeLessThanOrEqual(Math.max(1, notified));
     }
     this.grantInvariants();
+    this.teamInvariants();
     const bad = this.changes.filter(([, a, b]) => NEVER.has(`${a}>${b}`));
     expect(bad, "forbidden status changes").toEqual([]);
   }
@@ -280,8 +430,8 @@ export function checkGrants(grants: GrantRow[], checks: CheckRow[]): void {
       expect(x.grantId, where).toBeNull();
       // Every block quotes each approval of that action for the client, and its revocation.
       for (const g of grants.filter((y) => y.state === "granted" && y.clientId === x.clientId && y.action === x.action && (y.grantedAt ?? Infinity) < x.createdAt)) {
-        expect(x.message, where).toContain(`Approved ${stamp(g.grantedAt!)}`);
-        if (g.revokedAt != null && g.revokedAt < x.createdAt) expect(x.message, where).toContain(`Revoked ${stamp(g.revokedAt)}`);
+        expect(x.message, where).toContain(approvedLine(g));
+        if (g.revokedAt != null && g.revokedAt < x.createdAt) expect(x.message, where).toContain(revokedLine(g));
       }
     }
   }

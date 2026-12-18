@@ -53,6 +53,26 @@ Chats can also search and read your notes ("use my Obsidian note on spring prici
 
 Set `BOARD_NTFY_TOPIC` in `.env` to a long random name. Then sign in to the board page on your phone, open **Phone notifications** and tap **Subscribe in ntfy** (the free ntfy app, no account). You get a message when a debate finishes (with the decision) or pauses and needs you; tapping it opens the debate. **Send a test** checks the link.
 
+### Bring your team in
+
+Agency work is rarely one person's. On the **Team** page you can invite teammates into one client's sessions:
+
+- **Viewer** reads the client's debates and task sessions.
+- **Commenter** also comments. Start a comment with `@claude` or `@gpt` to send it to one side, or `@bots` (or no tag) for both. `@dana` emails Dana.
+- **Approver** also approves and revokes that client's writes and task steps.
+
+![The Team page for a made-up client, Harbor Bakery](assets/team-page.jpg)
+
+Each invite is a one-time link that works for 7 days, and teammates sign in later with one-time links too (no passwords). A teammate sees only the clients you invited them to; everything else is "not found". The chat tools stay yours.
+
+Comments reach the models on their next turn, under "Comments from the team". The side a comment is addressed to answers it under "Replies to comments", and the page shows each comment as waiting, read or answered:
+
+![A session with two team comments: one answered by ChatGPT, one read by ChatGPT and still waiting for Claude](assets/session-comments.jpg)
+
+A comment is never an approval. "Approved, go ahead" in a comment changes nothing. Only the Approve button, pressed by you or that client's Approver, lets a write run, and the message names who pressed it. Removing someone signs them out at once and revokes the approvals they gave for that client.
+
+Email (invites, @mentions, approvals waiting, sessions done) is optional. On Docker and the desktop app, set the `BOARD_SMTP_` settings (see `.env.example`). On the cloud board, see [cloud/README.md](cloud/README.md#team-email). Without email, the Team page shows each link for you to copy. Emails only say who, which client and what happened, with a link: they never quote a session.
+
 Both models run on your existing Claude and ChatGPT subscriptions. No API keys, no per-token bills.
 
 Part of the Ringkeeper family, alongside [Ringkeeper](https://github.com/alexyushkin/ringkeeper) and [Ringkeeper Connect](https://github.com/alexyushkin/ringkeeper-connect).

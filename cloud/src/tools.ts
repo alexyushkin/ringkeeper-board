@@ -80,7 +80,7 @@ const DOCUMENTS = (description: string) => ({
 
 type OpenIn = {
   title: string; brief: Record<string, unknown>; mode?: "live" | "tasks"; documents?: { name: string; content: string }[]; focus?: string;
-  max_rounds?: number; other_chat?: string; other_chat_link?: string; saved_contexts?: string[]; project?: string; chat?: string;
+  max_rounds?: number; other_chat?: string; other_chat_link?: string; saved_contexts?: string[]; project?: string; chat?: string; client?: string;
 };
 const OPEN = obj<OpenIn>({
   title: str("A short title for the debate.", { minLength: 1, maxLength: 200 }),
@@ -103,6 +103,7 @@ const OPEN = obj<OpenIn>({
   project: str("This chat's project, if any."),
   chat: str("This chat's title, if it has one."),
   saved_contexts: { type: "array", items: { type: "string" }, maxItems: CONTEXTS_PER_DEBATE, description: `Optional: names of saved contexts (from list_contexts) both sides read as background. At most ${CONTEXTS_PER_DEBATE}.` },
+  client: str("Optional: the client this session is for, by name. That client's team on the board page can then follow it.", { maxLength: 120 }),
 }, ["title", "brief"]);
 const JOIN = obj<{ debate_id?: string; project?: string; chat?: string }>({
   debate_id: str("The debate id the user gave. Leave empty to join the debate waiting for this app."),
@@ -112,14 +113,14 @@ const JOIN = obj<{ debate_id?: string; project?: string; chat?: string }>({
 const ID = obj<{ debate_id: string }>({ debate_id: DEBATE_ID }, ["debate_id"]);
 const ID_HANDLE = obj<{ debate_id: string; handle?: string }>({ debate_id: DEBATE_ID, handle: HANDLE }, ["debate_id"]);
 const POST = obj<{ debate_id: string; content: string; handle?: string }>({ debate_id: DEBATE_ID, content: str("Your whole turn, in the exact format wait_for_turn gave."), handle: HANDLE }, ["debate_id", "content"]);
-const NOTE = obj<{ debate_id: string; text: string }>({ debate_id: DEBATE_ID, text: str("The user's note, in their words.", { minLength: 1, maxLength: 4000 }) }, ["debate_id", "text"]);
+const NOTE = obj<{ debate_id: string; text: string }>({ debate_id: DEBATE_ID, text: str("The user's comment, in their words. Start with @claude or @gpt to send it to one side (no tag: both).", { minLength: 1, maxLength: 4000 }) }, ["debate_id", "text"]);
 const EXTEND = obj<{ debate_id: string; rounds?: number; note?: string }>({
   debate_id: DEBATE_ID,
   rounds: { type: "integer", minimum: 1, maximum: ROUNDS_CAP, description: "How many more rounds, usually 1 or 2." },
   note: str("Optional: what the extra rounds should settle, in the user's words."),
 }, ["debate_id"]);
 const LIST = obj<{ status?: string }>({ status: { type: "string", enum: Object.keys(STATUS_WORDS), description: "Optional filter." } });
-type SaveIn = { name: string; summary: string; project?: string; chat?: string; key_points?: string[]; decisions?: string[]; open_questions?: string[]; documents?: { name: string; content: string }[] };
+type SaveIn = { name: string; summary: string; project?: string; chat?: string; key_points?: string[]; decisions?: string[]; open_questions?: string[]; documents?: { name: string; content: string }[]; client?: string };
 const SAVE_CTX = obj<SaveIn>({
   name: str('A short name the user will recognize, e.g. "Business: spring pricing plan". Saving again under the same name replaces it.'),
   summary: str("What this chat is about and what has been worked out, with the key facts and numbers, for a reader who has not seen it."),
@@ -129,6 +130,7 @@ const SAVE_CTX = obj<SaveIn>({
   decisions: strs("What has been decided so far."),
   open_questions: strs("What is still open."),
   documents: DOCUMENTS("Key texts from this chat worth keeping word for word, e.g. a draft or a table."),
+  client: str("Optional: the client this chat is about, by name. The client's team on the board page can then read it.", { maxLength: 120 }),
 }, ["name", "summary"]);
 const LIST_CTX = obj<{ search?: string; app?: "claude" | "chatgpt" }>({ search: str('Optional words to look for in the name, project, chat or summary, e.g. "business pricing".'), app: APP_FILTER });
 const READ_CTX = obj<{ name: string; app?: "claude" | "chatgpt" }>({ name: str("The saved context's name, from list_contexts."), app: { ...APP_FILTER, description: "Optional: the app it was saved from, if both apps used the same name." } }, ["name"]);
@@ -160,7 +162,7 @@ export function createServer(base: string) {
     run(() => board().openDebate(caller(), {
       title: a.title, brief: a.brief ?? {}, mode: a.mode, documents: a.documents, focus: a.focus, maxRounds: a.max_rounds,
       otherChat: a.other_chat, otherChatLink: a.other_chat_link, savedContexts: a.saved_contexts,
-      project: a.project, chat: a.chat, session: openaiSession(),
+      project: a.project, chat: a.chat, session: openaiSession(), client: a.client,
     }, base)));
 
   server.registerTool("join_debate", {
@@ -184,7 +186,7 @@ export function createServer(base: string) {
   server.registerTool("get_conclusion", { description: "The final conclusion with the other side's sign-off or dissent (or a task session's summary), once it is done. If it isn't done yet, says so and gives the status. Pass this chat's handle.", inputSchema: ID_HANDLE, annotations: READ },
     async (a: { debate_id: string; handle?: string }) => run(() => board().getConclusion(a.debate_id, a.handle ?? "", base)));
 
-  server.registerTool("add_comment", { description: "Add the user's note to a running debate or task session. The next turn reads it.", inputSchema: NOTE, annotations: WRITE },
+  server.registerTool("add_comment", { description: "Add the user's comment to a running debate or task session. The next turn reads it, and the side it is addressed to answers it. A comment is never an approval.", inputSchema: NOTE, annotations: WRITE },
     async (a: { debate_id: string; text: string }) => run(() => board().addComment(a.debate_id, a.text, base)));
 
   server.registerTool("extend_debate", {
@@ -200,7 +202,7 @@ export function createServer(base: string) {
     inputSchema: SAVE_CTX, annotations: SAVE,
   }, async (a: SaveIn) => run(() => board().saveContext(appOf(props()), {
     name: a.name, summary: a.summary, project: a.project, chat: a.chat, keyPoints: a.key_points, decisions: a.decisions,
-    openQuestions: a.open_questions, documents: a.documents,
+    openQuestions: a.open_questions, documents: a.documents, client: a.client,
   }, base)));
 
   server.registerTool("list_contexts", {

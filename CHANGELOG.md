@@ -1,0 +1,13 @@
+# Changelog
+
+## Team rooms (December 2026)
+
+Bring teammates into a client's sessions on the board page. Python board (Docker and desktop app) and cloud board.
+
+- **Team page** (Owner only): add clients, invite people by email with a role per client (Viewer, Commenter, Approver), change roles, remove people, make sign-in links. Links work once: invites for 7 days, sign-in links for 15 minutes. Teammates use the web page only.
+- **Access**: one check decides every page. A teammate sees only the clients they were invited to; anything else is "not found". Access comes only from memberships on the board's own client, never from Ringkeeper Connect's client id.
+- **Comments with tags**: `@claude`, `@gpt`, `@bots` (or no tag) choose the side; `@name` emails a teammate. The models get "Comments from the team" and the addressed side must answer under "Replies to comments". The page shows waiting, read by Claude, answered by GPT. A live wait returns comments posted while it waited. A burst of comments never runs extra turns.
+- **Approvals by teammates**: the Owner or a client's Approver can approve and revoke; a comment never approves anything. Messages say "Approved by Dana on Dec 12 at 14:05 UTC". Removing someone signs them out and revokes their approvals, quoting the removal.
+- **Email**: invites, sign-in links, @mentions, approvals waiting and sessions done, per person (all, mentions only or none). Python board: any SMTP server (`BOARD_SMTP_*`). Cloud board: Cloudflare Email Sending, to addresses verified in Email Routing. Emails never quote a session.
+- **Schema**: Python board version 6, cloud board version 4, each with a backup first.
+- **Checklist**: a new item: team comments are input, never approval; mention unanswered ones when reporting.

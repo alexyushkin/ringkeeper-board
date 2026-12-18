@@ -2,7 +2,7 @@
 import { describe, expect, it } from "vitest";
 import {
   BoardError, FormatError, agreed, briefFrom, briefProblems, converged, nextStep, outcomeLine, parseConclusion,
-  parseSignoff, parseTurn, stopReason, validateBrief,
+  parseSignoff, parseTurn, stopReason, validateBrief, checkReplies, mustAnswer, parseTags, repliesIn, visibleTo,
 } from "../src/rules";
 import type { App, DebateInfo, Kind, Status, Step, Turn } from "../src/rules";
 
@@ -223,5 +223,30 @@ describe("brief", () => {
     const b = briefFrom({ background: good.summary, objective: good.goal, decisions: "none yet", questions: "- One?\n- Two?", limits: "none" });
     expect(b.open_questions).toEqual(["One?", "Two?"]);
     expect(briefProblems(b)).toEqual([]);
+  });
+});
+
+describe("team comments", () => {
+  const people = [{ userId: 2, name: "Dana Lee" }, { userId: 3, name: "Erin" }, { userId: 4, name: "Dan Ito" }];
+  it("tags pick the side and the people, like the Python board", () => {
+    expect(parseTags("@gpt budget is $2k", people)).toEqual({ to: "gpt", mentions: [] });
+    expect(parseTags("@chatgpt and @erin, look", people)).toEqual({ to: "gpt", mentions: [3] });
+    expect(parseTags("@claude @gpt both of you", people)).toEqual({ to: "both", mentions: [] });
+    expect(parseTags("@bots and @danalee", people)).toEqual({ to: "both", mentions: [2] });
+    expect(parseTags("mail me at dana@example.com", people)).toEqual({ to: "both", mentions: [] });
+    expect(parseTags("@dan", people)).toEqual({ to: "both", mentions: [4] });
+  });
+
+  it("reads one reply line per comment and names what's missing", () => {
+    const text = "## Position\nxx\n\n## Replies to comments\n- c12: we use the 2k budget now\n- **c13** \u2014 ok fine\n- c14: none";
+    expect([...repliesIn(text)].sort()).toEqual([12, 13]);
+    const c = (id: number, to: "claude" | "gpt" | "both") => ({ id, text: "x", createdAt: 0, authorId: 2, author: "Dana", authorRole: "Commenter", addressedTo: to,
+      readBy: { claude: null, gpt: null }, answeredTurn: null, shown: { claude: null, gpt: null } });
+    expect(checkReplies(text, [c(12, "gpt"), c(14, "gpt")])[0]).toContain("missing: c14 (from Dana)");
+    // The worker in a task session sees only what is addressed to it; the lead sees everything.
+    const d = { mode: "tasks" as const, origin: "gpt" as const };
+    const cs = [c(1, "gpt"), c(2, "claude"), c(3, "both")];
+    expect(visibleTo(d, "claude", cs).map((x) => x.id)).toEqual([2, 3]);
+    expect(mustAnswer(d, "gpt", cs).map((x) => x.id)).toEqual([1, 3]);
   });
 });

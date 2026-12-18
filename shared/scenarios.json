@@ -524,7 +524,7 @@
     },
     {
       "name": "team, a member of one client can't reach anything of another client: every route is not found",
-      "boards": ["python"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "gpt", "mode": "tasks", "rounds": 2, "client": "Harbor Bakery"},
         {"join": "B", "app": "claude", "debate": "A"},
@@ -550,7 +550,7 @@
     },
     {
       "name": "team, a Viewer's comment or Approve sent straight to the board is refused",
-      "boards": ["python"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "gpt", "mode": "tasks", "rounds": 2, "client": "Harbor Bakery"},
         {"join": "B", "app": "claude", "debate": "A"},
@@ -578,7 +578,7 @@
     },
     {
       "name": "team, a comment saying approved approves nothing: the write keeps waiting for the Approve button",
-      "boards": ["python"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "gpt", "mode": "tasks", "rounds": 2, "client": "Harbor Bakery"},
         {"join": "B", "app": "claude", "debate": "A"},
@@ -594,7 +594,7 @@
     },
     {
       "name": "team, a comment can't turn on writes or move a session to another connection",
-      "boards": ["python"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "gpt", "mode": "tasks", "rounds": 2, "client": "Harbor Bakery"},
         {"join": "B", "app": "claude", "debate": "A"},
@@ -610,7 +610,7 @@
     },
     {
       "name": "team, an Approver approves a write and the allow message names them",
-      "boards": ["python"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "gpt", "mode": "tasks", "rounds": 2, "client": "Harbor Bakery"},
         {"join": "B", "app": "claude", "debate": "A"},
@@ -626,7 +626,7 @@
     },
     {
       "name": "team, removing an Approver revokes their approval at once, and the next write is blocked quoting the removal",
-      "boards": ["python"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "gpt", "mode": "tasks", "rounds": 2, "client": "Harbor Bakery"},
         {"join": "B", "app": "claude", "debate": "A"},
@@ -640,13 +640,13 @@
         {"expect": {"debate": "A", "grants_live": 1, "writes_ran": 1}},
         {"web": "owner", "method": "POST", "path": "/team/{client:Harbor Bakery}/people/{user:erin}", "form": {"do": "remove"}, "expect_text": ["1 approval(s) they gave were revoked"]},
         {"write": "B", "debate": "A", "connection": "orders-staging", "env": "staging", "action": "update_records", "args": {"ids": [101]}, "expect": "Blocked", "expect_also": ["Erin was removed from Harbor Bakery"]},
-        {"web": "erin", "path": "/d/{A}", "expect_status": 303},
+        {"web": "erin", "path": "/d/{A}", "expect_signed_out": true},
         {"expect": {"debate": "A", "grants_live": 0, "writes_ran": 1}}
       ]
     },
     {
       "name": "team, an invite link works once and only for 7 days",
-      "boards": ["python"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "gpt", "mode": "live", "client": "Harbor Bakery"},
         {"invite": "dana", "name": "Dana", "client": "Harbor Bakery", "role": "Commenter"},
@@ -655,12 +655,12 @@
         {"invite": "fay", "name": "Fay", "client": "Harbor Bakery", "role": "Commenter", "accept": false},
         {"advance_minutes": 10081},
         {"accept": "fay", "expect_status": 410},
-        {"web": "fay", "path": "/d/{A}", "expect_status": 303}
+        {"web": "fay", "path": "/d/{A}", "expect_signed_out": true}
       ]
     },
     {
       "name": "team, live: a comment posted during wait_for_turn comes back in that call's result, and the turn must answer it",
-      "boards": ["python"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "gpt", "mode": "live", "client": "Harbor Bakery"},
         {"join": "B", "app": "claude", "debate": "A"},
@@ -692,7 +692,7 @@
     },
     {
       "name": "team, Ringkeeper Connect's client id never gives anyone access: only the board's own client memberships do",
-      "boards": ["python"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "gpt", "mode": "tasks", "rounds": 2, "client": "Harbor Bakery"},
         {"join": "B", "app": "claude", "debate": "A"},
