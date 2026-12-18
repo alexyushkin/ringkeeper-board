@@ -11,7 +11,7 @@ import secrets
 from board.grants import (Check, Grant, allow_message, block_message, env_changed, env_label, env_mismatch, env_of,
                           matching, scope_of)
 from board.models import Debate, Turn
-from board.store import Store
+from board.store import OWNER_ID, Store
 
 
 class ApprovalError(ValueError):
@@ -106,6 +106,8 @@ def check_write(store: Store, public_url: str, req: dict) -> tuple[dict, dict | 
     with store.tx() as c:
         now = store.clock()  # read inside the transaction, so a check and a revocation are always ordered
         d = store.get_debate(debate_id, c=c) if debate_id else None
+        if d is not None and d.client_id is not None:
+            store.learn_connect_id(d.client_id, client_id, c=c)  # shown on the Team page; never gives access
         pinned = store.connection_env(client_id, connection, c=c)
         if pinned is None:
             store.pin_connection_env(client_id, connection, env, now, c=c)
@@ -166,6 +168,9 @@ def _ask_for_write(store: Store, public_url: str, d: Debate | None, w: _Write, a
     if d is None:
         return link, {"subject": subject, "body": body, "link": link}
     store.enqueue(d.id, f"write:{gid}", subject, body, link=link, urgent=True, c=c)
+    from board.team import notify_approval
+
+    notify_approval(store, public_url, d, f"write:{gid}", c)
     return link, None
 
 
@@ -190,9 +195,11 @@ def report_result(store: Store, check_id: str, ran, error) -> str:
 # --- the user's decisions on the board page -----------------------------------------------------------
 
 
-def decide_write(store: Store, grant_id: int, approve: bool, scope: str = "once", note: str = "") -> None:
-    """The user's Approve or Decline on one blocked write. Approve can keep or narrow the scope the request asked
-    for, never widen it, and stays off when the request names another environment than the connection's."""
+def decide_write(store: Store, grant_id: int, approve: bool, scope: str = "once", note: str = "",
+                 by: int = OWNER_ID) -> None:
+    """Approve or Decline on one blocked write, by the Owner or the client's Approver (the web page checks who).
+    Approve can keep or narrow the scope the request asked for, never widen it, and stays off when the request
+    names another environment than the connection's."""
     with store.tx() as c:
         g = store.grant(grant_id, c=c)
         if g is None or g.state != "pending" or not g.connection:
@@ -206,22 +213,23 @@ def decide_write(store: Store, grant_id: int, approve: bool, scope: str = "once"
                 raise ApprovalError("This request asked for one write only, so it can only be approved once.")
         now = store.clock()
         store.update_grant(g.id, c=c, state="granted" if approve else "declined",
-                           scope=chosen if approve else g.scope, granted_by="you on the board page",
-                           granted_at=now, note=_one_line(note)[:1000])
+                           scope=chosen if approve else g.scope, granted_by=store.display_name(by, c=c),
+                           granted_by_user=by, granted_at=now, note=_one_line(note)[:1000])
         # Approving a write blocked because the connection's environment changed accepts the new environment.
         if approve and g.env_from:
             store.pin_connection_env(g.client_id, g.connection, g.environment, now, c=c)
         after_decision(store, g.debate_id, approve, c)
 
 
-def revoke(store: Store, grant_id: int) -> None:
+def revoke(store: Store, grant_id: int, by: int = OWNER_ID) -> None:
     """Revoke takes effect for every write that hasn't been checked yet, queued or waiting included."""
     with store.tx() as c:
         g = store.grant(grant_id, c=c)
         if g is None or g.state != "granted" or not g.connection:
             raise ApprovalError("There is no such approval.")
         if g.revoked_at is None:
-            store.update_grant(g.id, c=c, revoked_at=store.clock(), revoked_by="you on the board page")
+            store.update_grant(g.id, c=c, revoked_at=store.clock(), revoked_by=store.display_name(by, c=c),
+                               revoked_by_user=by)
 
 
 def write_note(store: Store, d: Debate, turns: list[Turn]) -> str:

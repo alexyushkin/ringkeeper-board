@@ -13,10 +13,13 @@ Actions: {"do": "turn", "agree": true, "issues": [], "points": 2}
          {"do": "apikey"}   -> Claude reports it is using an API key
 Conclusion and sign-off steps are detected from CONTEXT.md and answered correctly unless the
 next action is "bad", "limit", "crash" or "hang".
+Team comments the turn must answer are answered under "Replies to comments" (quoting each comment's words, so a test
+can see the answer used them), unless the action has "replies": false.
 """
 
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -46,7 +49,22 @@ CONCLUSION = ("## Decision\nPick option B and review it after one month of real 
 SIGNOFF = "## Verdict\nsign-off\n\n## Notes\nFair summary.\n"
 
 
+def replies(action: dict, context: str) -> str:
+    m = re.search(r"Answer these: (.+?)\. Say what you did", context)
+    if not m or action.get("replies") is False:
+        return ""
+    lines = []
+    for ref in re.findall(r"\b(c\d+) \(", m.group(1)):
+        said = re.search(r"\[" + ref + r"\][^\n]*?\):\s(.+)", context)
+        lines.append(f"- {ref}: Noted and applied: {said.group(1).strip() if said else 'your comment'}")
+    return "\n## Replies to comments\n" + "\n".join(lines) + "\n"
+
+
 def answer(action: dict, context: str) -> str:
+    return base_answer(action, context) + ("" if action.get("do") == "bad" else replies(action, context))
+
+
+def base_answer(action: dict, context: str) -> str:
     if action.get("do") == "bad":
         return "Looks good to me."
     if "Write the final conclusion" in context:

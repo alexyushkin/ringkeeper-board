@@ -12,6 +12,10 @@ SIGNOFF_SECTIONS = ["Verdict", "Notes"]
 
 CRITIC_MIN_POINTS = 2
 
+# Any turn may end with this section; it is required when a team comment is addressed to that side.
+REPLIES = "Replies to comments"
+REPLY_LINE = re.compile(r"^\s*(?:[-*+]\s+)?\**\[?c(\d+)\]?\**\s*[:\-\u2013\u2014]\s*(\S.{2,})$", re.I)
+
 NONE_RE = re.compile(r"^\s*(none|none\.|nothing|n/a|no open issues\.?|-)\s*$", re.I)
 NONE_LEAD_RE = re.compile(r"^\s*(none|nothing|n/a)\b(?!\s+of\b)", re.I)
 
@@ -38,7 +42,7 @@ def _clean(text: str) -> str:
 
 
 def split_sections(text: str, names: list[str]) -> dict[str, str]:
-    wanted = {n.lower(): n for n in names}
+    wanted = {n.lower(): n for n in [*names, REPLIES]}
     found: dict[str, list[str]] = {}
     current: str | None = None
     for line in _clean(text).splitlines():
@@ -187,3 +191,14 @@ def parse_review(text: str) -> Parsed:
 
 def text_of(sections: dict[str, str], names: list[str]) -> str:
     return "\n\n".join(f"## {n}\n{sections[n]}" for n in names if sections.get(n))
+
+
+def replies_in(text: str) -> set[int]:
+    """The comment ids a turn answered under "Replies to comments": one line each, like "- c12: the answer"."""
+    body = split_sections(text, []).get(REPLIES, "")
+    out: set[int] = set()
+    for line in body.splitlines():
+        m = REPLY_LINE.match(line)
+        if m and not NONE_RE.match(m.group(2)):
+            out.add(int(m.group(1)))
+    return out

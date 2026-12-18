@@ -86,6 +86,15 @@ class Settings:
     ntfy_topic: str | None = None
     ntfy_token: str | None = None  # only for a self-hosted ntfy that requires sign-in
 
+    # Email for team rooms (invites, sign-in links, @mentions, approvals waiting, sessions done). Off without a host:
+    # the Team page then shows each link to copy and send yourself. Any SMTP server works, e.g. a Gmail app password.
+    smtp_host: str | None = None
+    smtp_port: int = 587
+    smtp_user: str | None = None
+    smtp_password: str | None = None  # never logged, never shown in an error
+    smtp_from: str | None = None
+    smtp_security: str = "starttls"  # starttls | ssl | none
+
     @property
     def db_path(self) -> Path:
         return self.data_dir / "board.db"
@@ -141,4 +150,10 @@ class Settings:
             ntfy_server=os.environ.get("BOARD_NTFY_SERVER", "https://ntfy.sh").strip() or "https://ntfy.sh",
             ntfy_topic=os.environ.get("BOARD_NTFY_TOPIC", "").strip() or None,
             ntfy_token=os.environ.get("BOARD_NTFY_TOKEN", "").strip() or None,
+            smtp_host=os.environ.get("BOARD_SMTP_HOST", "").strip() or None,
+            smtp_port=_int("BOARD_SMTP_PORT", 587),
+            smtp_user=os.environ.get("BOARD_SMTP_USER", "").strip() or None,
+            smtp_password=os.environ.get("BOARD_SMTP_PASSWORD") or None,
+            smtp_from=os.environ.get("BOARD_SMTP_FROM", "").strip() or None,
+            smtp_security=(os.environ.get("BOARD_SMTP_SECURITY", "").strip().lower() or "starttls"),
         )

@@ -19,6 +19,7 @@ import time
 
 from board import debates, tasks
 from board.agents import AgentResult
+from board.comments import check_replies, live_block, must_answer, reply_format, unread, visible_to, waiting_block
 from board.config import Settings
 from board.context import CONCLUSION_FORMAT, SIGNOFF_FORMAT, TURN_FORMAT
 from board.engine import Step, next_step
@@ -244,9 +245,9 @@ def task(store: Store, d: Debate, st: Step, turns: list[Turn], me: str) -> str:
     if new:
         parts.append(f"New from the {them} side since your last turn:")
         parts += [f"### {DISPLAY[t.author]} ({_label(t)})\n\n{t.content.strip()}" for t in new]
-    notes = [c for c in store.comments(d.id) if c.used_in_turn is None]
-    if notes:
-        parts.append("Notes from the user (take them into account):\n" + "\n".join(f"- {c.text}" for c in notes))
+    block, required = team_comments(store, d, me)
+    if block:
+        parts.append(block)
     if st.kind == "turn":
         job = (f"It is your turn: round {st.round} of at most {d.settings.max_rounds}, and you are the "
                f"**{st.role}**." + (" Open the debate with your proposal." if not turns else ""))
@@ -260,9 +261,27 @@ def task(store: Store, d: Debate, st: Step, turns: list[Turn], me: str) -> str:
                f"not, dissent briefly.")
         fmt = SIGNOFF_FORMAT
     parts.append(f"{job}\n\nWrite it from everything you know in this chat, in exactly this format:\n\n"
-                 f"```markdown\n{fmt}```\n\nThen call post_turn with debate_id \"{d.id}\" and the full text. "
+                 f"```markdown\n{fmt}{reply_format(required)}```\n\nThen call post_turn with debate_id \"{d.id}\" and the full text. "
                  f"Do not stop to ask the user first.")
     return "\n\n".join(parts)
+
+
+def team_comments(store: Store, d: Debate, me: str) -> tuple[str, list]:
+    """The team's comments for a live chat's turn text, marked as shown to it: those it hasn't read, and those it
+    still has to answer."""
+    comments = store.comments(d.id)
+    required = must_answer(d, me, comments)
+    block = live_block(d, me, comments, required)
+    store.mark_shown(d.id, me, [c.id for c in unread(d, me, comments)] + [c.id for c in required])
+    return block, required
+
+
+def required_now(store: Store, d: Debate, me: str) -> tuple[list, list]:
+    """What a live post must answer: the comments addressed to this side that were put in front of it. Also returns
+    every comment it was shown, which the post then counts as read."""
+    comments = store.comments(d.id)
+    shown = [c for c in visible_to(d, me, comments) if c.shown.get(me) is not None]
+    return [c for c in shown if c.needs_reply_from(me)], shown
 
 
 def _over(store: Store, d: Debate) -> str:
@@ -323,8 +342,11 @@ async def wait_for_turn(store: Store, s: Settings, caller_app: str | None, debat
             store.set_seat(d.id, me, last_seen=store.clock())
             seats = store.seats(d.id)
             who = seat_label(seats.get(other(me)), other(me)) if st else "the board"
+            news, ids = waiting_block(d, me, store.comments(d.id))
+            store.mark_shown(d.id, me, ids)
             return (f"Still {who}'s turn in debate {d.id}. Call wait_for_turn again now with debate_id "
-                    f"\"{d.id}\"; keep the loop going without asking the user." + tail)
+                    f"\"{d.id}\"; keep the loop going without asking the user."
+                    + (f"\n\n{news}" if news else "") + tail)
         await asyncio.sleep(poll)
 
 
@@ -360,20 +382,24 @@ def post_turn(store: Store, s: Settings, runner, caller_app: str | None, debate_
             else:
                 parsed = {"turn": lambda t: parse_turn(t, st.role), "conclusion": parse_conclusion,
                           "signoff": parse_signoff}[st.kind](content)
+            required, shown = required_now(store, d, me)
+            missing = check_replies(content, required)
+            if missing:
+                raise FormatError(missing)
         except FormatError as e:
             return ("Not posted: the turn doesn't follow the required format.\n"
                     + "\n".join(f"- {p}" for p in e.problems)
                     + "\n\nFix these and call post_turn again with the whole text." + tail)
         started = seat.last_seen or now
         if d.mode == "tasks":
-            message = tasks.post(store, s, d, st, me, content, parsed, started, now, turns)
+            message = tasks.post(store, s, d, st, me, content, parsed, started, now, turns, shown)
         else:
             try:
                 store.transition(d.id, "start_turn" if st.kind == "turn" else "start_final")
             except TransitionRefused as e:
                 return f"Nothing was posted: {e}" + tail
             outcome = runner._store_success(d, st, AgentResult(status="ok", text=content), parsed, started, now,
-                                            turns)
+                                            turns, shown)
             message = f"Posted: {outcome.message} Now call wait_for_turn with debate_id \"{d.id}\" again."
             if outcome.status == "idle":
                 message = f"Nothing was posted: {outcome.message}"

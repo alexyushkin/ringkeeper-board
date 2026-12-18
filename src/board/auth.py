@@ -215,7 +215,7 @@ class Sessions:
         self.key = bytes.fromhex(key_file.read_text().strip())
 
     def make(self, user_id: int = OWNER_ID) -> str:
-        data = {"exp": self.clock() + SESSION_TTL, "uid": user_id}
+        data = {"exp": self.clock() + SESSION_TTL, "uid": user_id, "iat": self.clock()}
         payload = base64.urlsafe_b64encode(json.dumps(data).encode()).decode()
         sig = hmac.new(self.key, payload.encode(), hashlib.sha256).hexdigest()
         return f"{payload}.{sig}"
@@ -223,6 +223,11 @@ class Sessions:
     def user(self, value: str | None) -> int | None:
         """The signed-in user, or None if the cookie is missing, forged or expired. Cookies from before
         accounts existed belong to the owner."""
+        found = self.info(value)
+        return found[0] if found else None
+
+    def info(self, value: str | None) -> tuple[int, float | None] | None:
+        """The signed-in user and when the cookie was made (None for cookies from before that was kept)."""
         if not value or "." not in value:
             return None
         payload, sig = value.rsplit(".", 1)
@@ -233,7 +238,10 @@ class Sessions:
             if data["exp"] <= self.clock():
                 return None
             uid = data.get("uid", OWNER_ID)
-            return uid if isinstance(uid, int) else None
+            iat = data.get("iat")
+            if not isinstance(uid, int):
+                return None
+            return uid, float(iat) if isinstance(iat, (int, float)) else None
         except (ValueError, KeyError, TypeError):
             return None
 

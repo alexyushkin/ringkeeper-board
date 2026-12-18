@@ -73,6 +73,7 @@ class SavedContext:
     created_at: float = 0.0
     updated_at: float = 0.0
     id: int | None = None
+    client_id: int | None = None  # the board's client it belongs to; None: the Owner's only
 
 
 @dataclass
@@ -120,11 +121,33 @@ class Turn:
 
 @dataclass
 class Comment:
+    """A comment on a session: the Owner's or a teammate's, or a note the board added itself (no author). A comment
+    is input for the models to weigh, never an approval and never permission for more tools."""
+
     debate_id: str
     text: str
     created_at: float
-    used_in_turn: int | None = None
+    used_in_turn: int | None = None  # the first turn, from either side, that read it
     id: int | None = None
+    author_id: int | None = None  # None: a note the board added (an extension, a decision)
+    author: str = ""  # the person's name, filled in when read
+    author_role: str = ""  # Owner | Viewer | Commenter | Approver, when it was posted
+    addressed_to: str = "both"  # claude | gpt | both
+    mentions: list[int] = field(default_factory=list)  # teammates it @mentions, by user id
+    read_by: dict[str, int | None] = field(default_factory=lambda: {"claude": None, "gpt": None})
+    answered_turn: int | None = None  # the turn that answered it under "Replies to comments"
+    shown: dict[str, float | None] = field(default_factory=lambda: {"claude": None, "gpt": None})
+
+    @property
+    def ref(self) -> str:
+        return f"c{self.id}"
+
+    def for_side(self, side: str) -> bool:
+        return self.addressed_to in ("both", side)
+
+    def needs_reply_from(self, side: str) -> bool:
+        """A person's comment addressed to this side (or to both) that no turn has answered yet."""
+        return self.author_id is not None and self.answered_turn is None and self.for_side(side)
 
 
 @dataclass
@@ -152,6 +175,7 @@ class Debate:
     focus: str = ""
     client: str | None = None
     settings: DebateSettings = field(default_factory=DebateSettings)
+    client_id: int | None = None  # the board's client (team rooms): who besides the Owner may see it
     next_run_at: float = 0.0
     wait_reason: str = ""
     failures: int = 0

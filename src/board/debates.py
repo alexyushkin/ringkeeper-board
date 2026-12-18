@@ -52,13 +52,16 @@ def _get(store: Store, debate_id: str) -> Debate:
     return d
 
 
-def add_comment(store: Store, debate_id: str, text: str) -> None:
+def add_comment(store: Store, debate_id: str, text: str):
+    """The Owner's comment, from a chat or the command line: tagged like any other (@claude, @gpt, @name)."""
+    from board.team import OWNER, Access, add_comment as team_comment
+
     d = _get(store, debate_id)
     if not text.strip():
         raise DebateError("The comment is empty.")
     if d.status in ENDED:
         raise DebateError("This debate has ended, so a comment would not be read.")
-    store.add_comment(debate_id, text.strip())
+    return team_comment(store, Access(store.owner_id, OWNER, d.client_id, store), debate_id, text)
 
 
 def pause(store: Store, debate_id: str) -> None:

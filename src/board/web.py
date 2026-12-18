@@ -9,7 +9,7 @@ from datetime import datetime
 
 import markdown as md
 
-from board.grants import env_changed, env_label, env_mismatch, scope_label, scope_means, stamp
+from board.grants import env_changed, env_label, env_mismatch, person, scope_label, scope_means, stamp
 from board.transcript import STATUS_WORDS, summary_line
 
 STYLE = """
@@ -31,9 +31,10 @@ button[disabled]{opacity:.45;cursor:not-allowed}.error{color:#f87171}
 """
 
 
-def page(title: str, body: str, *, signed_in: bool = True, refresh_url: str | None = None) -> str:
+def page(title: str, body: str, *, signed_in: bool = True, refresh_url: str | None = None, owner: bool = True) -> str:
+    team = '<a href="/team">Team</a>' if owner else ""
     nav = ('<a href="/">Debates</a><a href="/approvals">Approvals</a><a href="/contexts">Saved contexts</a>'
-           '<a class="muted" href="/logout">Sign out</a>') if signed_in else ""
+           f'{team}<a href="/me">Settings</a><a class="muted" href="/logout">Sign out</a>') if signed_in else ""
     script = ""
     if refresh_url:
         script = f"""<script>
@@ -56,7 +57,11 @@ def login_page(action: str, message: str, hidden: dict[str, str] | None = None, 
 <h1 style="font-size:1.3rem;margin-top:0">Ringkeeper Board</h1><p>{html.escape(message)}</p>{err}
 <form method="post" action="{html.escape(action)}">{fields}
 <label>Password<br><input type="password" name="password" autofocus required style="width:100%"></label>
-<p><button>Continue</button></p></form></div>""", signed_in=False)
+<p><button>Continue</button></p></form>
+<details><summary class="muted">On a client's team? Get a sign-in link by email</summary>
+<form method="post" action="/login/link"><label>Your email<br><input type="email" name="email" required
+style="width:100%"></label><p><button class="secondary">Email me a link</button></p></form></details></div>""",
+                signed_in=False)
 
 
 def phone_card(server: str, topic: str | None, sent: str = "") -> str:
@@ -75,7 +80,7 @@ If that doesn't open the app, add the topic <code>{html.escape(topic)}</code> by
 <form method="post" action="/notify-test"><button class="secondary">Send a test</button></form></details>"""
 
 
-def list_page(debates, phone: str = "") -> str:
+def list_page(debates, phone: str = "", owner: bool = True, clients=()) -> str:
     if not debates:
         rows = ('<p class="muted">No debates yet. Start one from a Claude or ChatGPT chat: ask it to bring in '
                 'the other model.</p>')
@@ -84,32 +89,38 @@ def list_page(debates, phone: str = "") -> str:
             f'<div class="card"><a href="/d/{d.id}"><strong>{html.escape(d.title)}</strong></a><br>'
             f'<span class="pill">{STATUS_WORDS.get(d.status, d.status)}</span> '
             f'<span class="muted">{html.escape(summary_line(d))}</span></div>' for d in debates)
-    return page("Debates", f"<h1>Debates</h1>{phone}{rows}")
+    intro = ""
+    if not owner:
+        names = ", ".join(f"{html.escape(c['name'])} ({html.escape(c['role'])})" for c in clients)
+        intro = f'<p class="muted">You can see the sessions for: {names}.</p>'
+        if not debates:
+            rows = '<p class="muted">No sessions for your clients yet.</p>'
+    return page("Debates", f"<h1>Debates</h1>{intro}{phone}{rows}", owner=owner)
 
 
-def contexts_page(items) -> str:
+def contexts_page(items, owner: bool = True) -> str:
     from board.contexts import where
 
     intro = ('<p class="muted">What your Claude and ChatGPT chats saved for each other. In a chat, say '
              '"save this chat to Ringkeeper Board"; in the other app, ask it to read that saved context or to '
              'start a debate with it as background.</p>')
     if not items:
-        return page("Saved contexts", f"<h1>Saved contexts</h1>{intro}<p>Nothing has been saved yet.</p>")
+        return page("Saved contexts", f"<h1>Saved contexts</h1>{intro}<p>Nothing has been saved yet.</p>", owner=owner)
     rows = "".join(
         f'<div class="card"><a href="/contexts/{c.id}"><strong>{html.escape(c.name)}</strong></a><br>'
         f'<span class="muted">From {html.escape(where(c))}, saved {datetime.fromtimestamp(c.updated_at):%b %d %H:%M}'
         f'</span><p>{html.escape(c.summary[:300])}{"…" if len(c.summary) > 300 else ""}</p></div>' for c in items)
-    return page("Saved contexts", f"<h1>Saved contexts</h1>{intro}{rows}")
+    return page("Saved contexts", f"<h1>Saved contexts</h1>{intro}{rows}", owner=owner)
 
 
-def context_page(c) -> str:
+def context_page(c, owner: bool = True) -> str:
     from board.contexts import to_markdown
 
     body = md.markdown(to_markdown(c, "#"), extensions=["tables", "fenced_code"])
     delete = (f'<form method="post" action="/contexts/{c.id}/delete" '
               f'onsubmit="return confirm(\'Delete this saved context for good? Debates that already used it '
-              f'keep their copy.\')"><button class="secondary">Delete</button></form>')
-    return page(c.name, f'<div class="card thread">{body}</div>{delete}')
+              f'keep their copy.\')"><button class="secondary">Delete</button></form>') if owner else ""
+    return page(c.name, f'<div class="card thread">{body}</div>{delete}', owner=owner)
 
 
 def thread_fragment(transcript_md: str, status_line: str) -> str:
@@ -147,7 +158,7 @@ def _target(g) -> str:
             f'<dd><strong>{e(env_label(g.environment))}</strong></dd><dt>Action</dt><dd><code>{e(g.action)}</code></dd></dl>')
 
 
-def request_card(g, back: str) -> str:
+def request_card(g, back: str, can_approve: bool = True) -> str:
     """A blocked write waiting for the user: exactly what would be approved, what the chat said, and Approve (off
     when the words name another environment than the connection's) or Decline."""
     e = html.escape
@@ -167,31 +178,40 @@ def request_card(g, back: str) -> str:
 {why}{_target(g)}
 <p class="muted" style="margin-bottom:.25rem">What the chat said it is for (its own words, not checked):</p>
 <div style="white-space:pre-wrap;border-left:3px solid var(--line);padding-left:.75rem">{e(g.request_text)}</div>{warn}
-<form method="post" action="/grants/{g.id}/approve"><input type="hidden" name="back" value="{e(back)}">
+{_decide_form(g, back, radios, mismatch) if can_approve else WAIT_FOR_APPROVER}</div>"""
+
+
+WAIT_FOR_APPROVER = ('<p class="muted">Only the Owner or this client\'s Approver can approve it. A comment saying '
+                     '"approved" doesn\'t count.</p>')
+
+
+def _decide_form(g, back: str, radios: str, mismatch: str) -> str:
+    e = html.escape
+    return f"""<form method="post" action="/grants/{g.id}/approve"><input type="hidden" name="back" value="{e(back)}">
 <div>{radios}</div>
 <label>Your words, kept with the approval and quoted when a write is blocked (optional)<textarea name="note" maxlength="1000"></textarea></label>
 <div class="row"><button{" disabled" if mismatch else ""}>Approve</button>
-<button class="secondary" formaction="/grants/{g.id}/decline">Decline</button></div></form></div>"""
+<button class="secondary" formaction="/grants/{g.id}/decline">Decline</button></div></form>"""
 
 
 def _grant_state(g) -> str:
     if g.state == "pending":
-        return "Waiting for you"
+        return "Waiting for approval"
     if g.state == "declined":
-        return f"Declined {stamp(g.granted_at or g.requested_at)}"
+        return f"Declined by {person(g.granted_by)} {stamp(g.granted_at or g.requested_at)}"
     if g.revoked_at is not None:
-        return f"Revoked {stamp(g.revoked_at)}"
+        return f"Revoked by {person(g.revoked_by)} {stamp(g.revoked_at)}"
     if g.scope == "once" and g.used_at is not None:
         return f"Used {stamp(g.used_at)}"
     return "Active"
 
 
-def grant_row(g, back: str, title: str = "") -> str:
+def grant_row(g, back: str, title: str = "", can_revoke: bool = True) -> str:
     """One approval with its status and, while it still lets writes run, a Revoke button."""
     e = html.escape
     active = g.state == "granted" and g.revoked_at is None and not (g.scope == "once" and g.used_at is not None)
-    when = (f" · {scope_label(g.scope)} · approved {stamp(g.granted_at or 0)}" if g.state == "granted"
-            else f" · asked {stamp(g.requested_at)}")
+    when = (f" · {scope_label(g.scope)} · approved by {person(g.granted_by)} {stamp(g.granted_at or 0)}"
+            if g.state == "granted" else f" · asked {stamp(g.requested_at)}")
     out = (f'<li><span class="pill">{e(_grant_state(g))}</span> <code>{e(g.action)}</code> on '
            f'{e(g.connection_name or g.connection)} · <strong>{e(env_label(g.environment))}</strong> · '
            f'{e(g.client)}{e(when)}')
@@ -200,8 +220,10 @@ def grant_row(g, back: str, title: str = "") -> str:
     if g.state == "granted" and g.scope == "once" and g.request_text:
         out += f'<div class="muted">For this call only: {e(g.request_text)}</div>'
     if g.note:
-        out += f'<div class="muted">Your words: \'{e(g.note)}\'</div>'
-    if active:
+        out += f'<div class="muted">{e(person(g.granted_by))}\'s words: \'{e(g.note)}\'</div>'
+    if g.revoke_reason:
+        out += f'<div class="muted">{e(g.revoke_reason)}.</div>'
+    if active and can_revoke:
         out += (f'<form method="post" action="/grants/{g.id}/revoke" style="margin:.25rem 0 0">'
                 f'<input type="hidden" name="back" value="{e(back)}"><button class="secondary">Revoke</button></form>')
     return out + "</li>"
@@ -228,7 +250,8 @@ def _check_card(x) -> str:
             f'{e(x.id)}</span><div class="muted" style="white-space:pre-wrap">{e(x.message)}</div></div>')
 
 
-def approvals_page(grants, checks, key_made, titles, new_key: str = "", error: str = "") -> str:
+def approvals_page(grants, checks, key_made, titles, new_key: str = "", error: str = "", owner: bool = True,
+                   can_approve=lambda g: True) -> str:
     e = html.escape
     waiting = [g for g in grants if g.state == "pending"]
     rest = [g for g in grants if g.state != "pending"]
@@ -240,40 +263,52 @@ def approvals_page(grants, checks, key_made, titles, new_key: str = "", error: s
         key = f'<p class="muted">A check key was made {e(stamp(key_made))}. Making a new one stops the old one.</p>'
     else:
         key = '<p class="muted">No check key yet. Ringkeeper Connect needs one to ask this board before a write.</p>'
-    rows = ("<ul>" + "".join(grant_row(g, "/approvals", titles.get(g.debate_id, "")) for g in rest) + "</ul>"
-            if rest else '<p class="muted">None yet.</p>')
+    rows = ("<ul>" + "".join(grant_row(g, "/approvals", titles.get(g.debate_id, ""), can_approve(g)) for g in rest)
+            + "</ul>" if rest else '<p class="muted">None yet.</p>')
     recent = "".join(_check_card(x) for x in checks) or '<p class="muted">No writes checked yet.</p>'
     err = f'<p class="error">{e(error)}</p>' if error else ""
     return page("Approvals", f"""<h1>Approvals</h1>{err}
 <p class="muted">Every write to a client's system needs an approval from this page or a session page. Ringkeeper Connect
-asks the board right before each write, and nothing a chat says counts as approval. Revoke stops an approval for every
-write that hasn't run yet.</p>{"".join(request_card(g, "/approvals") for g in waiting)}
+asks the board right before each write, and nothing a chat or a comment says counts as approval. Revoke stops an approval
+for every write that hasn't run yet.</p>{"".join(request_card(g, "/approvals", can_approve(g)) for g in waiting)}
 <div class="card"><h2 style="font-size:1.1rem;margin-top:0">All approvals</h2>{rows}</div>
 <div class="card"><h2 style="font-size:1.1rem;margin-top:0">Recent checks</h2>{recent}</div>
-<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Ringkeeper Connect's check key</h2>{key}
-<form method="post" action="/approvals/key"><button class="secondary">Make a new key</button></form></div>""")
+{key_card(key) if owner else ""}""", owner=owner)
+
+
+def key_card(key: str) -> str:
+    return f"""<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Ringkeeper Connect's check key</h2>{key}
+<form method="post" action="/approvals/key"><button class="secondary">Make a new key</button></form></div>"""
 
 
 def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4, turns=None, requests=(),
-                grants=()) -> str:
+                grants=(), role: str = "Owner") -> str:
     from board.engine import waiting_for_approval
+    from board.team import CAN, COMMENT_HINT
 
     ended = d.status in ("done", "stopped", "failed")
     back = f"/d/{d.id}"
-    controls = "".join(request_card(g, back) for g in requests)
+    owner = role == "Owner"
+    can_approve, can_control, can_comment = role in CAN["approve"], role in CAN["control"], role in CAN["comment"]
+    controls = "".join(request_card(g, back, can_approve) for g in requests)
     pending = waiting_for_approval(d, turns or []) if d.mode == "tasks" and d.status == "waiting_approval" else None
-    if pending is not None:
+    if pending is not None and not can_approve:
+        items = "".join(f"<li>{html.escape(x)}</li>" for x in pending.open_issues)
+        controls += (f'<div class="card"><strong>Waiting for approval</strong><ul>{items}</ul>{full_report(pending.content)}'
+                     f'{WAIT_FOR_APPROVER}</div>')
+    elif pending is not None:
         items = "".join(f"<li>{html.escape(x)}</li>" for x in pending.open_issues)
         controls += f"""<div class="card"><strong>Your approval is needed</strong>
 <p>Your {html.escape({'claude': 'Claude', 'gpt': 'ChatGPT'}.get(pending.author, pending.author))} chat wants to:</p>
 <ul>{items}</ul>{review_note(turns)}{full_report(pending.content)}<form method="post" action="/d/{d.id}/approve"><label>Note (optional)
 <textarea name="text"></textarea></label><div class="row"><button>Approve</button>
 <button class="secondary" formaction="/d/{d.id}/decline">Decline</button></div></form>
-<p class="muted">Only you can approve these. The other chat cannot.</p></div>"""
+<p class="muted">Only the Owner or this client's Approver can approve these. The chats cannot, and a comment
+saying "approved" doesn't count.</p></div>"""
     if grants:
         controls += ('<div class="card"><strong>Approved writes in this session</strong><ul>'
-                     + "".join(grant_row(g, back) for g in grants) + "</ul></div>")
-    if d.status == "done" and d.mode != "tasks":
+                     + "".join(grant_row(g, back, "", can_approve) for g in grants) + "</ul></div>")
+    if d.status == "done" and d.mode != "tasks" and can_control:
         options = "".join(f'<option value="{n}">{n} more round{"s" if n > 1 else ""}</option>'
                           for n in range(1, rounds_cap + 1))
         controls += f"""<div class="card"><strong>Continue the debate</strong>
@@ -281,7 +316,11 @@ def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4, tu
 conclusion.</p><form method="post" action="/d/{d.id}/extend"><div class="row">
 <select name="rounds">{options}</select><button>Continue</button></div>
 <label>What should they settle? (optional)<textarea name="text"></textarea></label></form></div>"""
-    if not ended:
+    if not ended and not can_control and can_comment:
+        controls += comment_box(d.id, COMMENT_HINT)
+    elif not ended and not can_control:
+        controls += f'<div class="card muted">You are a {html.escape(role)} here: you can read this session.</div>'
+    if not ended and can_control:
         from board.transitions import TRIGGERS
 
         def offered(trigger: str) -> bool:  # only the buttons the status table allows right now
@@ -294,13 +333,115 @@ conclusion.</p><form method="post" action="/d/{d.id}/extend"><div class="row">
         ) if offered(trigger)]
         btns = "".join(f'<form method="post" action="/d/{d.id}/{a}"><button class="{c}">{label}</button></form>'
                        for a, label, c in buttons)
-        controls += f"""<div class="card"><div class="row">{btns}</div>
-<form method="post" action="/d/{d.id}/comment" style="margin-top:.75rem">
-<label>Add a note for the next turn<textarea name="text" required></textarea></label>
-<p><button>Add note</button></p></form></div>"""
+        controls += f"""<div class="card"><div class="row">{btns}</div>{comment_form(d.id, COMMENT_HINT)}</div>"""
     live = thread_fragment(transcript_md, status_line)
     return page(d.title, f'{controls}<div id="live">{live}</div>',
-                refresh_url=None if ended else f"/d/{d.id}/live")
+                refresh_url=None if ended else f"/d/{d.id}/live", owner=owner)
+
+
+def comment_form(debate_id: str, hint: str) -> str:
+    return f"""<form method="post" action="/d/{debate_id}/comment" style="margin-top:.75rem">
+<label>Add a comment for the next turn<textarea name="text" required maxlength="4000"></textarea></label>
+<p class="muted" style="margin:.25rem 0">{html.escape(hint)}</p>
+<p><button>Add comment</button></p></form>"""
+
+
+def comment_box(debate_id: str, hint: str) -> str:
+    return f'<div class="card">{comment_form(debate_id, hint)}</div>'
+
+
+def link_box(label: str, url: str, note: str = "") -> str:
+    e = html.escape
+    return (f'<div class="card" style="border-color:var(--accent)"><strong>{e(label)}</strong>'
+            f'<p><input readonly value="{e(url)}" style="width:100%" onclick="this.select()"></p>'
+            f'<p class="muted">{e(note)}</p></div>')
+
+
+ROLE_HELP = {"Viewer": "reads the sessions", "Commenter": "reads and comments",
+             "Approver": "reads, comments, and approves or revokes this client's writes and task steps"}
+
+
+def team_home(clients, me: dict, error: str = "", notice: str = "") -> str:
+    e = html.escape
+    rows = "".join(f'<li><a href="/team/{c["id"]}">{e(c["name"])}</a> <span class="muted">· {c["people"]} '
+                   f'teammate(s)</span></li>' for c in clients) or '<li class="muted">No clients yet.</li>'
+    err = f'<p class="error">{e(error)}</p>' if error else ""
+    ok = f'<p class="pill">{e(notice)}</p>' if notice else ""
+    return page("Team", f"""<h1>Team</h1>{err}{ok}
+<p class="muted">Bring teammates into one client's sessions. They sign in with a one-time link, see only the clients you
+invite them to, and use this web page only (the chat tools stay yours). Viewer reads; Commenter also comments; Approver
+also approves and revokes that client's writes and task steps. A comment is never an approval.</p>
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Clients</h2><ul>{rows}</ul>
+<form method="post" action="/team/clients" class="row"><input name="name" placeholder="Client name" required maxlength="120">
+<button class="secondary">Add a client</button></form>
+<p class="muted">A session belongs to a client when the chat opened it with that client's name.</p></div>
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">You</h2>
+<form method="post" action="/me"><div class="row"><label>Your name, shown on your comments and approvals<br>
+<input name="name" value="{e(me.get('name') or '')}" maxlength="80"></label>
+<label>Your email, for team emails (optional)<br><input type="email" name="email" value="{e(me.get('email') or '')}"></label>
+</div><p><button class="secondary">Save</button></p></form></div>""")
+
+
+def team_page(client: dict, members, invites, links=(), error: str = "", notice: str = "", email_on: bool = False) -> str:
+    e = html.escape
+    err = f'<p class="error">{e(error)}</p>' if error else ""
+    ok = f'<p class="pill">{e(notice)}</p>' if notice else ""
+    shown = "".join(link_box(*x) for x in links)
+
+    def role_select(current: str) -> str:
+        return "".join(f'<option value="{r}"{" selected" if r == current else ""}>{r}</option>' for r in ROLE_HELP)
+
+    people = "".join(
+        f"""<li><strong>{e(m['name'] or m['email'])}</strong> <span class="muted">{e(m['email'])} · {e(m['role'])}</span>
+<form method="post" action="/team/{client['id']}/people/{m['user_id']}" class="row" style="margin:.25rem 0">
+<select name="role">{role_select(m['role'])}</select><button class="secondary" name="do" value="role">Change role</button>
+<button class="secondary" name="do" value="signin">Sign-in link</button>
+<button class="secondary" name="do" value="remove" onclick="return confirm('Remove {e(m['name'] or m['email'])}? They are signed
+out at once, and approvals they gave for this client stop working.')">Remove</button></form></li>""" for m in members) \
+        or '<li class="muted">Nobody yet.</li>'
+    waiting = "".join(f'<li>{e(i["email"])} · {e(i["role"])} <span class="muted">· invited, link valid until '
+                      f'{datetime.fromtimestamp(i["expires_at"]):%b %d %H:%M}</span></li>' for i in invites)
+    connect = (f'<p class="muted">Ringkeeper Connect calls this client <code>{e(client["connect_id"])}</code>. That only '
+               "labels it: access comes from this team list alone.</p>" if client.get("connect_id") else "")
+    how = ("The board emails the link, and shows it here too." if email_on else
+           "This board has no email settings, so copy the link and send it yourself.")
+    return page(f"Team: {client['name']}", f"""<h1>Team: {e(client['name'])}</h1>{err}{ok}{shown}
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">People</h2><ul>{people}</ul>
+{f'<p class="muted">Invited, not joined yet:</p><ul>{waiting}</ul>' if waiting else ''}{connect}</div>
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Invite someone</h2>
+<form method="post" action="/team/{client['id']}/invite"><div class="row">
+<input name="name" placeholder="Name" required maxlength="80"><input type="email" name="email" placeholder="Email" required>
+<select name="role">{role_select('Commenter')}</select><button>Invite</button></div></form>
+<p class="muted">The invite link works once, for 7 days. {how} Viewer {ROLE_HELP['Viewer']}; Commenter
+{ROLE_HELP['Commenter']}; Approver {ROLE_HELP['Approver']}.</p></div>
+<div class="card"><form method="post" action="/team/{client['id']}/rename" class="row">
+<input name="name" value="{e(client['name'])}" maxlength="120"><button class="secondary">Rename the client</button></form></div>""")
+
+
+def settings_page(me: dict, owner: bool, notice: str = "") -> str:
+    e = html.escape
+    ok = f'<p class="pill">{e(notice)}</p>' if notice else ""
+    opts = {"all": "Everything: mentions, approvals waiting (Approvers), sessions done",
+            "mentions": "Only when someone @mentions me", "none": "No email"}
+    radios = "".join(f'<p style="margin:.25rem 0"><label><input type="radio" name="notify" value="{k}"'
+                     f'{" checked" if (me.get("notify") or "all") == k else ""}> {e(v)}</label></p>' for k, v in opts.items())
+    return page("Settings", f"""<h1>Settings</h1>{ok}<div class="card"><form method="post" action="/me">
+<p><strong>Email from the board</strong>{'' if me.get('email') else ' <span class="muted">(add your email on the Team page first)</span>'}</p>
+{radios}<p class="muted">Emails only say what happened and link here. They never quote a comment or a session.</p>
+<p><button>Save</button></p></form></div>""", owner=owner)
+
+
+def link_page(info: dict, action: str, error: str = "") -> str:
+    e = html.escape
+    if error:
+        return page("Sign in", f'<div class="card" style="max-width:30rem;margin:3rem auto"><p class="error">{e(error)}</p>'
+                               '<p><a href="/login">Go to the sign-in page</a></p></div>', signed_in=False)
+    what = (f"Join {e(info['client'])} on Ringkeeper Board as {e(info['role'])}" if info["kind"] == "invite"
+            else "Sign in to Ringkeeper Board")
+    hello = f"Hello {e(info['name'])}. " if info.get("name") else ""
+    return page("Sign in", f"""<div class="card" style="max-width:30rem;margin:3rem auto"><h1 style="font-size:1.3rem;margin-top:0">
+{what}</h1><p>{hello}This link works once.</p><form method="post" action="{e(action)}"><button>Continue</button></form></div>""",
+                signed_in=False)
 
 
 FAVICON = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" x2="1">

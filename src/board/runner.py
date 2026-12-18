@@ -17,7 +17,8 @@ from board.agents import Agent, AgentResult, McpSpec
 from board.config import Settings
 from board.context import build_context, prepare_workdir
 from board.engine import Step, finished_debating, latest, next_step, stop_reason
-from board.models import DISPLAY, Debate, Turn
+from board.comments import after_turn, check_replies, must_answer
+from board.models import DISPLAY, Comment, Debate, Turn
 from board.notify import Notifier
 from board.sleep import WAKE_GRACE, Sleep, SleepWatch
 from board.store import Store
@@ -168,11 +169,12 @@ class Runner:
         d.status = status
 
         started = self.clock()
-        result, parsed = self._run_with_retry(d, st, turns)
+        given = self.store.comments(debate_id)  # what this turn is shown; comments posted later wait for the next
+        result, parsed = self._run_with_retry(d, st, turns, given)
         now = self.clock()
 
         if result.status == "ok" and parsed is not None:
-            out = self._store_success(d, st, result, parsed, started, now, turns)
+            out = self._store_success(d, st, result, parsed, started, now, turns, given)
         elif result.status == "limit":
             out = self._store_limit(d, st, result, now)
         elif self.interrupted(result, started, now):
@@ -196,9 +198,11 @@ class Runner:
         self.safe_transcript(d.id)
         return StepOutcome("done", "The debate is done.")
 
-    def _run_with_retry(self, d: Debate, st: Step, turns: list[Turn]) -> tuple[AgentResult, Parsed | None]:
+    def _run_with_retry(self, d: Debate, st: Step, turns: list[Turn],
+                        comments: list[Comment] | None = None) -> tuple[AgentResult, Parsed | None]:
         agent = self.agents[st.author]
-        comments = self.store.comments(d.id)
+        comments = self.store.comments(d.id) if comments is None else comments
+        required = must_answer(d, st.author, comments)
         documents = self.store.documents(d.id)
         tools_note = ""
         if self.relay and d.client:
@@ -228,6 +232,9 @@ class Runner:
             try:
                 parsed = {"turn": lambda t: parse_turn(t, st.role), "conclusion": parse_conclusion,
                           "signoff": parse_signoff}[st.kind](result.text)
+                missing = check_replies(result.text, required)
+                if missing:
+                    raise FormatError(missing)
                 return result, parsed
             except FormatError as e:
                 problems = e.problems
@@ -237,7 +244,8 @@ class Runner:
         return result, None
 
     def _store_success(self, d: Debate, st: Step, result: AgentResult, parsed: Parsed,
-                       started: float, now: float, before: list[Turn]) -> StepOutcome:
+                       started: float, now: float, before: list[Turn],
+                       given: list[Comment] | None = None) -> StepOutcome:
         """Store a finished turn and move the debate on, in one transaction that first re-reads the status: the
         user may have paused or stopped the debate while the model was writing."""
         name = DISPLAY[st.author]
@@ -256,7 +264,9 @@ class Runner:
                 sections=parsed.sections | ({"Verdict": parsed.verdict} if parsed.verdict else {}),
                 tool_log=result.tool_uses, log_path=result.log_path, started_at=started, finished_at=now,
             ), c=c)
-            self.store.mark_comments_used(d.id, turn.id, c=c)
+            read, answered = after_turn(d, st.author, self.store.comments(d.id, c=c) if given is None else given,
+                                        result.text)
+            self.store.mark_comments_read(d.id, st.author, turn.id, read, answered, c=c)
             turns = [*before, turn]
             if status not in ("running", "finalizing", "open"):
                 # Paused while the model was writing: keep its work, leave the status for the user.
@@ -362,6 +372,21 @@ def flush_outbox(store: Store, notifier: Notifier) -> int:
                 continue
             retry_in = min(60 * 2 ** item["attempts"], 3600)
             link, urgent = item["link"] or None, bool(item["urgent"])
+            if item.get("channel") == "email":
+                sender = getattr(notifier, "email", None)
+                person = store.user(item["to_user"]) if item.get("to_user") is not None else None
+                if sender is None or not person or not person.get("email"):
+                    store.outbox_skipped(item, "No email sent: the board has no email settings, or the person has "
+                                               "no email address.")
+                    continue
+                try:
+                    sender.send(person["email"], item["subject"], item["body"], link)
+                except Exception as e:
+                    store.outbox_failed(item, str(e), retry_in)
+                    continue
+                store.outbox_sent(item)
+                sent += 1
+                continue
             if hasattr(notifier, "send_each"):
                 done = set(filter(None, (item.get("sent_to") or "").split(",")))
                 got, problems = notifier.send_each(item["subject"], item["body"], link, urgent, skip=frozenset(done))
@@ -393,6 +418,9 @@ def queue_done(store: Store, s: Settings, d: Debate, conclusion: Turn | None, si
             "your chat to extend the debate.")
     store.enqueue(d.id, f"done:{d.id}:{signoff.id}", f"Debate done: {d.title}", f"{summary}\n\n{verdict}".strip() + more,
                   link=f"{s.public_url}/d/{d.id}", result_id=result_id_for(signoff), c=c)
+    from board.team import notify_done
+
+    notify_done(store, s.public_url, d, f"done:{d.id}:{signoff.id}", c)
 
 
 def finish_signed(store: Store, s: Settings, debate_id: str) -> bool:
