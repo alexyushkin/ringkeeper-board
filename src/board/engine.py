@@ -49,9 +49,10 @@ def latest(turns: list[Turn], kind: str) -> Turn | None:
 
 
 def out_of_time(debate: Debate, now: float | None) -> bool:
+    """The time limit counts awake time only: time the board's PC was asleep doesn't use it up."""
     hours = debate.settings.time_limit_hours
     start = debate.settings.restarted_at or debate.created_at
-    return bool(hours and now is not None and now >= start + hours * 3600)
+    return bool(hours and now is not None and now - debate.asleep >= start + hours * 3600)
 
 
 def finished_debating(debate: Debate, turns: list[Turn], now: float | None = None) -> bool:

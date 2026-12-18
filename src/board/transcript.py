@@ -24,7 +24,9 @@ def summary_line(debate: Debate) -> str:
     return line
 
 
-def render(debate: Debate, turns: list[Turn], comments: list[Comment], calls: list[ToolCall], checks=()) -> str:
+def render(debate: Debate, turns: list[Turn], comments: list[Comment], calls: list[ToolCall], checks=(),
+           notes=()) -> str:
+    """`notes` are the board's own lines, as (time, text): for now, "Paused while the PC was asleep"."""
     brief = Brief.from_dict(debate.brief)
     out = [f"# {debate.title}\n",
            f"- Status: {summary_line(debate)}",
@@ -72,6 +74,8 @@ def render(debate: Debate, turns: list[Turn], comments: list[Comment], calls: li
                 + (f", approval #{x.grant_id}" if x.grant_id is not None else ""))
         events.append((x.created_at, f"> **{html.escape(head)}** ({_when(x.created_at)}, {x.id}): "
                                      f"{html.escape(x.message)}\n"))
+    for at, text in notes:
+        events.append((at, f"> _{text}_\n"))
     for _, text in sorted(events, key=lambda e: e[0]):
         out.append(text)
     return "\n".join(out)

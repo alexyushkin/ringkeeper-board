@@ -162,3 +162,6 @@ class Debate:
     outcome: str = ""  # task sessions, once done: accepted | stopped | task_limit
     # Task sessions: the user's latest decision on the steps a result asked for, from the grants table.
     decision: Decision | None = None
+    # Seconds the board was asleep or not running since the debate started (or was extended): its time limit
+    # counts awake time only. Filled in from the sleeps table when the debate is read.
+    asleep: float = 0.0

@@ -41,6 +41,8 @@ class AgentResult:
     reset_at: float | None = None
     tool_uses: list[dict] = field(default_factory=list)
     log_path: str = ""
+    slept: float = 0.0  # seconds the PC was asleep while the CLI ran
+    format_error: bool = False  # it answered, but not in the required format (a real failure, never the sleep's)
 
 
 class Agent(Protocol):
@@ -61,22 +63,63 @@ def _clean_env(extra: dict[str, str]) -> dict[str, str]:
     return env
 
 
+WAIT_STEP = 5.0  # seconds between checks on a running CLI
+FROZEN = 120.0  # a check that took this much longer than asked: the PC was asleep in between
+
+
+@dataclass
+class RunResult:
+    code: int | None  # None: it ran out of time
+    stderr: str
+    slept: float = 0.0  # seconds the PC was asleep while it ran
+
+
+def wait_awake(proc: subprocess.Popen, timeout: float, stdin: bytes | None = None, step: float = WAIT_STEP,
+               mono=time.monotonic, wall=time.time) -> tuple[bool, float]:
+    """Wait for a CLI, counting only time the PC was awake toward its timeout: a turn that was running when the
+    PC went to sleep carries on when it wakes instead of being killed for taking too long. Returns (finished in
+    time, seconds asleep). Python's own timeout follows a clock that may or may not count sleep, depending on the
+    system, so the board checks both clocks itself every few seconds."""
+    awake = slept = 0.0
+    first = True
+    while True:
+        ask = max(min(step, timeout - awake), 0.01)
+        m0, w0 = mono(), wall()
+        try:
+            proc.communicate(input=stdin if first else None, timeout=ask)
+            done = True
+        except subprocess.TimeoutExpired:
+            done = False
+        first = False
+        took = max(mono() - m0, wall() - w0, 0.0)
+        if took >= ask + FROZEN:
+            slept += took - ask
+            took = ask
+        awake += took
+        if done:
+            return True, slept
+        if awake >= timeout:
+            proc.kill()
+            proc.communicate()
+            return False, slept
+
+
 def _run(cmd: list[str], cwd: Path, env: dict[str, str], timeout: int, log_path: Path,
-         stdin_text: str | None = None) -> tuple[int | None, str]:
-    """Run a CLI, streaming stdout to the log file. Returns (exit code or None on timeout, stderr)."""
+         stdin_text: str | None = None, **wait) -> RunResult:
+    """Run a CLI, streaming stdout to the log file. Its timeout counts awake time only."""
     log_path.parent.mkdir(parents=True, exist_ok=True)
     err_path = log_path.with_suffix(".err")
     with open(log_path, "wb") as out, open(err_path, "wb") as err:
         try:
-            proc = subprocess.run(cmd, cwd=cwd, env=env, stdout=out, stderr=err, timeout=timeout,
-                                  **({"input": stdin_text.encode("utf-8")} if stdin_text is not None
-                                     else {"stdin": subprocess.DEVNULL}))
-            code: int | None = proc.returncode
-        except subprocess.TimeoutExpired:
-            code = None
+            proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=out, stderr=err,
+                                    stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL)
         except FileNotFoundError:
-            return -1, f"could not find the program '{cmd[0]}'"
-    return code, err_path.read_text("utf-8", errors="replace")[-2000:]
+            return RunResult(-1, f"could not find the program '{cmd[0]}'")
+        with proc:
+            finished, slept = wait_awake(proc, timeout, stdin_text.encode("utf-8") if stdin_text is not None
+                                         else None, **wait)
+        code: int | None = proc.returncode if finished else None
+    return RunResult(code, err_path.read_text("utf-8", errors="replace")[-2000:], slept)
 
 
 def _jsonl(path: Path) -> list[dict]:
@@ -169,8 +212,10 @@ class ClaudeAgent:
     def run(self, workdir: Path, prompt: str, timeout: int, log_path: Path, effort: str | None = None,
             mcp: McpSpec | None = None) -> AgentResult:
         self.s.claude_config_dir.mkdir(parents=True, exist_ok=True)
-        code, stderr = _run(self.command(prompt, effort, mcp), workdir, self.env(mcp), timeout, log_path)
-        return self.read(code, stderr, workdir, log_path, timeout)
+        ran = _run(self.command(prompt, effort, mcp), workdir, self.env(mcp), timeout, log_path)
+        res = self.read(ran.code, ran.stderr, workdir, log_path, timeout)
+        res.slept = ran.slept
+        return res
 
     def read(self, code: int | None, stderr: str, workdir: Path, log_path: Path, timeout: int) -> AgentResult:
         events = _jsonl(log_path)
@@ -288,9 +333,11 @@ class CodexAgent:
         # (on stdin), and Codex itself writes its final message to out_file.
         out_file = log_path.with_suffix(".last.md")
         out_file.unlink(missing_ok=True)
-        code, stderr = _run(self.command(CODEX_PROMPT, effort, out_file.resolve(), mcp), workdir,
-                            self.env(mcp), timeout, log_path, stdin_text=inline_context(workdir))
-        return self.read(code, stderr, out_file, log_path, timeout)
+        ran = _run(self.command(CODEX_PROMPT, effort, out_file.resolve(), mcp), workdir,
+                   self.env(mcp), timeout, log_path, stdin_text=inline_context(workdir))
+        res = self.read(ran.code, ran.stderr, out_file, log_path, timeout)
+        res.slept = ran.slept
+        return res
 
     def read(self, code: int | None, stderr: str, out_file: Path, log_path: Path, timeout: int) -> AgentResult:
         events = _jsonl(log_path)

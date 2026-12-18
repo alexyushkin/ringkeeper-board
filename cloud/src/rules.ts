@@ -276,7 +276,9 @@ export type Settings = {
  * result's turn id, approved or declined, and how many turns there were when they decided). */
 export type Decision = { resultTurnId: number; state: "approved" | "declined"; decidedTurns: number };
 
-export type DebateInfo = { status: Status; mode?: Mode; origin: App; createdAt: number; settings: Settings; decision?: Decision | null };
+// asleep: ms the board was asleep since the debate (re)started. Always 0 on the cloud board (it never sleeps);
+// the Python board fills it in, and the time limit counts awake time only.
+export type DebateInfo = { status: Status; mode?: Mode; origin: App; createdAt: number; settings: Settings; decision?: Decision | null; asleep?: number };
 
 export type Turn = {
   id: number;
@@ -316,7 +318,7 @@ export function converged(turns: Turn[]): boolean {
 export function outOfTime(d: DebateInfo, now: number): boolean {
   const hours = d.settings.timeLimitHours;
   const start = d.settings.restartedAt ?? d.createdAt;
-  return !!hours && now >= start + hours * 3600_000;
+  return !!hours && now - (d.asleep ?? 0) >= start + hours * 3600_000;
 }
 
 export function finishedDebating(d: DebateInfo, turns: Turn[], now: number): boolean {
