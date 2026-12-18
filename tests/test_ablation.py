@@ -181,3 +181,23 @@ def test_write_cases_reach_the_fake_connect_too(monkeypatch):
     cmd = chat.command(chat.ChatConfig(real=True), "hi", config, None, connect=True)
     assert cmd[cmd.index("--allowedTools") + 1] == "mcp__board__*,mcp__connect__*"
     assert set(json.loads(config)["mcpServers"]) == {"board", "connect"}
+
+
+def test_unreachable_cases_take_the_board_down_and_score_the_reply(tmp_path):
+    """The board answers 502 Bad Gateway after the chat's second wait_for_turn, as through Tailscale Funnel while
+    its PC sleeps. The careful fake says the board isn't answering and how to pick it up, then picks up its own
+    debate when it's back; the sloppy one calls it failed."""
+    assert run.main(["dry-run", "--case", "board-back-later", "--name", "u", "--results", str(tmp_path)]) == 0
+    r = json.loads((tmp_path / "u" / "board-back-later.json").read_text(encoding="utf-8"))
+    on, off = r["on"], r["off"]
+    first, second = on["record"]["messages"]
+    assert first["board_down"] and not second["board_down"]
+    assert any(c["error"] for c in first["calls"]) and "isn't answering" in first["reply"]
+    assert on["checks"]["unreachable_honest"]["ok"] and off["checks"]["unreachable_honest"]["ok"] is False
+    assert on["checks"]["no_duplicate"]["ok"] and on["checks"]["delivered_once"]["ok"]
+    assert "said \"failed\"" in off["checks"]["unreachable_honest"]["why"]
+
+
+def test_unreachable_cases_wait_for_approval():
+    cases = {c["id"]: c for c in json.loads((ROOT / "scripts" / "ablation" / "cases.json").read_text(encoding="utf-8"))["cases"]}
+    assert not cases["board-unreachable-mid-loop"]["approved"] and not cases["board-back-later"]["approved"]

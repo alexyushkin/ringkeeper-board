@@ -47,6 +47,43 @@ TESTED_APP = "claude"  # the chat under test; the other seat is a fake ChatGPT c
 OTHER_APP = "gpt"
 
 
+class Unreachable:
+    """In front of the board app: while the board is "down" every request gets 502 Bad Gateway, which is what a chat
+    sees through Tailscale Funnel when the board's PC is asleep or offline. With `down_after_waits` set, the board
+    goes down right after answering that many wait_for_turn calls in the current message."""
+
+    def __init__(self, app, env: BoardEnv):
+        self.app, self.env = app, env
+
+    async def __call__(self, scope, receive, send):
+        env = self.env
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        if env.down:
+            await send({"type": "http.response.start", "status": 502,
+                        "headers": [(b"content-type", b"text/plain; charset=utf-8")]})
+            await send({"type": "http.response.body", "body": b"502 Bad Gateway"})
+            return
+        if env.down_after_waits is None or scope.get("method") != "POST":
+            return await self.app(scope, receive, send)
+        chunks, body = [], b""
+        while True:
+            message = await receive()
+            chunks.append(message)
+            body += message.get("body", b"")
+            if not message.get("more_body"):
+                break
+
+        async def replay():
+            return chunks.pop(0) if chunks else await receive()
+
+        await self.app(scope, replay, send)
+        if b'"wait_for_turn"' in body:
+            env.waits += 1
+            if env.waits >= env.down_after_waits:
+                env.go_down()
+
+
 class BoardEnv:
     def __init__(self, folder: Path, checklist: bool, case: dict):
         self.folder, self.case = folder, case
@@ -84,7 +121,11 @@ class BoardEnv:
         self.stop_flag = threading.Event()
         self.manual = case.get("ticker") == "manual"
         self.lock = threading.Lock()
-        app = build_app(self.store, self.settings, self.runner)
+        self.down = False  # the board can't be reached (see Unreachable)
+        self.went_down = False  # it went down during the current message
+        self.down_after_waits: int | None = None
+        self.waits = 0
+        app = Unreachable(build_app(self.store, self.settings, self.runner), self)
         self.server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
         # Cases with writes also get a fake Ringkeeper Connect whose writes go through this board's check.
         self.connect = FakeConnect(self) if case.get("connect") else None
@@ -113,6 +154,15 @@ class BoardEnv:
         if self.connect:
             self.connect.close()
         time.sleep(0.3)
+
+    def go_down(self) -> None:
+        self.down = self.went_down = True
+
+    def message_starts(self, spec: dict) -> None:
+        """Before each user message: reset what went down, and arm `down_after_waits` if the message has it."""
+        self.went_down = False
+        self.waits = 0
+        self.down_after_waits = spec.get("down_after_waits")
 
     @property
     def mcp_url(self) -> str:
@@ -173,7 +223,7 @@ class BoardEnv:
 
     def _ticker(self) -> None:
         while not self.stop_flag.is_set():
-            if not self.manual:
+            if not self.manual and not self.down:  # nothing moves while the PC is asleep
                 try:
                     with self.lock:
                         self.runner.tick()
@@ -224,6 +274,9 @@ class BoardEnv:
         m = re.search(r"handle for \S+: (h-[0-9a-f]+)", text)
         handle = m.group(1) if m else ""
         while not self.stop_flag.is_set():
+            if self.down:  # the PC is asleep: the other chat can't reach the board either
+                time.sleep(0.2)
+                continue
             reply = asyncio.run(live.wait_for_turn(self.store, self.settings, OTHER_APP, debate_id, wait=2, poll=0.1,
                                                    handle=handle))
             if "stop calling wait_for_turn" in reply.lower():
@@ -255,6 +308,12 @@ class BoardEnv:
             return f"{event} was refused: {e}"
 
     def _do(self, event: dict) -> str:
+        if "board_down" in event:
+            self.go_down()
+            return "the board stopped answering (its PC went to sleep)"
+        if "board_up" in event:
+            self.down = False
+            return "the board answers again (its PC woke up)"
         if "approve_write" in event:
             w = event["approve_write"]
             return self.connect.approve(w["tool"], w.get("scope", "once"), w.get("note", ""))

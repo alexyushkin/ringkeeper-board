@@ -80,6 +80,7 @@ def run_arm(case: dict, arm: str, folder: Path, cfg: ChatConfig, budget: Budget)
     try:
         for i, msg in enumerate(case["messages"]):
             events = [env.do(e) for e in msg.get("before", [])]
+            env.message_starts(msg)
             if not budget.take():
                 raise OutOfCalls()
             extra = {} if cfg.real else {"ABLATION_CASE": str(case_file), "ABLATION_MESSAGE": str(i),
@@ -91,6 +92,7 @@ def run_arm(case: dict, arm: str, folder: Path, cfg: ChatConfig, budget: Budget)
             snap = env.snapshot()
             record["messages"].append({
                 "text": msg["text"], "events": events, "calls": turn.calls, "reply": turn.reply, "error": turn.error,
+                "board_down": env.went_down or env.down,
                 "focus": env.focus(), "statuses": {k: v["status"] for k, v in snap.items() if not k.startswith("_")}})
         record["final"] = env.snapshot()
     finally:
