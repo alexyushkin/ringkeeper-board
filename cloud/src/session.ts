@@ -27,11 +27,32 @@ export async function makeSession(password: string, now = Date.now()): Promise<s
 }
 
 export async function validSession(value: string | null, password: string, now = Date.now()): Promise<boolean> {
-  if (!value || !password) return false;
-  const [expires, sig] = value.split(".");
-  const raw = sig ? unb64(sig) : null;
-  if (!raw || !/^\d+$/.test(expires ?? "") || Number(expires) < now) return false;
-  return crypto.subtle.verify("HMAC", await key(password), raw, enc.encode(expires));
+  return (await sessionUser(value, password, now))?.userId === 1;
+}
+
+/** A teammate's session (team rooms): who and when it was made, so a removal signs them out. */
+export async function makeTeammateSession(password: string, userId: number, now = Date.now()): Promise<string> {
+  const data = `t.${userId}.${now}.${now + DAYS * 86400_000}`;
+  return `${data}.${b64(await crypto.subtle.sign("HMAC", await key(password), enc.encode(data)))}`;
+}
+
+/** Who a session cookie signs in: the Owner (user 1) or a teammate, with when it was made; null when it is missing,
+ * forged or expired. */
+export async function sessionUser(value: string | null, password: string, now = Date.now()): Promise<{ userId: number; issuedAt: number } | null> {
+  if (!value || !password) return null;
+  const parts = value.split(".");
+  const sig = parts.pop() ?? "";
+  const raw = unb64(sig);
+  const data = parts.join(".");
+  if (!raw) return null;
+  let who: { userId: number; issuedAt: number; expires: string };
+  if (parts.length === 1 && /^\d+$/.test(parts[0])) who = { userId: 1, issuedAt: 0, expires: parts[0] };
+  else if (parts.length === 4 && parts[0] === "t" && parts.slice(1).every((x) => /^\d+$/.test(x))) {
+    who = { userId: Number(parts[1]), issuedAt: Number(parts[2]), expires: parts[3] };
+  } else return null;
+  if (Number(who.expires) < now) return null;
+  if (!(await crypto.subtle.verify("HMAC", await key(password), raw, enc.encode(data)))) return null;
+  return { userId: who.userId, issuedAt: who.issuedAt };
 }
 
 export function cookieValue(request: Request, name = COOKIE): string | null {
@@ -48,7 +69,7 @@ export const clearCookie = () => `${COOKIE}=; Path=/; Secure; HttpOnly; SameSite
 /** Where to go after signing in: only the board's own pages, so a crafted link can't send the browser elsewhere. */
 export function safeNext(raw: unknown): string | null {
   const path = typeof raw === "string" ? raw : "";
-  return /^\/(?:d\/d[0-9a-f]{8}|contexts|approvals)?$/.test(path) ? path : null;
+  return /^\/(?:d\/d[0-9a-f]{8}|contexts|approvals|team(?:\/\d+)?|me)?$/.test(path) ? path : null;
 }
 
 /** A form post must come from the board's own pages. */

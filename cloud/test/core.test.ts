@@ -336,7 +336,7 @@ describe("approvals move to grants (board version 3)", () => {
     expect(String(sql("SELECT settings_json FROM debates WHERE id = ?", ids[0])[0].settings_json)).not.toContain("approval");
     // The counts before and after, kept for the deploy log.
     const note = board.migrationNote()!;
-    expect(note).toMatchObject({ from: 2, to: 3, backup: "backup_v2_*" });
+    expect(note).toMatchObject({ from: 2, to: 4, backup: "backup_v2_*" });
     expect(note.before).toMatchObject({ debates: 2, contexts: 0, tasks_with_old_approval: 1, tasks_waiting_for_approval: 1 });
     expect(note.after).toEqual({ step_grants: 2, granted: 1, declined: 0, pending: 1, sessions_with_grants: 2, tasks_with_old_approval_left: 0 });
     expect(await board.waitForTurn("claude", ids[0], 0)).toContain("the user APPROVED these actions");

@@ -35,6 +35,9 @@ export type Grant = {
   argsHash: string;
   /** Set when the request was blocked because the connection's environment changed: the environment it had. */
   envFrom: Env | "";
+  /** Team rooms: who pressed Approve, Decline or Revoke (the Owner or the client's Approver), and why it was revoked
+   * when it wasn't a button (e.g. "Dana was removed from Harbor Bakery"). */
+  grantedByUser?: number | null; revokedByUser?: number | null; revokeReason?: string;
 };
 
 export type Check = {
@@ -104,6 +107,21 @@ export function stamp(ms: number): string {
   return `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())} UTC`;
 }
 
+/** "Dec 12 at 14:05 UTC", for "Approved by Dana on Dec 12 at 14:05 UTC". */
+export function stampOn(ms: number): string {
+  const d = new Date(ms);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()} at ${p(d.getUTCHours())}:${p(d.getUTCMinutes())} UTC`;
+}
+
+/** Who pressed the button, as a message names them. Rows from before team rooms say "you on the board page". */
+export function person(name: string): string {
+  const n = (name ?? "").split(/\s+/).join(" ").trim();
+  return !n || n.toLowerCase().startsWith("you on the board page") ? "the Owner" : n;
+}
+export const approvedLine = (g: Grant) => `Approved by ${person(g.grantedBy)} on ${stampOn(g.grantedAt ?? g.requestedAt)}`;
+export const revokedLine = (g: Grant) => `Revoked by ${person(g.revokedBy)} on ${stampOn(g.revokedAt ?? 0)}${g.revokeReason ? `: ${g.revokeReason}` : ""}`;
+
 const short = (s: string, n = 200) => {
   const one = (s ?? "").split(/\s+/).join(" ").trim();
   return one.length <= n ? one : one.slice(0, n - 1) + "…";
@@ -114,9 +132,9 @@ const short = (s: string, n = 200) => {
 export function history(g: Grant, now: number): string {
   const where = `${g.environment} only, on ${g.connectionName || g.connection}${g.scope === "once" ? ", once" : ""}`;
   const said = short(g.note || g.requestText);
-  let line = `Approved ${stamp(g.grantedAt ?? g.requestedAt)} for ${where}${said ? `: '${said}'` : ""}.`;
-  if (g.usedAt != null && g.usedAt <= now) line += ` Used ${stamp(g.usedAt)}.`;
-  if (g.revokedAt != null && g.revokedAt <= now) line += ` Revoked ${stamp(g.revokedAt)}.`;
+  let line = `${approvedLine(g)} for ${where}${said ? `: '${said}'` : ""}.`;
+  if (g.usedAt != null && g.usedAt <= now) line += ` Used ${stampOn(g.usedAt)}.`;
+  if (g.revokedAt != null && g.revokedAt <= now) line += ` ${revokedLine(g)}.`;
   return line;
 }
 
@@ -147,7 +165,7 @@ export function blockMessage(grants: Grant[], w: { clientId: string; client: str
   else if (!here.length) reason = `${env} isn't covered`;
   else if (here.some((g) => live(g) && g.scope === "once")) reason = `the one-time approval for ${env} was for other details: only the exact call that was approved can run`;
   // The newest approval says why: revoked, or (a one-time one) already used.
-  else if (here[0].revokedAt != null) reason = `the approval for ${env} was revoked`;
+  else if (here[0].revokedAt != null) reason = `the approval for ${env} was revoked${here[0].revokeReason ? ` (${here[0].revokeReason})` : ""}`;
   else reason = `the one-time approval for ${env} was already used`;
   const lines = related.slice(0, 5).map((g) => history(g, now));
   return [
@@ -157,5 +175,5 @@ export function blockMessage(grants: Grant[], w: { clientId: string; client: str
 }
 
 export function allowMessage(g: Grant, env: Env, checkId: string): string {
-  return `Allowed: ${g.action} on ${g.connectionName || g.connection} (${env}) for ${g.client}, approved ${stamp(g.grantedAt ?? 0)} (${scopeLabel(g.scope)}). Check ${checkId}.`;
+  return `Allowed: ${g.action} on ${g.connectionName || g.connection} (${env}) for ${g.client}, approved by ${person(g.grantedBy)} on ${stampOn(g.grantedAt ?? 0)} (${scopeLabel(g.scope)}). Check ${checkId}.`;
 }

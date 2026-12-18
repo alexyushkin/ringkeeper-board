@@ -4,8 +4,10 @@ import { createMcpHandler } from "agents/mcp/server";
 import { SCOPE, authorize } from "./signin";
 import { createServer } from "./tools";
 import { requestInfo } from "./request";
-import { APP_JS, approvalsPage, contextsPage, debatePage, html, listPage, signInPage, thread } from "./web";
-import { COOKIE, clearCookie, cookieValue, makeSession, safeNext, sameOrigin, samePassword, setCookie, validSession } from "./session";
+import { APP_JS, html } from "./web";
+import { sameOrigin } from "./session";
+import { boardPages } from "./pages";
+import type { BoardApi } from "./pages";
 
 export { Board } from "./board";
 
@@ -40,10 +42,6 @@ function providerFor(origin: string): OAuthProvider<Env> {
 }
 
 const board = (env: Env) => env.BOARD.getByName("main");
-const redirect = (to: string, headers = new Headers()) => {
-  headers.set("Location", to);
-  return new Response(null, { status: 303, headers });
-};
 const passwordSet = (env: Env) => !!env.BOARD_PASSWORD && env.BOARD_PASSWORD.length >= 10;
 
 /** Everything that isn't the chat tools: the sign-in page for apps, and the board page. */
@@ -64,78 +62,8 @@ async function site(request: Request, env: Ctx["env"]): Promise<Response> {
   if (reported) return reportResult(request, env, url, reported[1]);
   if (request.method === "POST" && !sameOrigin(request)) return new Response("This form must be sent from the board page.", { status: 403 });
 
-  if (path === "/signin" && request.method === "POST") {
-    const b = board(env);
-    if (await b.signInLocked()) return signInPage("Too many wrong passwords. Wait 15 minutes, then try again.", 429);
-    const form = await request.formData();
-    const next = safeNext(form.get("next")) ?? "/";
-    if (!(await samePassword(String(form.get("password") ?? ""), env.BOARD_PASSWORD))) {
-      await b.wrongPassword();
-      return signInPage("That password is wrong. Try again.", 400, next);
-    }
-    await b.rightPassword();
-    return redirect(next, new Headers({ "Set-Cookie": setCookie(await makeSession(env.BOARD_PASSWORD)) }));
-  }
-  if (path === "/signout") return redirect("/", new Headers({ "Set-Cookie": clearCookie() }));
-
-  const signedIn = await validSession(cookieValue(request, COOKIE), env.BOARD_PASSWORD);
-  if (!signedIn) {
-    // A phone message links straight to a debate: sign in right there, then open that page.
-    const next = request.method === "GET" ? safeNext(path) : null;
-    return next ? signInPage("", 200, next) : redirect("/");
-  }
-
-  const b = board(env);
-  const notice = url.searchParams.get("done") === "test" ? "Test message sent. If your phone didn't get it, check the topic in the ntfy app." : url.searchParams.get("done") === "deleted" ? "Deleted." : "";
-  if (path === "/" && request.method === "GET") return listPage(url.origin, await b.listView(), await b.topic(), notice);
-  if (path === "/notify-test" && request.method === "POST") {
-    await b.sendTest(url.origin);
-    return redirect("/?done=test");
-  }
-  if (path === "/contexts" && request.method === "GET") return contextsPage(await b.contextsView(), notice);
-  const del = path.match(/^\/contexts\/(\d+)\/delete$/);
-  if (del && request.method === "POST") {
-    await b.deleteContext(Number(del[1]));
-    return redirect("/contexts?done=deleted");
-  }
-
-  if (path === "/approvals" && request.method === "GET") return approvalsPage(await b.grantsView(), notice);
-  if (path === "/approvals/key" && request.method === "POST") return approvalsPage(await b.grantsView(), "", await b.newCheckKey());
-  const g = path.match(/^\/grants\/(\d+)\/(approve|decline|revoke)$/);
-  if (g && request.method === "POST") {
-    const form = await request.formData();
-    const back = safeNext(form.get("back")) ?? "/approvals";
-    try {
-      if (g[2] === "revoke") await b.revokeGrant(Number(g[1]), url.origin);
-      else await b.decideWrite(Number(g[1]), g[2] === "approve", String(form.get("scope") ?? "once"), String(form.get("note") ?? ""), url.origin);
-    } catch (e) {
-      return approvalsPage(await b.grantsView(), "", "", e instanceof Error ? e.message : String(e));
-    }
-    return redirect(back);
-  }
-
-  const m = path.match(/^\/d\/(d[0-9a-f]{8})(\/live|\/stop|\/pause|\/resume|\/finalize|\/note|\/approve|\/decline)?$/);
-  if (!m) return html("Not found", `<p>There is no such page. <a href="/">Back to your debates</a>.</p>`, { signedIn: true, status: 404 });
-  const [, id, action] = m;
-  if (request.method === "POST" && action && action !== "/live") {
-    try {
-      if (action === "/stop") await b.stop(id, url.origin);
-      else if (action === "/pause") await b.pause(id, url.origin);
-      else if (action === "/resume") await b.resume(id, url.origin);
-      else if (action === "/finalize") await b.finalizeNow(id, url.origin);
-      else if (action === "/note") await b.addComment(id, String((await request.formData()).get("text") ?? ""), url.origin);
-      else await b.decide(id, action === "/approve", String((await request.formData()).get("note") ?? ""), url.origin);
-    } catch (e) {
-      const view = await b.debateView(id);
-      if (!view) return redirect("/");
-      return debatePage(view, e instanceof Error ? e.message : String(e));
-    }
-    return redirect(`/d/${id}`);
-  }
-  const view = await b.debateView(id);
-  if (!view) return html("Not found", `<p>There is no debate with id ${id}. <a href="/">Back to your debates</a>.</p>`, { signedIn: true, status: 404 });
-  if (action === "/live") return new Response(thread(view), { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
-  return debatePage(view);
+  const mail = env as unknown as { EMAIL?: unknown; EMAIL_FROM?: string };
+  return boardPages(request, board(env) as unknown as BoardApi, env.BOARD_PASSWORD, url, !!mail.EMAIL && !!mail.EMAIL_FROM);
 }
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" } });

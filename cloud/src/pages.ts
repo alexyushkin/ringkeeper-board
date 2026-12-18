@@ -1,0 +1,220 @@
+// The board page's routes, after the checks every request gets (index.ts). They take the board as a plain object,
+// so the same code runs against the Durable Object on Cloudflare and against BoardCore in the tests.
+//
+// One access check decides every page: the Owner (the board password) sees everything; a teammate (a one-time link)
+// sees only the clients they were invited to. Anything else is "not found" (404), never "forbidden". A role that can
+// see a page but not do something gets 403.
+import { inviteEmail, signInEmail } from "./team";
+import type { PageResult } from "./result";
+import {
+  approvalsPage, contextsPage, debatePage, html, linkPage, listPage, messagePage, settingsPage, signInPage, teamHome, teamPage,
+  teammateList, thread,
+} from "./web";
+import { COOKIE, clearCookie, cookieValue, makeSession, makeTeammateSession, safeNext, samePassword, sessionUser, setCookie } from "./session";
+
+type Maybe<T> = T | Promise<T>;
+/** The board methods the pages use (the Durable Object stub has them all). */
+export type BoardApi = {
+  [K in "signInLocked" | "wrongPassword" | "rightPassword" | "sessionOk" | "isTeammate" | "myClients" | "listView" | "topic" | "sendTest"
+    | "contextsView" | "deleteContextAs" | "grantsViewAs" | "newCheckKey" | "decideWriteAs" | "revokeAs" | "debateView" | "comment"
+    | "control" | "decideSteps" | "person" | "clients" | "teamView" | "addClient" | "renameClient" | "invite" | "setRole" | "remove"
+    | "signInFor" | "signInLink" | "linkInfo" | "useLink" | "updatePerson" | "email"]: (...args: any[]) => Maybe<any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+};
+
+const redirect = (to: string, headers = new Headers()) => {
+  headers.set("Location", to);
+  return new Response(null, { status: 303, headers });
+};
+const notFound = (owner: boolean) => html("Not found", `<p>There is no such page. <a href="/">Back to the board</a>.</p>`, { signedIn: true, status: 404, owner });
+const OWNER = 1;
+
+/** A refused page action, as the right page: not found (404), refused for this role (403), or can't be done (400). */
+function failed(r: Extract<PageResult<unknown>, { ok: false }>, owner: boolean, back: string): Response {
+  if (r.kind === "not_found") return notFound(owner);
+  return html("Can't do that", `<p class="error">${r.message.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)}</p><p><a href="${back}">Back</a></p>`,
+    { signedIn: true, status: r.kind === "refused" ? 403 : 400, owner });
+}
+
+export async function boardPages(request: Request, b: BoardApi, password: string, url: URL, emailOn: boolean, now: () => number = Date.now): Promise<Response> {
+  const path = url.pathname;
+  const base = url.origin;
+
+  if (path === "/signin" && request.method === "POST") {
+    if (await b.signInLocked()) return signInPage("Too many wrong passwords. Wait 15 minutes, then try again.", 429);
+    const form = await request.formData();
+    const next = safeNext(form.get("next")) ?? "/";
+    if (!(await samePassword(String(form.get("password") ?? ""), password))) {
+      await b.wrongPassword();
+      return signInPage("That password is wrong. Try again.", 400, next);
+    }
+    await b.rightPassword();
+    return redirect(next, new Headers({ "Set-Cookie": setCookie(await makeSession(password, now())) }));
+  }
+  if (path === "/signout") return redirect("/", new Headers({ "Set-Cookie": clearCookie() }));
+  if (path === "/signin/link" && request.method === "POST") {
+    const email = String((await request.formData()).get("email") ?? "");
+    if (!emailOn) return messagePage("Sign in", "This board can't send email. Ask the Owner for a sign-in link.");
+    const found = await b.signInLink(email);
+    if (found) {
+      const m = signInEmail(found.person.name);
+      await b.email(found.person.email, m.subject, m.body, `${base}/signin/${found.token}`);
+    }
+    return messagePage("Sign in", "If that email is on a client's team, a sign-in link is on its way. It works once, for 15 minutes.");
+  }
+  const link = path.match(/^\/(join|signin)\/([0-9a-f]{64})$/);
+  if (link) {
+    const kind = link[1] === "join" ? "invite" : "sign_in";
+    const info = await b.linkInfo(link[2]);
+    if (!info || info.kind !== kind) return messagePage("Sign in", "This link isn't valid. Ask the Owner for a new one.", 404, true);
+    if (request.method !== "POST") {
+      if (info.used || info.expired) {
+        return messagePage("Sign in", `${info.used ? "This link was already used." : "This link has expired."} Ask the Owner for a new one, or get a sign-in link on the sign-in page.`, 410, true);
+      }
+      return linkPage(info, path);
+    }
+    const r: PageResult<number> = await b.useLink(link[2], kind);
+    if (!r.ok) return messagePage("Sign in", r.message, 410, true);
+    return redirect("/", new Headers({ "Set-Cookie": setCookie(await makeTeammateSession(password, r.value, now())) }));
+  }
+
+  const who = await sessionUser(cookieValue(request, COOKIE), password, now());
+  if (!who || !(await b.sessionOk(who.userId, who.issuedAt))) {
+    // A phone message links straight to a debate: sign in right there, then open that page.
+    const next = request.method === "GET" ? safeNext(path) : null;
+    return next ? signInPage("", 200, next) : redirect("/");
+  }
+  const uid = who.userId;
+  const owner = uid === OWNER;
+  const done = url.searchParams.get("done");
+  const notice = done === "test" ? "Test message sent. If your phone didn't get it, check the topic in the ntfy app." : done === "deleted" ? "Deleted." : "";
+
+  if (path === "/" && request.method === "GET") {
+    if (!owner) return teammateList(await b.listView(uid), await b.myClients(uid));
+    return listPage(base, await b.listView(uid), await b.topic(), notice);
+  }
+  if (path === "/notify-test" && request.method === "POST") {
+    if (!owner) return notFound(owner);
+    await b.sendTest(base);
+    return redirect("/?done=test");
+  }
+  if (path === "/contexts" && request.method === "GET") return contextsPage(await b.contextsView(uid), notice, owner);
+  const del = path.match(/^\/contexts\/(\d+)\/delete$/);
+  if (del && request.method === "POST") {
+    const r: PageResult<boolean> = await b.deleteContextAs(uid, Number(del[1]));
+    return r.ok ? redirect("/contexts?done=deleted") : failed(r, owner, "/contexts");
+  }
+
+  if (path === "/approvals" && request.method === "GET") return approvalsPage(await b.grantsViewAs(uid), notice);
+  if (path === "/approvals/key" && request.method === "POST") {
+    if (!owner) return notFound(owner);
+    return approvalsPage(await b.grantsViewAs(uid), "", await b.newCheckKey());
+  }
+  const g = path.match(/^\/grants\/(\d+)\/(approve|decline|revoke)$/);
+  if (g && request.method === "POST") {
+    const form = await request.formData();
+    const back = safeNext(form.get("back")) ?? "/approvals";
+    const r: PageResult = g[2] === "revoke"
+      ? await b.revokeAs(uid, Number(g[1]), base)
+      : await b.decideWriteAs(uid, Number(g[1]), g[2] === "approve", String(form.get("scope") ?? "once"), String(form.get("note") ?? ""), base);
+    if (!r.ok && r.kind === "invalid") return approvalsPage(await b.grantsViewAs(uid), "", "", r.message);
+    return r.ok ? redirect(back) : failed(r, owner, back);
+  }
+
+  if (path === "/me") {
+    if (request.method === "POST") {
+      const form = await request.formData();
+      const change: { name?: string; email?: string | null; notify?: string } = {};
+      if (form.get("notify")) change.notify = String(form.get("notify"));
+      if (owner && form.get("owner")) {
+        change.name = String(form.get("name") ?? "");
+        change.email = String(form.get("email") ?? "").trim() || null;
+      }
+      const r: PageResult = await b.updatePerson(uid, change);
+      if (owner && form.get("owner")) return teamHome(await b.clients(), (await b.person(uid)) ?? { name: "", email: "" }, r.ok ? "" : r.message, r.ok ? "Saved." : "", r.ok ? 200 : 400);
+      return settingsPage((await b.person(uid)) ?? { email: "", notify: "all" }, owner, r.ok ? "Saved." : r.message);
+    }
+    return settingsPage((await b.person(uid)) ?? { email: "", notify: "all" }, owner);
+  }
+
+  if (path === "/team" || path.startsWith("/team/")) {
+    if (!owner) return notFound(owner);
+    return teamRoutes(request, b, path, base, emailOn);
+  }
+
+  const m = path.match(/^\/d\/(d[0-9a-f]{8})(\/live|\/stop|\/pause|\/resume|\/finalize|\/note|\/comment|\/approve|\/decline)?$/);
+  if (!m) return notFound(owner);
+  const [, id, action] = m;
+  if (request.method === "POST" && action && action !== "/live") {
+    const form = await request.formData();
+    let r: PageResult;
+    if (action === "/note" || action === "/comment") r = await b.comment(uid, id, String(form.get("text") ?? ""), base);
+    else if (action === "/approve" || action === "/decline") r = await b.decideSteps(uid, id, action === "/approve", String(form.get("note") ?? ""), base);
+    else r = await b.control(uid, id, action.slice(1) as "stop", base);
+    if (!r.ok) {
+      if (r.kind !== "invalid") return failed(r, owner, `/d/${id}`);
+      const view = await b.debateView(id, uid);
+      return view ? debatePage(view, r.message) : redirect("/");
+    }
+    return redirect(`/d/${id}`);
+  }
+  const view = await b.debateView(id, uid);
+  if (!view) return html("Not found", `<p>There is no debate with id ${id}. <a href="/">Back to the board</a>.</p>`, { signedIn: true, status: 404, owner });
+  if (action === "/live") return new Response(thread(view), { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
+  return debatePage(view);
+}
+
+/** The Team pages: the Owner only. */
+async function teamRoutes(request: Request, b: BoardApi, path: string, base: string, emailOn: boolean): Promise<Response> {
+  const home = async (error = "", notice = "", status = 200) => teamHome(await b.clients(), (await b.person(OWNER)) ?? { name: "", email: "" }, error, notice, status);
+  const view = async (clientId: number, links: [string, string, string][] = [], error = "", notice = "", status = 200) => {
+    const v = await b.teamView(clientId);
+    return v ? teamPage(v, links, error, notice, emailOn, status) : notFound(true);
+  };
+  if (path === "/team" && request.method === "GET") return home();
+  if (path === "/team/clients" && request.method === "POST") {
+    const r: PageResult<number> = await b.addClient(OWNER, String((await request.formData()).get("name") ?? ""));
+    return r.ok ? redirect(`/team/${r.value}`) : home(r.message, "", 400);
+  }
+  const t = path.match(/^\/team\/(\d+)(?:\/(invite|rename)|\/people\/(\d+))?$/);
+  if (!t) return notFound(true);
+  const clientId = Number(t[1]);
+  const v = await b.teamView(clientId);
+  if (!v) return notFound(true);
+  if (request.method !== "POST") return view(clientId);
+  const form = await request.formData();
+  if (t[2] === "invite") {
+    const name = String(form.get("name") ?? "").split(/\s+/).join(" ").trim();
+    const email = String(form.get("email") ?? "").trim();
+    const r: PageResult<string> = await b.invite(OWNER, clientId, email, name, String(form.get("role") ?? ""));
+    if (!r.ok) return view(clientId, [], r.message, "", 400);
+    const url = `${base}/join/${r.value}`;
+    const mail = inviteEmail(name, v.client.name);
+    const problem: string = emailOn ? await b.email(email, mail.subject, mail.body, url) : "This board has no email set up, so copy the link and send it yourself.";
+    const note = problem || `Invite emailed to ${email}.`;
+    return view(clientId, [[`Invite link for ${name}`, url, `Works once, for 7 days. ${note}`]], "", problem ? "" : note);
+  }
+  if (t[2] === "rename") {
+    const r: PageResult = await b.renameClient(OWNER, clientId, String(form.get("name") ?? ""));
+    return r.ok ? redirect(`/team/${clientId}`) : view(clientId, [], r.message, "", 400);
+  }
+  const person = Number(t[3]);
+  const what = String(form.get("do") ?? "");
+  if (what === "role") {
+    const r: PageResult = await b.setRole(OWNER, clientId, person, String(form.get("role") ?? ""));
+    return r.ok ? view(clientId, [], "", "Role changed.") : r.kind === "not_found" ? notFound(true) : view(clientId, [], r.message, "", 400);
+  }
+  if (what === "remove") {
+    const r: PageResult<number> = await b.remove(OWNER, clientId, person);
+    if (!r.ok) return r.kind === "not_found" ? notFound(true) : view(clientId, [], r.message, "", 400);
+    return view(clientId, [], "", `Removed and signed out.${r.value ? ` ${r.value} approval(s) they gave were revoked.` : ""}`);
+  }
+  if (what === "signin") {
+    const r: PageResult<{ token: string; person: { name: string; email: string } }> = await b.signInFor(OWNER, clientId, person);
+    if (!r.ok) return r.kind === "not_found" ? notFound(true) : view(clientId, [], r.message, "", 400);
+    const url = `${base}/signin/${r.value.token}`;
+    const mail = signInEmail(r.value.person.name);
+    const problem: string = emailOn ? await b.email(r.value.person.email, mail.subject, mail.body, url) : "This board has no email set up, so copy the link and send it yourself.";
+    return view(clientId, [[`Sign-in link for ${r.value.person.name || r.value.person.email}`, url, `Works once, for 15 minutes. ${problem || "Also emailed."}`]]);
+  }
+  return notFound(true);
+}

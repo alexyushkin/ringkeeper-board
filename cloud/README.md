@@ -29,6 +29,16 @@ A chat can't be woken by the board, so if its reply ends while it's waiting, say
 
 On the board page, open **Phone notifications** on your phone and tap **Subscribe in ntfy** (the free ntfy app, no account). You get a message when a debate finishes, a chat stops checking during its turn, or something needs your approval.
 
+## Team email
+
+The Team page always shows each invite and sign-in link for you to copy and send. To have the board email them too (and email @mentions, approvals waiting and finished sessions), use Cloudflare's Email Sending, free:
+
+1. In Cloudflare, turn on **Email Routing** for a domain you have there, and add each teammate's address under **Destination addresses**. They confirm it from their inbox. On the free plan, the board can only email addresses verified this way; anyone else gets the link from you.
+2. Add a `send_email` binding named `EMAIL` to the board: in `wrangler.jsonc`, `"send_email": [{ "name": "EMAIL" }]`.
+3. Add a variable `EMAIL_FROM` with an address on that domain, e.g. `board@yourdomain.com`, and deploy again.
+
+Emails say only who, which client and what happened, with a link to the board. They never quote a comment or a session.
+
 ## Approving writes to your clients' systems
 
 With Ringkeeper Connect's "Ask the board before every write" mode on, a chat's write to a client's system runs only if you approved it on this board. Open **Approvals**, make a check key and put it in Ringkeeper Connect with this board's address. A blocked write shows up there and on its session page with the client, connection, environment and action; Approve it once (that exact call only) or until you revoke it (that action on that connection, whatever the details), or Decline it. If a connection's environment changes (production to staging, say), its writes are blocked until you approve again. Revoke stops an approval for every write that hasn't run yet. Nothing a chat says counts as approval.
