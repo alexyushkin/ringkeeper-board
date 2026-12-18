@@ -3,6 +3,8 @@ pages, the web page, the background runner and the read-only tool relay."""
 
 from __future__ import annotations
 
+import asyncio
+import html
 import re
 import threading
 import time
@@ -21,7 +23,7 @@ from pydantic import BaseModel, Field
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 
-from board import approvals, debates, live, notify, tasks, tools, vault, web
+from board import approvals, debates, live, notify, tasks, team, tools, vault, web
 from board.checklist import CHECKLIST
 from board.auth import BoardOAuth, Sessions, check_password, user_of
 from board.config import Settings
@@ -281,8 +283,10 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
 
     @mcp.tool(annotations=WRITE)
     def add_comment(debate_id: Annotated[str, Field(description="The debate id.")],
-                    text: Annotated[str, Field(description="The user's note, in their words.")]) -> str:
-        """Add the user's note to a running debate. The next turn reads it."""
+                    text: Annotated[str, Field(description="The user's comment, in their words. Start with @claude "
+                                                           "or @gpt to send it to one side (no tag: both).")]) -> str:
+        """Add the user's comment to a running debate. The next turn reads it, and the side it is addressed to
+        answers it. A comment is never an approval."""
         return _run_tool(tools.add_comment, mine(), s, debate_id, text)
 
     @mcp.tool(annotations=WRITE)
@@ -317,6 +321,9 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
         open_questions: Annotated[list[str] | None, Field(description="What is still open.")] = None,
         documents: Annotated[list[DocumentIn] | None, Field(
             description="Key texts from this chat worth keeping word for word, e.g. a draft or a table.")] = None,
+        client: Annotated[str | None, Field(
+            description="Optional: the client this chat is about, by name. The client's team on the board page can "
+                        "then read it.")] = None,
         ctx: Context | None = None,
     ) -> str:
         """Save what this chat knows under a name, so the other app (Claude or ChatGPT) can read it and debates
@@ -324,7 +331,8 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
         or to share it with the other model."""
         return _run_tool(tools.save_context, mine(), s, caller_app=_caller_app(ctx), name=name, summary=summary,
                          project=project, chat=chat, key_points=key_points, decisions=decisions,
-                         open_questions=open_questions, documents=[d.model_dump() for d in documents or []])
+                         open_questions=open_questions, documents=[d.model_dump() for d in documents or []],
+                         client=client)
 
     @mcp.tool(annotations=READ)
     def list_contexts(
@@ -379,7 +387,19 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
 def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth, sessions: Sessions,
                    runner: Runner) -> None:
     def who(request: Request) -> int | None:
-        return sessions.user(request.cookies.get(COOKIE))
+        """The signed-in person: the Owner, or a teammate whose session is still good (see team.session_ok)."""
+        found = sessions.info(request.cookies.get(COOKIE))
+        if found is None or not team.session_ok(store, *found):
+            return None
+        return found[0]
+
+    def not_found(uid: int | None, what: str = "There is no such page.") -> Response:
+        """The same answer whether a page doesn't exist or belongs to a client this person isn't on."""
+        return HTMLResponse(web.page("Not found", f"<p>{what}</p>", owner=team.is_owner(uid)), status_code=404)
+
+    def refused(uid: int, e: Exception, back: str) -> Response:
+        return HTMLResponse(web.page("Can't do that", f"<p>{html.escape(str(e))}</p><p><a href='{back}'>Back</a></p>",
+                                     owner=team.is_owner(uid)), status_code=403)
 
     def with_session(resp: Response, user_id: int = OWNER_ID) -> Response:
         resp.set_cookie(COOKIE, sessions.make(user_id), max_age=30 * 24 * 3600, httponly=True, samesite="lax",
@@ -441,6 +461,10 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         uid = who(request)
         if uid is None:
             return to_login(request)
+        if team.is_teammate(store, uid):
+            store.update_user(uid, last_seen_at=time.time())
+            return HTMLResponse(web.list_page(team.visible_debates(store, uid), owner=False,
+                                              clients=team.my_clients(store, uid)))
         st = store.scoped(uid)
         sent = {"ok": "Test sent. Check your phone.", "failed": "The test did not go through. Check the board's log."}
         phone = web.phone_card(s.ntfy_server, s.ntfy_topic, sent.get(request.query_params.get("test", ""), ""))
@@ -451,7 +475,8 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         uid = who(request)
         if uid is None:
             return RedirectResponse("/login", status_code=303)
-        st = store.scoped(uid)
+        if team.is_teammate(store, uid):
+            return not_found(uid)
         if not s.ntfy_topic:
             return RedirectResponse("/", status_code=303)
         try:
@@ -477,21 +502,28 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         uid = who(request)
         if uid is None:
             return to_login(request)
-        st = store.scoped(uid)
+        try:
+            a = team.debate_access(store, uid, request.path_params["debate_id"])
+        except team.NotFound:
+            return not_found(uid, "There is no such debate.")
+        st = a.store
         d, text, status = _thread(st, request.path_params["debate_id"])
         if d is None:
-            return HTMLResponse(web.page("Not found", "<p>There is no such debate.</p>"), status_code=404)
+            return not_found(uid, "There is no such debate.")
         writes = st.grants(d.id, writes=True)
         return HTMLResponse(web.thread_page(d, text, status, s.rounds_cap, st.turns(d.id),
                                             requests=[g for g in writes if g.state == "pending"],
-                                            grants=[g for g in writes if g.state == "granted"]))
+                                            grants=[g for g in writes if g.state == "granted"], role=a.role))
 
     @mcp.custom_route("/d/{debate_id}/live", methods=["GET"])
     async def live(request: Request) -> Response:
         uid = who(request)
         if uid is None:
             return PlainTextResponse("signed out", status_code=401)
-        st = store.scoped(uid)
+        try:
+            st = team.debate_access(store, uid, request.path_params["debate_id"]).store
+        except team.NotFound:
+            return PlainTextResponse("not found", status_code=404)
         d, text, status = _thread(st, request.path_params["debate_id"])
         if d is None:
             return PlainTextResponse("not found", status_code=404)
@@ -505,74 +537,106 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         uid = who(request)
         if uid is None:
             return RedirectResponse("/login", status_code=303)
-        st = store.scoped(uid)
         debate_id, action = request.path_params["debate_id"], request.path_params["action"]
+        try:
+            a = team.debate_access(store, uid, debate_id)
+        except team.NotFound:
+            return not_found(uid, "There is no such debate.")
+        st = a.store
         try:
             if action == "comment":
                 form = await request.form()
-                debates.add_comment(st, debate_id, str(form.get("text", "")))
+                comment = team.add_comment(store, a, debate_id, str(form.get("text", "")))
+                team.notify_mention(store, s.public_url, st.get_debate(debate_id), comment)
+                runner.flush_outbox()
             elif action in ("approve", "decline"):
+                a.need("approve")
                 form = await request.form()
-                tasks.decide(st, debate_id, action == "approve", str(form.get("text", "")))
+                tasks.decide(st, debate_id, action == "approve", str(form.get("text", "")), by=uid)
             elif action == "extend":
+                a.need("control")
                 form = await request.form()
                 raw = str(form.get("rounds", "1"))
                 debates.extend(st, s, debate_id, int(raw) if raw.isdigit() else 1, str(form.get("text", "")))
             elif action in actions:
+                a.need("control")
                 actions[action](st, debate_id)
             else:
                 return PlainTextResponse("unknown action", status_code=404)
+        except team.TeamError as e:
+            return refused(uid, e, f"/d/{debate_id}")
         except (debates.DebateError, NotYours) as e:
-            return HTMLResponse(web.page("Can't do that", f"<p>{e}</p><p><a href='/d/{debate_id}'>Back</a></p>"),
-                                status_code=400)
+            return HTMLResponse(web.page("Can't do that", f"<p>{html.escape(str(e))}</p><p><a href='/d/{debate_id}'>Back</a></p>",
+                                         owner=team.is_owner(uid)), status_code=400)
         runner.write_transcript(debate_id)
         return RedirectResponse(f"/d/{debate_id}", status_code=303)
 
     # --- approvals of writes ------------------------------------------------------------------
 
-    def approvals_view(st: Store, new_key: str = "", error: str = "") -> HTMLResponse:
-        grants = list(reversed(st.grants(writes=True)))
-        titles = {}
-        for debate_id in {g.debate_id for g in grants if g.debate_id}:
-            d = st.get_debate(debate_id)
-            titles[debate_id] = d.title if d else debate_id
-        return HTMLResponse(web.approvals_page(grants, st.checks(limit=50), st.check_key_made(), titles, new_key,
-                                               error), status_code=400 if error else 200)
+    def approvals_view(uid: int, new_key: str = "", error: str = "") -> HTMLResponse:
+        if team.is_account(store, uid):
+            st = store.scoped(uid)
+            grants = list(reversed(st.grants(writes=True)))
+            titles = {}
+            for debate_id in {g.debate_id for g in grants if g.debate_id}:
+                d = st.get_debate(debate_id)
+                titles[debate_id] = d.title if d else debate_id
+            return HTMLResponse(web.approvals_page(grants, st.checks(limit=50), st.check_key_made(), titles, new_key,
+                                                   error), status_code=400 if error else 200)
+        # A teammate sees the approvals and checks of their clients' sessions only, and approves only where they are
+        # that client's Approver.
+        ds = team.visible_debates(store, uid)
+        mine = set(team.approver_clients(store, uid))
+        can = {d.id for d in ds if d.client_id in mine}
+        grants = sorted((g for d in ds for g in store.grants(d.id, writes=True)), key=lambda g: g.id, reverse=True)
+        checks = sorted((x for d in ds for x in store.checks(d.id)), key=lambda x: x.created_at, reverse=True)[:50]
+        return HTMLResponse(web.approvals_page(grants, checks, None, {d.id: d.title for d in ds}, error=error,
+                                               owner=False, can_approve=lambda g: g.debate_id in can),
+                            status_code=400 if error else 200)
 
     @mcp.custom_route("/approvals", methods=["GET"])
     async def approvals_page(request: Request) -> Response:
         uid = who(request)
         if uid is None:
             return to_login(request)
-        return approvals_view(store.scoped(uid))
+        return approvals_view(uid)
 
     @mcp.custom_route("/approvals/key", methods=["POST"])
     async def approvals_key(request: Request) -> Response:
         uid = who(request)
         if uid is None:
             return RedirectResponse("/login", status_code=303)
+        if team.is_teammate(store, uid):
+            return not_found(uid)
         st = store.scoped(uid)
-        return approvals_view(st, new_key=approvals.new_check_key(st))
+        return approvals_view(uid, new_key=approvals.new_check_key(st))
 
     @mcp.custom_route("/grants/{grant_id}/{action}", methods=["POST"])
     async def grant_action(request: Request) -> Response:
         uid = who(request)
         if uid is None:
             return RedirectResponse("/login", status_code=303)
-        st = store.scoped(uid)
         raw, action = request.path_params["grant_id"], request.path_params["action"]
         if not raw.isdigit() or action not in ("approve", "decline", "revoke"):
             return PlainTextResponse("unknown action", status_code=404)
+        try:
+            a = team.grant_access(store, uid, int(raw))
+        except team.NotFound:
+            return not_found(uid, "There is no such approval.")
         form = await request.form()
         back = safe_next(form.get("back")) or "/approvals"
+        st = a.store
         try:
+            a.need("approve")
             if action == "revoke":
-                approvals.revoke(st, int(raw))
+                approvals.revoke(st, int(raw), by=uid)
             else:
                 approvals.decide_write(st, int(raw), action == "approve", str(form.get("scope", "once")),
-                                       str(form.get("note", "")))
+                                       str(form.get("note", "")), by=uid)
+        except team.TeamError as e:
+            return refused(uid, e, back)
         except (approvals.ApprovalError, NotYours) as e:
-            return approvals_view(st, error=str(e))
+            return approvals_view(uid, error=str(e))
         g = st.grant(int(raw))
         if g is not None and g.debate_id:
             runner.write_transcript(g.debate_id)
@@ -645,8 +709,7 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         uid = who(request)
         if uid is None:
             return to_login(request)
-        st = store.scoped(uid)
-        return HTMLResponse(web.contexts_page(st.list_contexts()))
+        return HTMLResponse(web.contexts_page(team.visible_contexts(store, uid), owner=team.is_account(store, uid)))
 
     def _context_id(request: Request) -> int | None:
         raw = request.path_params["context_id"]
@@ -657,25 +720,242 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         uid = who(request)
         if uid is None:
             return to_login(request)
-        st = store.scoped(uid)
         cid = _context_id(request)
-        c = st.get_context(cid) if cid is not None else None
+        try:
+            a = team.context_access(store, uid, cid if cid is not None else -1)
+        except team.NotFound:
+            return not_found(uid, "There is no such saved context.")
+        c = a.store.get_context(cid)
         if c is None:
-            return HTMLResponse(web.page("Not found", "<p>There is no such saved context.</p>"), status_code=404)
-        return HTMLResponse(web.context_page(c))
+            return not_found(uid, "There is no such saved context.")
+        return HTMLResponse(web.context_page(c, owner=a.can("control")))
 
     @mcp.custom_route("/contexts/{context_id}/delete", methods=["POST"])
     async def context_delete(request: Request) -> Response:
         uid = who(request)
         if uid is None:
             return RedirectResponse("/login", status_code=303)
-        st = store.scoped(uid)
         cid = _context_id(request)
-        c = st.get_context(cid) if cid is not None else None
+        try:
+            a = team.context_access(store, uid, cid if cid is not None else -1)
+            a.need("control")
+        except team.NotFound:
+            return not_found(uid, "There is no such saved context.")
+        except team.TeamError as e:
+            return refused(uid, e, f"/contexts/{cid}")
+        st = a.store
+        c = st.get_context(cid)
         if c is not None:
             st.delete_context(cid)
             vault.sync_context(s, c, deleted=True)
         return RedirectResponse("/contexts", status_code=303)
+
+    # --- team rooms: the Team page (Owner only), settings, one-time links -----------------------------------
+
+    def email_sender():
+        return getattr(runner.notifier, "email", None)
+
+    async def send_email(to: str, subject: str, body: str, link: str) -> str:
+        """Send one email now. Returns "" when it went, or the problem in plain words (never the SMTP password)."""
+        sender = email_sender()
+        if sender is None:
+            return "This board has no email settings, so copy the link and send it yourself."
+        try:
+            await asyncio.to_thread(sender.send, to, subject, body, link)
+            return ""
+        except Exception as e:
+            print(f"Could not send an email: {e}", flush=True)
+            return f"The email didn't go out ({e}). Copy the link and send it yourself."
+
+    def team_view(uid: int, client_id: int, links=(), error: str = "", notice: str = "", code: int = 200):
+        cl = store.client(client_id)
+        if cl is None:
+            return not_found(uid)
+        return HTMLResponse(web.team_page(cl, store.memberships(client_id=client_id), store.open_invites(client_id),
+                                          links, error, notice, email_sender() is not None), status_code=code)
+
+    def team_home(uid: int, error: str = "", notice: str = "", code: int = 200):
+        counts = {}
+        for m in store.memberships():
+            counts[m["client_id"]] = counts.get(m["client_id"], 0) + 1
+        clients = [{**c, "people": counts.get(c["id"], 0)} for c in store.clients()]
+        return HTMLResponse(web.team_home(clients, store.user(uid) or {}, error, notice), status_code=code)
+
+    def owner_only(request: Request):
+        uid = who(request)
+        if uid is None:
+            return None, RedirectResponse("/login", status_code=303)
+        if not team.is_owner(uid):
+            return uid, not_found(uid)
+        return uid, None
+
+    def _int_param(request: Request, name: str) -> int | None:
+        raw = request.path_params.get(name, "")
+        return int(raw) if str(raw).isdigit() else None
+
+    @mcp.custom_route("/team", methods=["GET"])
+    async def team_index(request: Request) -> Response:
+        uid, stop = owner_only(request)
+        return stop or team_home(uid)
+
+    @mcp.custom_route("/team/clients", methods=["POST"])
+    async def team_add_client(request: Request) -> Response:
+        uid, stop = owner_only(request)
+        if stop:
+            return stop
+        form = await request.form()
+        try:
+            cid = team.add_client(store, uid, str(form.get("name", "")))
+        except team.TeamError as e:
+            return team_home(uid, error=str(e), code=400)
+        return RedirectResponse(f"/team/{cid}", status_code=303)
+
+    @mcp.custom_route("/team/{client_id}", methods=["GET"])
+    async def team_client(request: Request) -> Response:
+        uid, stop = owner_only(request)
+        cid = _int_param(request, "client_id")
+        return stop or (team_view(uid, cid) if cid is not None else not_found(uid))
+
+    @mcp.custom_route("/team/{client_id}/invite", methods=["POST"])
+    async def team_invite(request: Request) -> Response:
+        uid, stop = owner_only(request)
+        if stop:
+            return stop
+        cid = _int_param(request, "client_id")
+        cl = store.client(cid)
+        if cl is None:
+            return not_found(uid)
+        form = await request.form()
+        name, email = str(form.get("name", "")), str(form.get("email", ""))
+        try:
+            token = team.invite(store, uid, cid, email, name, str(form.get("role", "")))
+        except team.TeamError as e:
+            return team_view(uid, cid, error=str(e), code=400)
+        url = f"{s.public_url}/join/{token}"
+        person = " ".join(name.split())
+        problem = await send_email(email.strip(), f"You're invited to {cl['name']} on Ringkeeper Board",
+                                   f"Hello {person}, you're invited to {cl['name']} on Ringkeeper Board. This link "
+                                   "works once, for 7 days:", url)
+        note = problem or f"Invite emailed to {email.strip()}."
+        return team_view(uid, cid, links=[(f"Invite link for {person}", url, "Works once, for 7 days. " + note)],
+                         notice="" if problem else note)
+
+    @mcp.custom_route("/team/{client_id}/people/{user_id}", methods=["POST"])
+    async def team_person(request: Request) -> Response:
+        uid, stop = owner_only(request)
+        if stop:
+            return stop
+        cid, pid = _int_param(request, "client_id"), _int_param(request, "user_id")
+        if cid is None or pid is None or store.client(cid) is None:
+            return not_found(uid)
+        form = await request.form()
+        do = str(form.get("do", ""))
+        try:
+            if do == "role":
+                team.set_role(store, uid, cid, pid, str(form.get("role", "")))
+                return team_view(uid, cid, notice="Role changed.")
+            if do == "remove":
+                n = team.remove(store, uid, cid, pid)
+                for d in store.debates_for_clients([cid]):
+                    runner.safe_transcript(d.id)
+                return team_view(uid, cid, notice="Removed and signed out." + (
+                    f" {n} approval(s) they gave were revoked." if n else ""))
+            if do == "signin":
+                token, u = team.sign_in_for(store, uid, cid, pid)
+                url = f"{s.public_url}/signin/{token}"
+                problem = await send_email(u["email"], "Your sign-in link for Ringkeeper Board",
+                                           f"Hello {u['name']}, here is your sign-in link for Ringkeeper Board. It "
+                                           "works once, for 15 minutes:", url)
+                return team_view(uid, cid, links=[(f"Sign-in link for {u['name'] or u['email']}", url,
+                                                   "Works once, for 15 minutes. " + (problem or "Also emailed."))])
+        except team.NotFound:
+            return not_found(uid)
+        except team.TeamError as e:
+            return team_view(uid, cid, error=str(e), code=400)
+        return PlainTextResponse("unknown action", status_code=404)
+
+    @mcp.custom_route("/team/{client_id}/rename", methods=["POST"])
+    async def team_rename(request: Request) -> Response:
+        uid, stop = owner_only(request)
+        if stop:
+            return stop
+        cid = _int_param(request, "client_id")
+        if cid is None or store.client(cid) is None:
+            return not_found(uid)
+        form = await request.form()
+        try:
+            team.rename_client(store, uid, cid, str(form.get("name", "")))
+        except team.TeamError as e:
+            return team_view(uid, cid, error=str(e), code=400)
+        return RedirectResponse(f"/team/{cid}", status_code=303)
+
+    @mcp.custom_route("/me", methods=["GET", "POST"])
+    async def my_settings(request: Request) -> Response:
+        uid = who(request)
+        if uid is None:
+            return to_login(request)
+        owner = team.is_owner(uid)
+        if request.method == "GET":
+            return HTMLResponse(web.settings_page(store.user(uid) or {}, owner))
+        form = await request.form()
+        change = {}
+        if form.get("notify") in team.NOTIFY_CHOICES:
+            change["notify"] = str(form.get("notify"))
+        if owner and "name" in form:  # the Owner's own name and email, from the Team page
+            change["name"] = " ".join(str(form.get("name", "")).split())[:80]
+            raw = str(form.get("email", "")).strip()
+            try:
+                email = team.check_email(raw) if raw else None
+            except team.TeamError as e:
+                return team_home(uid, error=str(e), code=400)
+            other_user = store.user_by_email(email) if email else None
+            if other_user and other_user["id"] != uid:
+                return team_home(uid, error="A teammate already uses that email.", code=400)
+            change["email"] = email
+        store.update_user(uid, **change)
+        if owner and "name" in form:
+            return team_home(uid, notice="Saved.")
+        return HTMLResponse(web.settings_page(store.user(uid) or {}, owner, notice="Saved."))
+
+    def link_route(kind: str, path: str):
+        async def handle(request: Request) -> Response:
+            token = request.path_params["token"]
+            info = team.link_info(store, token)
+            if info is None or info["kind"] != kind:
+                return HTMLResponse(web.link_page({}, "", "This link isn't valid. Ask the Owner for a new one."),
+                                    status_code=404)
+            if request.method == "GET":
+                if info["used"] or info["expired"]:
+                    why = "This link was already used." if info["used"] else "This link has expired."
+                    return HTMLResponse(web.link_page(info, "", f"{why} Ask the Owner for a new one, or get a "
+                                                                "sign-in link on the sign-in page."), status_code=410)
+                return HTMLResponse(web.link_page(info, f"/{path}/{token}"))
+            try:
+                person = team.use_link(store, token, kind)
+            except team.TeamError as e:
+                return HTMLResponse(web.link_page(info, "", str(e)), status_code=410)
+            return with_session(RedirectResponse("/", status_code=303), person)
+        mcp.custom_route(f"/{path}/{{token}}", methods=["GET", "POST"])(handle)
+
+    link_route("invite", "join")
+    link_route("sign_in", "signin")
+
+    @mcp.custom_route("/login/link", methods=["POST"])
+    async def login_link(request: Request) -> Response:
+        form = await request.form()
+        found = team.sign_in_link(store, str(form.get("email", ""))) if email_sender() is not None else None
+        if email_sender() is None:
+            msg = "This board can't send email. Ask the Owner for a sign-in link."
+        else:
+            msg = "If that email is on a client's team, a sign-in link is on its way. It works once, for 15 minutes."
+            if found is not None:
+                token, u = found
+                await send_email(u["email"], "Your sign-in link for Ringkeeper Board",
+                                 f"Hello {u['name']}, here is your sign-in link for Ringkeeper Board. It works once, "
+                                 "for 15 minutes:", f"{s.public_url}/signin/{token}")
+        return HTMLResponse(web.page("Sign in", f'<div class="card" style="max-width:30rem;margin:3rem auto">'
+                                                f'<p>{html.escape(msg)}</p><p><a href="/login">Back</a></p></div>',
+                                     signed_in=False))
 
     static = Path(__file__).parent / "static"
     images = {"/favicon.ico": ("favicon.ico", "image/x-icon"),
@@ -703,7 +983,7 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         return PlainTextResponse("ok")
 
 
-NEXT_PAGE = re.compile(r"/(?:d/d[0-9a-f]{8}|contexts(?:/\d+)?|approvals)?")
+NEXT_PAGE = re.compile(r"/(?:d/d[0-9a-f]{8}|contexts(?:/\d+)?|approvals|team(?:/\d+)?|me)?")
 
 
 def safe_next(raw: object) -> str | None:

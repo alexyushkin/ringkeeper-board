@@ -337,11 +337,13 @@ def _app_key(app: str | None) -> str | None:
     return APP_NAMES.get((app or "").strip().lower()) if app else None
 
 
-def save_context(store: Store, s: Settings, *, caller_app: str | None, **fields) -> str:
+def save_context(store: Store, s: Settings, *, caller_app: str | None, client: str | None = None, **fields) -> str:
     try:
         ctx = contexts.build(app=caller_app, **fields)
     except contexts.ContextError as e:
         raise debates.DebateError(str(e)) from e
+    if client and client.strip():
+        ctx.client_id = store.client_for_name(client)
     ctx, replaced = store.save_context(ctx)
     vault.sync_context(s, ctx)
     verb = "Updated" if replaced else "Saved"

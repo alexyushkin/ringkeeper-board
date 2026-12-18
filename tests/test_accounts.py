@@ -185,5 +185,5 @@ def test_over_the_real_app_each_account_sees_only_its_own(board, env):  # noqa: 
     web = httpx2.Client(base_url=base, cookies={"board_session": cookie}, follow_redirects=False)
     assert "Pat plan" in web.get("/").text and "Owner pricing" not in web.get("/").text
     assert web.get(f"/d/{mine.id}").status_code == 404
-    assert web.post(f"/d/{mine.id}/stop").status_code == 400
+    assert web.post(f"/d/{mine.id}/stop").status_code == 404  # the same "not found" as a debate that doesn't exist
     assert store.get_debate(mine.id).status != "done"

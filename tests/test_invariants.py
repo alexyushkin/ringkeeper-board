@@ -7,7 +7,11 @@ After every scenario, on top of its own checks:
 - no status change ever went straight from paused, waiting or stopped to done (or out of stopped);
 - no write was allowed without a grant that was live at the check and matches its client id, connection id,
   environment and action (and, once-only, the arguments); a once-only grant allowed one write; a connection only
-  wrote in the environment the board had accepted for it; every block quotes each approval and revocation.
+  wrote in the environment the board had accepted for it; every block quotes each approval and revocation;
+- team rooms: every grant was made by the Owner or by an Approver of the session's client, never by a comment; no
+  email quotes a comment or a turn.
+
+Team-room steps drive the real web routes in-process (an ASGI request, no network), as the Owner or a teammate.
 """
 
 from __future__ import annotations
@@ -21,16 +25,18 @@ import sys
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlencode
 
 import pytest
 
-from board import approvals, debates, live, tasks, tools, transitions
+from board import approvals, debates, live, tasks, team, tools, transitions
 from board.agents import ClaudeAgent, CodexAgent
 from board.config import Settings
-from board.grants import env_mismatch, stamp
+from board.grants import approved_line, env_mismatch, revoked_line
 from board.notify import LogNotifier
 from board.runner import Runner
-from board.store import DELIVERY_NOTIFY, Store
+from board.auth import Sessions
+from board.store import DELIVERY_NOTIFY, OWNER_ID, Store
 from conftest import FAKE, GOOD_BRIEF, Clock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -92,13 +98,17 @@ class Board:
         self.script_file.write_text(json.dumps({"claude": [], "codex": []}))
         self.settings = Settings(data_dir=tmp / "data", turn_interval=0, turn_timeout=30,
                                  claude_bin=[sys.executable, str(FAKE), "claude"],
-                                 codex_bin=[sys.executable, str(FAKE), "codex"], public_url="https://board.example")
+                                 codex_bin=[sys.executable, str(FAKE), "codex"], public_url="https://board.example",
+                                 password="board-test-password")
         self.sent: list[tuple[str, str]] = []  # every notification that went out, across restarts
         self.status_changes: list[tuple[str, str, str]] = []
         self.seats: dict[str, dict] = {}
         self.debates: dict[str, str] = {}  # opening seat label -> debate id
         self.down = False
         self.transcript_failures = 0
+        self.emails: list[tuple[str, str, str]] = []  # (to, subject, body) of every team email that went out
+        self.cookies: dict[str, str] = {}  # web sessions: "owner", or a teammate's label
+        self.links: dict[str, str] = {}  # each person's latest invite link
         self.start()
 
     def start(self) -> None:
@@ -106,7 +116,13 @@ class Board:
         notifier = LogNotifier(self.settings.data_dir / "notifications.log", echo=False)
         board = self
 
+        class FakeEmail:
+            def send(self, to, subject, body, link=None):
+                board.emails.append((to, subject, body))
+
         class Recording:
+            email = FakeEmail()
+
             def send(self, subject, body, link=None, urgent=False):
                 if board.down:
                     raise ConnectionError("the phone service is down")
@@ -136,6 +152,101 @@ class Board:
 
         self.store.transition = transition
         self.runner.on_start()  # what the board does when it starts
+        from board.server import build_app
+
+        self.app = build_app(self.store, self.settings, self.runner)
+        self.cookies["owner"] = Sessions(self.settings.data_dir / "session.key").make(OWNER_ID)
+
+    # --- the web page, in-process -----------------------------------------------------------------
+
+    def path(self, raw: str) -> str:
+        """Fill in {A} (a debate), {pending:A} and {grant:A} (its newest waiting or granted write; {pending:} for
+        one outside any debate), {client:Name}, {user:label} and {context:Name}."""
+        def one(m):
+            kind, _, arg = m.group(1).partition(":") if ":" in m.group(1) else ("", "", m.group(1))
+            if not kind:
+                return self.debates[arg]
+            if kind in ("pending", "grant"):
+                debate_id = self.debates.get(arg, "")
+                want = "pending" if kind == "pending" else "granted"
+                gs = [g for g in self.store.grants(writes=True) if g.debate_id == debate_id and g.state == want]
+                assert gs, f"no {want} write for {arg!r}"
+                return str(gs[-1].id)
+            if kind == "client":
+                return str(self.store.client_for_name(arg))
+            if kind == "user":
+                return str(self.store.user_by_email(f"{arg}@example.com")["id"])
+            if kind == "context":
+                return str(next(c.id for c in self.store.scoped(OWNER_ID).list_contexts() if c.name == arg))
+            raise AssertionError(raw)
+        return re.sub(r"\{([^}]*)\}", one, raw)
+
+    def web(self, who: str, method: str, path: str, form: dict | None = None) -> tuple[int, str, dict]:
+        """One request to the board's web routes, as `who` (their session cookie), without a network."""
+        body = urlencode(form or {}).encode()
+        headers = [(b"host", b"board.example"), (b"content-type", b"application/x-www-form-urlencoded"),
+                   (b"content-length", str(len(body)).encode())]
+        if who in self.cookies:
+            headers.append((b"cookie", f"board_session={self.cookies[who]}".encode()))
+        scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method,
+                 "scheme": "https", "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "",
+                 "headers": headers, "client": ("127.0.0.1", 1), "server": ("board.example", 443)}
+        out = {"status": 0, "headers": [], "body": b""}
+        sent = {"done": False}
+
+        async def receive():
+            if sent["done"]:
+                return {"type": "http.disconnect"}
+            sent["done"] = True
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        async def send(msg):
+            if msg["type"] == "http.response.start":
+                out["status"], out["headers"] = msg["status"], msg.get("headers", [])
+            elif msg["type"] == "http.response.body":
+                out["body"] += msg.get("body", b"")
+
+        asyncio.run(self.app(scope, receive, send))
+        hdrs = {}
+        for k, v in out["headers"]:
+            hdrs.setdefault(k.decode().lower(), []).append(v.decode())
+        for cookie in hdrs.get("set-cookie", []):
+            m = re.match(r"board_session=([^;]*)", cookie)
+            if m and m.group(1):
+                self.cookies[who] = m.group(1)
+        return out["status"], out["body"].decode("utf-8", "replace"), hdrs
+
+    def web_step(self, step: dict) -> str:
+        who = step.get("web") or step.get("comment") or step.get("accept")
+        if "comment" in step:
+            method, path, form = "POST", f"/d/{{{step['debate']}}}/comment", {"text": TEXTS.get(step["text"], step["text"])}
+        elif "accept" in step:
+            method, path, form = "POST", f"/join/{self.links[who]}", {}
+        else:
+            method, path, form = step.get("method", "GET"), step["path"], step.get("form")
+        status, body, _ = self.web(who, method, self.path(path), form)
+        if "expect_status" in step:
+            assert status == step["expect_status"], (step, status, body[:600])
+        elif status >= 400:
+            raise AssertionError(f"{step} answered {status}: {body[:600]}")
+        for words in step.get("expect_text", []):
+            assert words in body, (step, words, body[:2000])
+        for words in step.get("expect_no_text", []):
+            assert words not in body, (step, words)
+        return body
+
+    def invite(self, step: dict) -> str:
+        label = step["invite"]
+        cid = self.store.client_for_name(step["client"])
+        status, body, _ = self.web("owner", "POST", f"/team/{cid}/invite",
+                                   {"name": step.get("name", label.title()), "email": f"{label}@example.com",
+                                    "role": step["role"]})
+        assert status == 200, (status, body[:600])
+        self.links[label] = re.search(r"/join/([A-Za-z0-9_-]+)", body).group(1)
+        if step.get("accept", True):
+            status, body, _ = self.web(label, "POST", f"/join/{self.links[label]}")
+            assert status == 303, (status, body[:600])
+        return body
 
     # --- one step of a scenario -----------------------------------------------------------------
 
@@ -179,6 +290,18 @@ class Board:
 
     def act(self, step: dict) -> str | None:
         s, store = self.settings, self.store
+        if "invite" in step:
+            return self.invite(step)
+        if "web" in step or "comment" in step or "accept" in step:
+            return self.web_step(step)
+        if "comments_burst" in step:
+            for i in range(step["comments_burst"]):
+                self.clock.t += 1
+                self.web_step({"comment": step["by"], "debate": step["debate"], "text": f"{step['text']} {i + 1}"})
+            return None
+        if "interval_minutes" in step:
+            s.turn_interval = step["interval_minutes"] * 60
+            return None
         if "cli" in step:
             self.script_file.write_text(json.dumps({"claude": step["cli"].get("claude", []),
                                                     "codex": step["cli"].get("codex", [])}))
@@ -208,8 +331,8 @@ class Board:
                 return live.post_turn(store, s, self.runner, seat["app"], debate_id, TEXTS[step["text"]],
                                       handle=seat["handle"])
             if "wait" in step:
-                return asyncio.run(live.wait_for_turn(store, s, seat["app"], debate_id, wait=0, poll=0.01,
-                                                      handle=seat["handle"]))
+                return asyncio.run(live.wait_for_turn(store, s, seat["app"], debate_id, wait=step.get("wait_seconds", 0),
+                                                      poll=0.01, handle=seat["handle"]))
             return tools.get_conclusion(store, s, debate_id, seat["handle"])
         if "extend" in step:
             return tools.extend_debate(store, s, self.debates[step["extend"]], step.get("rounds", 1), step.get("note", ""))
@@ -258,7 +381,7 @@ class Board:
             return None
         if "save_context" in step:
             return tools.save_context(store, s, caller_app=self.seats[step["save_context"]]["app"], name=step["name"],
-                                      summary=TEXTS[step["text"]])
+                                      summary=TEXTS[step["text"]], client=step.get("client"))
         if "relay_write" in step:
             from mcp import Client
 
@@ -358,6 +481,30 @@ class Board:
             assert sum(x.allowed for x in self.store.checks(debate_id)) == want["writes_ran"], want
         for result, n in want.get("results", {}).items():
             assert sum(x.result == result for x in self.store.checks(debate_id)) == n, (want, result)
+        comments = self.store.comments(debate_id)
+        if "comments" in want:
+            assert len([c for c in comments if c.author_id is not None]) == want["comments"], (want, comments)
+        if "unanswered" in want:
+            assert sum(c.author_id is not None and c.answered_turn is None for c in comments) == want["unanswered"], \
+                (want, comments)
+        if "last_comment" in want:
+            c, lw = [c for c in comments if c.author_id is not None][-1], want["last_comment"]
+            by = {t.id: t.author for t in turns}
+            if "to" in lw:
+                assert c.addressed_to == lw["to"], (lw, c)
+            if "answered_by" in lw:
+                assert by.get(c.answered_turn) == lw["answered_by"], (lw, c, by)
+            if "read_by" in lw:
+                assert sorted(k for k, v in c.read_by.items() if v is not None) == sorted(lw["read_by"]), (lw, c)
+        for author, n in want.get("replies_from", {}).items():
+            got = sum(t.author == author and "Replies to comments" in t.sections for t in turns)
+            assert got == n, (want, author, [(t.author, list(t.sections)) for t in turns])
+        for author, words in want.get("turn_text", {}).items():
+            assert any(t.author == author and words in t.content for t in turns), (want, author)
+        for label, n in want.get("emails", {}).items():
+            got = sum(to == f"{label}@example.com" and not subject.startswith("You're invited")
+                      for to, subject, _ in self.emails)  # invites don't count: every person got one
+            assert got == n, (want, label, self.emails)
         if "relay_refused" in want or "relay_forwarded" in want:
             calls = self.store.tool_calls(debate_id)
             assert sum(not x.allowed for x in calls) == want.get("relay_refused", 0), (want, calls)
@@ -391,8 +538,27 @@ class Board:
             assert len(done) <= max(1, len([x for x in rows if x["target"] == DELIVERY_NOTIFY])), \
                 f"{debate_id}: the done notification went out more than once"
         check_grants(self.store.grants(), self.store.checks(limit=100_000))
+        self.team_invariants()
         bad = [(i, a, b) for i, a, b in self.status_changes if (a, b) in NEVER]
         assert not bad, f"forbidden status changes: {bad}"
+
+
+    def team_invariants(self) -> None:
+        """Every decision on a grant was made by the Owner or by an Approver of that session's client at the time; a
+        comment never made, changed or revoked one. No email quotes a comment or a turn."""
+        for g in self.store.grants():
+            if g.state == "pending" or g.granted_by_user in (None, OWNER_ID):
+                continue
+            found = self.store.debate_owner(g.debate_id) if g.debate_id else None
+            assert found is not None, f"a teammate decided approval {g.id}, which has no session"
+            rows = [m for m in self.store.memberships(client_id=found[1], active=False)
+                    if m["user_id"] == g.granted_by_user and m["role"] == "Approver"]
+            assert rows, f"approval {g.id} was decided by someone who isn't the client's Approver"
+        said = [c.text for d in self.debates.values() for c in self.store.comments(d) if c.author_id is not None]
+        said += [t.content for d in self.debates.values() for t in self.store.turns(d)]
+        for to, subject, body in self.emails:
+            for words in said:
+                assert words[:20] not in body and words[:20] not in subject, (to, subject, body)
 
 
 def check_grants(grants, checks) -> None:
@@ -432,9 +598,9 @@ def check_grants(grants, checks) -> None:
             for g in grants:
                 if (g.state == "granted" and g.client_id == x.client_id and g.action == x.action
                         and (g.granted_at or float("inf")) < x.created_at):
-                    assert f"Approved {stamp(g.granted_at)}" in x.message, (x, g)
+                    assert approved_line(g) in x.message, (x, g)
                     if g.revoked_at is not None and g.revoked_at < x.created_at:
-                        assert f"Revoked {stamp(g.revoked_at)}" in x.message, (x, g)
+                        assert revoked_line(g) in x.message, (x, g)
     for gid, n in uses.items():
         assert n == 1, f"once-only approval {gid} let {n} writes run"
 

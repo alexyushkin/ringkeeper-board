@@ -50,6 +50,9 @@ class Grant:
     used_at: float | None = None
     args_hash: str = ""  # SHA-256 of the call's arguments from the request: a once-only grant matches only these
     env_from: str = ""  # set when the request was blocked because the connection's environment changed
+    granted_by_user: int | None = None  # the person who pressed Approve or Decline: the Owner or the client's Approver
+    revoked_by_user: int | None = None
+    revoke_reason: str = ""  # e.g. "Dana was removed from Harbor Bakery"
 
 
 @dataclass
@@ -133,6 +136,27 @@ def stamp(ts: float) -> str:
     return f"{d:%b} {d.day} {d:%H:%M} UTC"
 
 
+def stamp_on(ts: float) -> str:
+    """"Dec 12 at 14:05 UTC", for "Approved by Dana on Dec 12 at 14:05 UTC"."""
+    d = datetime.fromtimestamp(ts, tz=timezone.utc)
+    return f"{d:%b} {d.day} at {d:%H:%M} UTC"
+
+
+def person(name: str) -> str:
+    """Who pressed the button, as a message names them. Rows from before team rooms say "you on the board page"."""
+    name = " ".join((name or "").split())
+    return "the Owner" if not name or name.lower().startswith("you on the board page") else name
+
+
+def approved_line(g: Grant) -> str:
+    return f"Approved by {person(g.granted_by)} on {stamp_on(g.granted_at if g.granted_at is not None else g.requested_at)}"
+
+
+def revoked_line(g: Grant) -> str:
+    return (f"Revoked by {person(g.revoked_by)} on {stamp_on(g.revoked_at or 0)}"
+            + (f": {g.revoke_reason}" if g.revoke_reason else ""))
+
+
 def _short(s: str, n: int = 200) -> str:
     one = " ".join((s or "").split())
     return one if len(one) <= n else one[: n - 1] + "…"
@@ -143,12 +167,11 @@ def history(g: Grant, now: float) -> str:
     to it since."""
     where = f"{g.environment} only, on {g.connection_name or g.connection}" + (", once" if g.scope == "once" else "")
     said = _short(g.note or g.request_text)
-    line = f"Approved {stamp(g.granted_at if g.granted_at is not None else g.requested_at)} for {where}" \
-           + (f": '{said}'" if said else "") + "."
+    line = f"{approved_line(g)} for {where}" + (f": '{said}'" if said else "") + "."
     if g.used_at is not None and g.used_at <= now:
-        line += f" Used {stamp(g.used_at)}."
+        line += f" Used {stamp_on(g.used_at)}."
     if g.revoked_at is not None and g.revoked_at <= now:
-        line += f" Revoked {stamp(g.revoked_at)}."
+        line += f" {revoked_line(g)}."
     return line
 
 
@@ -184,7 +207,7 @@ def block_message(grants: list[Grant], client_id: str, client: str, connection: 
     elif any(live(g) and g.scope == "once" for g in here):
         reason = f"the one-time approval for {env} was for other details: only the exact call that was approved can run"
     elif here[0].revoked_at is not None:  # the newest approval says why: revoked, or (one-time) already used
-        reason = f"the approval for {env} was revoked"
+        reason = f"the approval for {env} was revoked" + (f" ({here[0].revoke_reason})" if here[0].revoke_reason else "")
     else:
         reason = f"the one-time approval for {env} was already used"
     lines = [history(g, now) for g in related[:5]]
@@ -195,5 +218,5 @@ def block_message(grants: list[Grant], client_id: str, client: str, connection: 
 
 
 def allow_message(g: Grant, env: str, check_id: str) -> str:
-    return (f"Allowed: {g.action} on {g.connection_name or g.connection} ({env}) for {g.client}, approved "
-            f"{stamp(g.granted_at or 0)} ({scope_label(g.scope)}). Check {check_id}.")
+    return (f"Allowed: {g.action} on {g.connection_name or g.connection} ({env}) for {g.client}, approved by "
+            f"{person(g.granted_by)} on {stamp_on(g.granted_at or 0)} ({scope_label(g.scope)}). Check {check_id}.")

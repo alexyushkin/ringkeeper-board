@@ -67,8 +67,16 @@ def render(debate: Debate, turns: list[Turn], comments: list[Comment], calls: li
                 body.append(f"- {u.get('tool')}: {u.get('input', '')}")
             body.append("\n</details>")
         events.append((t.finished_at, "\n".join(body) + "\n"))
-    for c in comments:
-        events.append((c.created_at, f"> **Note from you** ({_when(c.created_at)}): {c.text}\n"))
+    from board.team import comment_label, comment_status
+
+    by_id = {t.id: t for t in turns}
+    for c in comments:  # escaped: a teammate wrote it
+        if c.author_id is None:
+            head = f"Note from the board ({_when(c.created_at)})"
+        else:
+            head = f"{comment_label(c)} · {comment_status(c, by_id)}"
+        text = html.escape(" ".join(c.text.split()))
+        events.append((c.created_at, f"> **{html.escape(head)}**: {text}\n"))
     for x in checks:  # every write check, allowed or blocked, with the grant it used (escaped: it quotes chats)
         head = (f"{'Write allowed' if x.allowed else 'Write blocked'}: {x.action} on {x.connection} ({x.environment})"
                 + (f", approval #{x.grant_id}" if x.grant_id is not None else ""))

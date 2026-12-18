@@ -73,9 +73,10 @@ class NtfyNotifier:
 class Notifiers:
     """Send to every notifier; one failing never stops the others or the debate."""
 
-    def __init__(self, *notifiers, log: LogNotifier | None = None):
+    def __init__(self, *notifiers, log: LogNotifier | None = None, email: EmailSender | None = None):
         self.notifiers = [n for n in notifiers if n is not None]
         self.log = log
+        self.email = email  # team rooms' email to one person; None when the board has no SMTP settings
 
     @property
     def sent(self) -> list[tuple[str, str]]:
@@ -109,6 +110,49 @@ class Notifiers:
         return sent, problems
 
 
+class EmailSender:
+    """Email to one person through any SMTP server. Messages hold only the board's own words and a link: never a
+    comment, a turn or anything else from a session. The SMTP password is never logged or put in an error."""
+
+    def __init__(self, host: str, port: int = 587, user: str | None = None, password: str | None = None,
+                 sender: str | None = None, security: str = "starttls", timeout: float = 20):
+        self.host, self.port, self.user, self.password = host, port, user, password
+        self.sender = sender or user or "ringkeeper-board@localhost"
+        self.security, self.timeout = security, timeout
+
+    def send(self, to: str, subject: str, body: str, link: str | None = None) -> None:
+        import smtplib
+        import ssl
+        from email.message import EmailMessage
+
+        msg = EmailMessage()
+        msg["From"], msg["To"], msg["Subject"] = self.sender, to, subject[:200]
+        msg.set_content(f"{body}\n\n{link}\n" if link else f"{body}\n")
+        try:
+            if self.security == "ssl":
+                server = smtplib.SMTP_SSL(self.host, self.port, timeout=self.timeout, context=ssl.create_default_context())
+            else:
+                server = smtplib.SMTP(self.host, self.port, timeout=self.timeout)
+            with server:
+                if self.security == "starttls":
+                    server.starttls(context=ssl.create_default_context())
+                if self.user and self.password:
+                    server.login(self.user, self.password)
+                server.send_message(msg)
+        except smtplib.SMTPAuthenticationError:
+            raise RuntimeError(f"The email server {self.host} refused the sign-in. Check BOARD_SMTP_USER and "
+                               "BOARD_SMTP_PASSWORD.") from None
+        except (OSError, smtplib.SMTPException) as e:
+            raise RuntimeError(f"Could not send email through {self.host}:{self.port} ({type(e).__name__}). Check "
+                               "the BOARD_SMTP_ settings.") from None
+
+
+def build_email(s: Settings) -> EmailSender | None:
+    if not s.smtp_host:
+        return None
+    return EmailSender(s.smtp_host, s.smtp_port, s.smtp_user, s.smtp_password, s.smtp_from, s.smtp_security)
+
+
 def notifier_name(n) -> str:
     return getattr(n, "name", None) or type(n).__name__
 
@@ -116,4 +160,4 @@ def notifier_name(n) -> str:
 def build(s: Settings, echo: bool = True) -> Notifiers:
     log = LogNotifier(s.data_dir / "notifications.log", echo=echo)
     push = NtfyNotifier(s.ntfy_server, s.ntfy_topic, s.ntfy_token) if s.ntfy_topic else None
-    return Notifiers(log, push, log=log)
+    return Notifiers(log, push, log=log, email=build_email(s))

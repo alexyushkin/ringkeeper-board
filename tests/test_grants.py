@@ -6,7 +6,7 @@ import sqlite3
 from pathlib import Path
 
 from board import approvals, debates, live, tasks
-from board.grants import Grant, block_message, env_mismatch, env_of, matching, stamp
+from board.grants import Grant, block_message, env_mismatch, env_of, matching, stamp_on
 from board.store import Store
 from conftest import GOOD_BRIEF
 
@@ -32,12 +32,16 @@ def test_the_page_turns_approve_off_when_the_words_name_another_environment():
 
 
 def test_a_block_quotes_the_approval_and_the_revocation():
-    g = grant(revoked_at=1_800_090_000)
+    g = grant(revoked_at=1_800_090_000, granted_by="Dana", revoked_by="Alexey",
+              revoke_reason="Dana was removed from Harbor Bakery")
     msg = block_message([g], "client-7f3a9c", "Harbor Bakery", "orders-prod", "Orders (production)", "production",
                         "update_records", 1_800_100_000, "https://board.example/d/d1")
     assert msg.startswith("Blocked: production isn't covered.")
-    assert f"Approved {stamp(g.granted_at)} for staging only, on Orders (staging): 'yes, but only in staging'." in msg
-    assert f"Revoked {stamp(g.revoked_at)}." in msg and "doesn't count" in msg
+    assert (f"Approved by Dana on {stamp_on(g.granted_at)} for staging only, on Orders (staging): 'yes, but only in "
+            "staging'.") in msg
+    assert f"Revoked by Alexey on {stamp_on(g.revoked_at)}: Dana was removed from Harbor Bakery." in msg
+    assert "doesn't count" in msg
+    assert stamp_on(1_800_000_000) == "Jan 15 at 08:00 UTC"
 
 
 def test_grants_match_ids_never_names_and_a_once_only_grant_matches_its_arguments():

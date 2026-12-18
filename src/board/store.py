@@ -21,7 +21,7 @@ from board.transitions import TransitionRefused
 if TYPE_CHECKING:
     from board.sleep import Sleep
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 # Every row belongs to one user. A self-hosted board has a single user, the owner, with id 1; rows from
 # before accounts existed belong to the owner too.
@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS saved_contexts (
     documents_json TEXT NOT NULL DEFAULT '[]',
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
+    client_id INTEGER,
     UNIQUE (user_id, app, key)
 );
 """
@@ -58,7 +59,40 @@ CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY,
     email TEXT UNIQUE,
     name TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    last_seen_at REAL,
+    signed_out_at REAL,
+    notify TEXT NOT NULL DEFAULT 'all'
+);
+CREATE TABLE IF NOT EXISTS clients (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    key TEXT NOT NULL UNIQUE,
+    connect_id TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memberships (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    client_id INTEGER NOT NULL REFERENCES clients(id),
+    role TEXT NOT NULL,
+    invited_by INTEGER,
+    invited_at REAL NOT NULL,
+    removed_at REAL,
+    removed_by INTEGER
+);
+CREATE INDEX IF NOT EXISTS memberships_user ON memberships (user_id, client_id);
+CREATE TABLE IF NOT EXISTS invites (
+    id INTEGER PRIMARY KEY,
+    token_hash TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    email TEXT NOT NULL,
+    client_id INTEGER,
+    role TEXT NOT NULL DEFAULT '',
+    invited_by INTEGER,
+    created_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    used_at REAL
 );
 CREATE TABLE IF NOT EXISTS debates (
     id TEXT PRIMARY KEY,
@@ -79,7 +113,8 @@ CREATE TABLE IF NOT EXISTS debates (
     lease_until REAL NOT NULL DEFAULT 0,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
-    user_id INTEGER NOT NULL DEFAULT 1
+    user_id INTEGER NOT NULL DEFAULT 1,
+    client_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS debates_due ON debates (status, next_run_at);
 CREATE TABLE IF NOT EXISTS documents (
@@ -124,7 +159,16 @@ CREATE TABLE IF NOT EXISTS comments (
     debate_id TEXT NOT NULL REFERENCES debates(id) ON DELETE CASCADE,
     text TEXT NOT NULL,
     created_at REAL NOT NULL,
-    used_in_turn INTEGER
+    used_in_turn INTEGER,
+    author_id INTEGER,
+    author_role TEXT NOT NULL DEFAULT '',
+    addressed_to TEXT NOT NULL DEFAULT 'both',
+    mentions_json TEXT NOT NULL DEFAULT '[]',
+    read_by_claude_turn INTEGER,
+    read_by_gpt_turn INTEGER,
+    answered_turn INTEGER,
+    shown_claude_at REAL,
+    shown_gpt_at REAL
 );
 CREATE TABLE IF NOT EXISTS tool_calls (
     id INTEGER PRIMARY KEY,
@@ -167,7 +211,10 @@ CREATE TABLE IF NOT EXISTS outbox (
     next_try_at REAL NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
     last_error TEXT NOT NULL DEFAULT '',
-    sent_at REAL
+    sent_at REAL,
+    sent_to TEXT NOT NULL DEFAULT '',
+    to_user INTEGER,
+    channel TEXT NOT NULL DEFAULT 'phone'
 );
 CREATE INDEX IF NOT EXISTS outbox_due ON outbox (sent_at, next_try_at);
 CREATE TABLE IF NOT EXISTS grants (
@@ -193,7 +240,10 @@ CREATE TABLE IF NOT EXISTS grants (
     revoked_by TEXT NOT NULL DEFAULT '',
     used_at REAL,
     args_hash TEXT NOT NULL DEFAULT '',
-    env_from TEXT NOT NULL DEFAULT ''
+    env_from TEXT NOT NULL DEFAULT '',
+    granted_by_user INTEGER,
+    revoked_by_user INTEGER,
+    revoke_reason TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS grants_debate ON grants (debate_id, id);
 CREATE TABLE IF NOT EXISTS grant_checks (
@@ -358,6 +408,50 @@ def _add_v5(conn: sqlite3.Connection) -> None:
     conn.row_factory = None
 
 
+_V6_COLUMNS = {
+    "users": [("last_seen_at", "REAL"), ("signed_out_at", "REAL"), ("notify", "TEXT NOT NULL DEFAULT 'all'")],
+    "debates": [("client_id", "INTEGER")],
+    "saved_contexts": [("client_id", "INTEGER")],
+    "comments": [("author_id", "INTEGER"), ("author_role", "TEXT NOT NULL DEFAULT ''"),
+                 ("addressed_to", "TEXT NOT NULL DEFAULT 'both'"), ("mentions_json", "TEXT NOT NULL DEFAULT '[]'"),
+                 ("read_by_claude_turn", "INTEGER"), ("read_by_gpt_turn", "INTEGER"), ("answered_turn", "INTEGER"),
+                 ("shown_claude_at", "REAL"), ("shown_gpt_at", "REAL")],
+    "outbox": [("to_user", "INTEGER"), ("channel", "TEXT NOT NULL DEFAULT 'phone'")],
+    "grants": [("granted_by_user", "INTEGER"), ("revoked_by_user", "INTEGER"),
+               ("revoke_reason", "TEXT NOT NULL DEFAULT ''")],
+}
+
+
+def client_key(name: str) -> str:
+    """A client's name, compared without case or extra spaces."""
+    return " ".join(str(name or "").lower().split())
+
+
+def _add_v6(conn: sqlite3.Connection, now: float, upgrading: bool) -> None:
+    """Files from schema version 5 and older: team rooms. Each client name a debate used becomes a client, so the
+    Owner can bring people in."""
+    for table, cols in _V6_COLUMNS.items():
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for name, kind in cols:
+            if name not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+    conn.execute("CREATE INDEX IF NOT EXISTS debates_client ON debates (client_id)")
+    if not upgrading:
+        return
+    for (name,) in conn.execute("SELECT DISTINCT client FROM debates WHERE client IS NOT NULL AND client != '' "
+                                "AND client_id IS NULL").fetchall():
+        key = client_key(name)
+        if not key:
+            continue
+        conn.execute("INSERT OR IGNORE INTO clients (name, key, created_at) VALUES (?,?,?)", (name.strip(), key, now))
+        cid = conn.execute("SELECT id FROM clients WHERE key = ?", (key,)).fetchone()[0]
+        conn.execute("UPDATE debates SET client_id = ? WHERE client = ? AND client_id IS NULL", (cid, name))
+    # Comments from before were notes with no author (the Owner's, or the board's own): already read ones stay read
+    # by both sides, and none of them needs a reply.
+    conn.execute("""UPDATE comments SET read_by_claude_turn = used_in_turn, read_by_gpt_turn = used_in_turn
+                    WHERE used_in_turn IS NOT NULL AND read_by_claude_turn IS NULL AND read_by_gpt_turn IS NULL""")
+
+
 def stored_version(path: Path) -> int | None:
     """The schema version a board file was written with: None for a new or empty file, 0 for one older than
     the version marker."""
@@ -426,6 +520,7 @@ class Store:
             _add_v4(conn, clock())
             if version is not None and version < 5:
                 _add_v5(conn)
+            _add_v6(conn, clock(), version is not None and version < 6)
             conn.execute("INSERT OR IGNORE INTO users (id, email, name, created_at) VALUES (?, NULL, 'Owner', ?)",
                          (OWNER_ID, clock()))
             conn.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
@@ -504,20 +599,190 @@ class Store:
             row = c.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
         return dict(row) if row else None
 
+    # --- team rooms: people, clients, memberships, one-time links -------------------------------
+
+    def display_name(self, user_id: int | None, c: sqlite3.Connection | None = None) -> str:
+        if user_id is None:
+            return "the board"
+        with self._use(c) as c:
+            row = c.execute("SELECT name FROM users WHERE id = ?", (user_id,)).fetchone()
+        name = (row["name"] if row else "") or ""
+        return name.strip() or ("the Owner" if user_id == OWNER_ID else "someone")
+
+    def user_by_email(self, email: str, c: sqlite3.Connection | None = None) -> dict | None:
+        with self._use(c) as c:
+            row = c.execute("SELECT * FROM users WHERE email = ?", (email.strip().lower(),)).fetchone()
+        return dict(row) if row else None
+
+    def ensure_user(self, email: str, name: str, c: sqlite3.Connection | None = None) -> int:
+        """The person with this email, created when the Owner first invites them. A name given later replaces the
+        old one."""
+        email = email.strip().lower()
+        with self._use(c) as c:
+            row = c.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
+            if row:
+                if name.strip():
+                    c.execute("UPDATE users SET name = ? WHERE id = ?", (name.strip(), row["id"]))
+                return row["id"]
+            return c.execute("INSERT INTO users (email, name, created_at) VALUES (?,?,?)",
+                             (email, name.strip(), self.clock())).lastrowid
+
+    def update_user(self, user_id: int, c: sqlite3.Connection | None = None, **f) -> None:
+        bad = set(f) - {"name", "email", "notify", "last_seen_at", "signed_out_at"}
+        if bad:
+            raise ValueError(f"cannot update {bad}")
+        if not f:
+            return
+        with self._use(c) as c:
+            c.execute(f"UPDATE users SET {', '.join(f'{k} = ?' for k in f)} WHERE id = ?", (*f.values(), user_id))
+
+    def clients(self, c: sqlite3.Connection | None = None) -> list[dict]:
+        with self._use(c) as c:
+            return [dict(r) for r in c.execute("SELECT * FROM clients ORDER BY name COLLATE NOCASE").fetchall()]
+
+    def client(self, client_id: int | None, c: sqlite3.Connection | None = None) -> dict | None:
+        if client_id is None:
+            return None
+        with self._use(c) as c:
+            row = c.execute("SELECT * FROM clients WHERE id = ?", (client_id,)).fetchone()
+        return dict(row) if row else None
+
+    def client_for_name(self, name: str, c: sqlite3.Connection | None = None, create: bool = True) -> int | None:
+        """The board's client with this name (case and spacing don't matter), made the first time it's used."""
+        key = client_key(name)
+        if not key:
+            return None
+        with self._use(c) as c:
+            row = c.execute("SELECT id FROM clients WHERE key = ?", (key,)).fetchone()
+            if row or not create:
+                return row["id"] if row else None
+            return c.execute("INSERT INTO clients (name, key, created_at) VALUES (?,?,?)",
+                             (" ".join(name.split())[:120], key, self.clock())).lastrowid
+
+    def learn_connect_id(self, client_id: int, connect_id: str, c: sqlite3.Connection | None = None) -> None:
+        """Ringkeeper Connect's id for a client, noted from a write check. Shown on the Team page only: it never
+        gives anyone access."""
+        with self._use(c) as c:
+            c.execute("UPDATE clients SET connect_id = ? WHERE id = ? AND connect_id = ''", (connect_id[:200], client_id))
+
+    def memberships(self, client_id: int | None = None, user_id: int | None = None, active: bool = True,
+                    c: sqlite3.Connection | None = None) -> list[dict]:
+        q = """SELECT m.*, u.name, u.email, u.notify, u.last_seen_at, cl.name AS client_name FROM memberships m
+               JOIN users u ON u.id = m.user_id JOIN clients cl ON cl.id = m.client_id WHERE 1"""
+        args: list = []
+        if client_id is not None:
+            q, args = q + " AND m.client_id = ?", [*args, client_id]
+        if user_id is not None:
+            q, args = q + " AND m.user_id = ?", [*args, user_id]
+        if active:
+            q += " AND m.removed_at IS NULL"
+        with self._use(c) as c:
+            return [dict(r) for r in c.execute(q + " ORDER BY m.id", args).fetchall()]
+
+    def role_of(self, user_id: int, client_id: int | None, c: sqlite3.Connection | None = None) -> str | None:
+        """A person's role for one client: their active membership's, or None."""
+        if client_id is None:
+            return None
+        with self._use(c) as c:
+            row = c.execute("""SELECT role FROM memberships WHERE user_id = ? AND client_id = ? AND removed_at IS NULL
+                               ORDER BY id DESC LIMIT 1""", (user_id, client_id)).fetchone()
+        return row["role"] if row else None
+
+    def add_membership(self, user_id: int, client_id: int, role: str, by: int,
+                       c: sqlite3.Connection | None = None) -> None:
+        """Bring someone into a client (or give them a new role there): one active membership per person and
+        client."""
+        with self._use(c) as c:
+            now = self.clock()
+            cur = c.execute("UPDATE memberships SET role = ? WHERE user_id = ? AND client_id = ? AND removed_at IS NULL",
+                            (role, user_id, client_id))
+            if cur.rowcount == 0:
+                c.execute("""INSERT INTO memberships (user_id, client_id, role, invited_by, invited_at)
+                             VALUES (?,?,?,?,?)""", (user_id, client_id, role, by, now))
+
+    def end_membership(self, user_id: int, client_id: int, by: int, c: sqlite3.Connection | None = None) -> bool:
+        with self._use(c) as c:
+            return c.execute("""UPDATE memberships SET removed_at = ?, removed_by = ? WHERE user_id = ? AND client_id = ?
+                                AND removed_at IS NULL""", (self.clock(), by, user_id, client_id)).rowcount > 0
+
+    def add_invite(self, token_hash: str, kind: str, email: str, client_id: int | None, role: str, by: int,
+                   ttl: float, c: sqlite3.Connection | None = None) -> None:
+        now = self.clock()
+        with self._use(c) as c:
+            c.execute("""INSERT INTO invites (token_hash, kind, email, client_id, role, invited_by, created_at,
+                         expires_at) VALUES (?,?,?,?,?,?,?,?)""",
+                      (token_hash, kind, email.strip().lower(), client_id, role, by, now, now + ttl))
+
+    def invite(self, token_hash: str, c: sqlite3.Connection | None = None) -> dict | None:
+        with self._use(c) as c:
+            row = c.execute("SELECT * FROM invites WHERE token_hash = ?", (token_hash,)).fetchone()
+        return dict(row) if row else None
+
+    def use_invite(self, token_hash: str, c: sqlite3.Connection | None = None) -> dict | None:
+        """Use a one-time link: only once, and only before it expires. Returns the link's row, or None."""
+        with self._use(c) as c:
+            cur = c.execute("UPDATE invites SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
+                            (self.clock(), token_hash, self.clock()))
+            if cur.rowcount != 1:
+                return None
+            return dict(c.execute("SELECT * FROM invites WHERE token_hash = ?", (token_hash,)).fetchone())
+
+    def open_invites(self, client_id: int, c: sqlite3.Connection | None = None) -> list[dict]:
+        with self._use(c) as c:
+            return [dict(r) for r in c.execute(
+                """SELECT * FROM invites WHERE client_id = ? AND kind = 'invite' AND used_at IS NULL AND expires_at > ?
+                   ORDER BY id""", (client_id, self.clock())).fetchall()]
+
+    def debates_for_clients(self, client_ids: list[int]) -> list[Debate]:
+        if not client_ids:
+            return []
+        marks = ",".join("?" * len(client_ids))
+        with self._conn() as c:
+            rows = c.execute(f"SELECT * FROM debates WHERE client_id IN ({marks}) ORDER BY created_at DESC",
+                             client_ids).fetchall()
+            return [self._with_decision(c, self._debate(r)) for r in rows]
+
+    def debate_owner(self, debate_id: str, c: sqlite3.Connection | None = None) -> tuple[int, int | None] | None:
+        """Who a debate belongs to and its client: for the access check, which never looks further."""
+        with self._use(c) as c:
+            row = c.execute("SELECT user_id, client_id FROM debates WHERE id = ?", (debate_id,)).fetchone()
+        return (row["user_id"], row["client_id"]) if row else None
+
+    def contexts_for_clients(self, client_ids: list[int]) -> list[SavedContext]:
+        if not client_ids:
+            return []
+        marks = ",".join("?" * len(client_ids))
+        with self._conn() as c:
+            rows = c.execute(f"""SELECT * FROM saved_contexts WHERE client_id IN ({marks})
+                                 ORDER BY updated_at DESC, id DESC""", client_ids).fetchall()
+        return [self._context(r) for r in rows]
+
+    def context_owner(self, context_id: int) -> tuple[int, int | None] | None:
+        with self._conn() as c:
+            row = c.execute("SELECT user_id, client_id FROM saved_contexts WHERE id = ?", (context_id,)).fetchone()
+        return (row["user_id"], row["client_id"]) if row else None
+
+    def grant_owner(self, grant_id: int, c: sqlite3.Connection | None = None) -> tuple[int, str] | None:
+        with self._use(c) as c:
+            row = c.execute("SELECT user_id, debate_id FROM grants WHERE id = ?", (grant_id,)).fetchone()
+        return (row["user_id"], row["debate_id"]) if row else None
+
     # --- debates -------------------------------------------------------------------------
 
     def create_debate(self, debate: Debate, documents: list[Document] | None = None) -> Debate:
         now = self.clock()
         debate.created_at = debate.updated_at = now
         with self._conn() as c:
+            if debate.client_id is None and debate.client and client_key(debate.client):
+                debate.client_id = self.client_for_name(debate.client, c=c)
             c.execute(
                 """INSERT INTO debates (id, title, status, origin, mode, brief_json, focus, client,
-                   settings_json, next_run_at, created_at, updated_at, user_id)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   settings_json, next_run_at, created_at, updated_at, user_id, client_id)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (debate.id, debate.title, debate.status, debate.origin, debate.mode,
                  json.dumps(debate.brief), debate.focus, debate.client,
                  json.dumps(debate.settings.to_dict()),
-                 debate.next_run_at, now, now, self.owner_id),
+                 debate.next_run_at, now, now, self.owner_id, debate.client_id),
             )
             for doc in documents or []:
                 c.execute("INSERT INTO documents (debate_id, name, content, kind) VALUES (?,?,?,?)",
@@ -533,7 +798,7 @@ class Store:
             next_run_at=row["next_run_at"],
             wait_reason=row["wait_reason"], failures=row["failures"], limit_waits=row["limit_waits"],
             last_error=row["last_error"], created_at=row["created_at"], updated_at=row["updated_at"],
-            outcome=row["outcome"],
+            outcome=row["outcome"], client_id=row["client_id"],
         )
 
     def _with_decision(self, c: sqlite3.Connection, d: Debate) -> Debate:
@@ -791,20 +1056,62 @@ class Store:
             for r in rows
         ]
 
-    def add_comment(self, debate_id: str, text: str, c: sqlite3.Connection | None = None) -> Comment:
-        comment = Comment(debate_id=debate_id, text=text, created_at=self.clock())
+    def add_comment(self, debate_id: str, text: str, c: sqlite3.Connection | None = None, *,
+                    author_id: int | None = None, author_role: str = "", addressed_to: str = "both",
+                    mentions: list[int] | tuple = ()) -> Comment:
+        """A comment, or (with no author) a note the board adds itself."""
+        comment = Comment(debate_id=debate_id, text=text, created_at=self.clock(), author_id=author_id,
+                          author_role=author_role, addressed_to=addressed_to, mentions=list(mentions))
         with self._use(c) as c:
             self._guard(c, debate_id)
-            comment.id = c.execute("INSERT INTO comments (debate_id, text, created_at) VALUES (?,?,?)",
-                                   (debate_id, text, comment.created_at)).lastrowid
+            comment.id = c.execute(
+                """INSERT INTO comments (debate_id, text, created_at, author_id, author_role, addressed_to,
+                   mentions_json) VALUES (?,?,?,?,?,?,?)""",
+                (debate_id, text, comment.created_at, author_id, author_role, addressed_to,
+                 json.dumps(list(mentions)))).lastrowid
         return comment
 
-    def comments(self, debate_id: str) -> list[Comment]:
-        with self._conn() as c:
+    def comments(self, debate_id: str, c: sqlite3.Connection | None = None) -> list[Comment]:
+        with self._use(c) as c:
             self._guard(c, debate_id)
-            rows = c.execute("SELECT * FROM comments WHERE debate_id = ? ORDER BY id", (debate_id,)).fetchall()
+            rows = c.execute("""SELECT m.*, u.name AS author_name FROM comments m LEFT JOIN users u ON u.id = m.author_id
+                                WHERE m.debate_id = ? ORDER BY m.id""", (debate_id,)).fetchall()
         return [Comment(debate_id=r["debate_id"], text=r["text"], created_at=r["created_at"],
-                        used_in_turn=r["used_in_turn"], id=r["id"]) for r in rows]
+                        used_in_turn=r["used_in_turn"], id=r["id"], author_id=r["author_id"],
+                        author=(r["author_name"] or "") if r["author_id"] is not None else "",
+                        author_role=r["author_role"], addressed_to=r["addressed_to"],
+                        mentions=json.loads(r["mentions_json"] or "[]"),
+                        read_by={"claude": r["read_by_claude_turn"], "gpt": r["read_by_gpt_turn"]},
+                        answered_turn=r["answered_turn"],
+                        shown={"claude": r["shown_claude_at"], "gpt": r["shown_gpt_at"]}) for r in rows]
+
+    def comment_count_since(self, debate_id: str, since: float) -> int:
+        with self._conn() as c:
+            return c.execute("SELECT COUNT(*) FROM comments WHERE debate_id = ? AND created_at >= ?",
+                             (debate_id, since)).fetchone()[0]
+
+    def mark_shown(self, debate_id: str, side: str, ids: list[int], c: sqlite3.Connection | None = None) -> None:
+        """These comments were put in front of this side (a live chat's turn text or wait result)."""
+        if side not in ("claude", "gpt") or not ids:
+            return
+        with self._use(c) as c:
+            self._guard(c, debate_id)
+            c.executemany(f"UPDATE comments SET shown_{side}_at = COALESCE(shown_{side}_at, ?) "
+                          "WHERE id = ? AND debate_id = ?", [(self.clock(), i, debate_id) for i in ids])
+
+    def mark_comments_read(self, debate_id: str, side: str, turn_id: int, read: list[int], answered: list[int],
+                           c: sqlite3.Connection | None = None) -> None:
+        """A turn by this side was stored: the comments it was given are read by this side, and those it answered
+        under "Replies to comments" are answered."""
+        if side not in ("claude", "gpt"):
+            return
+        with self._use(c) as c:
+            self._guard(c, debate_id)
+            c.executemany(f"""UPDATE comments SET read_by_{side}_turn = COALESCE(read_by_{side}_turn, ?),
+                              used_in_turn = COALESCE(used_in_turn, ?) WHERE id = ? AND debate_id = ?""",
+                          [(turn_id, turn_id, i, debate_id) for i in read])
+            c.executemany("UPDATE comments SET answered_turn = ? WHERE id = ? AND debate_id = ? AND answered_turn IS NULL",
+                          [(turn_id, i, debate_id) for i in answered])
 
     def mark_comments_used(self, debate_id: str, turn_id: int, c: sqlite3.Connection | None = None) -> None:
         with self._use(c) as c:
@@ -861,7 +1168,9 @@ class Store:
                      source=r["source"], request_text=r["request_text"], requested_at=r["requested_at"],
                      granted_at=r["granted_at"], granted_by=r["granted_by"], note=r["note"],
                      decided_turns=r["decided_turns"], revoked_at=r["revoked_at"], revoked_by=r["revoked_by"],
-                     used_at=r["used_at"], args_hash=r["args_hash"], env_from=r["env_from"])
+                     used_at=r["used_at"], args_hash=r["args_hash"], env_from=r["env_from"],
+                     granted_by_user=r["granted_by_user"], revoked_by_user=r["revoked_by_user"],
+                     revoke_reason=r["revoke_reason"])
 
     def add_grant(self, c: sqlite3.Connection | None = None, **f) -> int:
         f.setdefault("requested_at", self.clock())
@@ -892,11 +1201,12 @@ class Store:
             c.execute(f"UPDATE grants SET {', '.join(f'{k} = ?' for k in f)} WHERE id = ?", (*f.values(), grant_id))
 
     def decide_steps(self, debate_id: str, result_turn_id: int, approve: bool, note: str, turns: int,
-                     c: sqlite3.Connection | None = None) -> None:
+                     c: sqlite3.Connection | None = None, by: int = OWNER_ID, by_name: str = "") -> None:
         with self._use(c) as c:
-            c.execute("""UPDATE grants SET state = ?, granted_by = 'you on the board page', granted_at = ?, note = ?,
+            name = by_name or self.display_name(by, c=c)
+            c.execute("""UPDATE grants SET state = ?, granted_by = ?, granted_by_user = ?, granted_at = ?, note = ?,
                          decided_turns = ? WHERE debate_id = ? AND source = ? AND state = 'pending'""",
-                      ("granted" if approve else "declined", self.clock(), note, turns, debate_id,
+                      ("granted" if approve else "declined", name, by, self.clock(), note, turns, debate_id,
                        f"turn:{result_turn_id}"))
 
     def decision(self, debate_id: str, c: sqlite3.Connection | None = None) -> Decision | None:
@@ -987,7 +1297,7 @@ class Store:
             key_points=json.loads(r["key_points_json"]), decisions=json.loads(r["decisions_json"]),
             open_questions=json.loads(r["open_questions_json"]),
             documents=[Document(d["name"], d["content"], "document") for d in json.loads(r["documents_json"])],
-            created_at=r["created_at"], updated_at=r["updated_at"])
+            created_at=r["created_at"], updated_at=r["updated_at"], client_id=r["client_id"])
 
     def save_context(self, ctx: SavedContext) -> tuple[SavedContext, bool]:
         """Insert, or replace the one with the same name saved from the same app. Returns (saved, replaced)."""
@@ -1001,15 +1311,16 @@ class Store:
                             (self.owner_id, ctx.app, key)).fetchone()
             if old:
                 c.execute("""UPDATE saved_contexts SET name=?, project=?, chat=?, summary=?, key_points_json=?,
-                             decisions_json=?, open_questions_json=?, documents_json=?, updated_at=? WHERE id=?""",
-                          (*values, now, old["id"]))
+                             decisions_json=?, open_questions_json=?, documents_json=?, updated_at=?, client_id=?
+                             WHERE id=?""",
+                          (*values, now, ctx.client_id, old["id"]))
                 ctx.id, ctx.created_at = old["id"], old["created_at"]
             else:
                 ctx.id = c.execute(
                     """INSERT INTO saved_contexts (name, project, chat, summary, key_points_json, decisions_json,
-                       open_questions_json, documents_json, app, key, created_at, updated_at, user_id)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (*values, ctx.app, key, now, now, self.owner_id)).lastrowid
+                       open_questions_json, documents_json, app, key, created_at, updated_at, user_id, client_id)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (*values, ctx.app, key, now, now, self.owner_id, ctx.client_id)).lastrowid
                 ctx.created_at = now
         ctx.updated_at = now
         return ctx, old is not None
@@ -1112,13 +1423,15 @@ class Store:
     # --- the notification outbox: written with the change it announces, sent until it goes through ------
 
     def enqueue(self, debate_id: str, key: str, subject: str, body: str, link: str = "", urgent: bool = False,
-                result_id: str = "", c: sqlite3.Connection | None = None) -> bool:
-        """Queue a notification once per key. Returns False when that key was already queued."""
+                result_id: str = "", c: sqlite3.Connection | None = None, to_user: int | None = None,
+                channel: str = "phone") -> bool:
+        """Queue a notification once per key. Returns False when that key was already queued. With no to_user it
+        goes to the Owner's phone and the log; an email goes to one person (to_user)."""
         now = self.clock()
         with self._use(c) as c:
             cur = c.execute("""INSERT OR IGNORE INTO outbox (debate_id, key, result_id, subject, body, link, urgent,
-                               created_at, next_try_at) VALUES (?,?,?,?,?,?,?,?,?)""",
-                            (debate_id, key, result_id, subject, body, link, int(urgent), now, now))
+                               created_at, next_try_at, to_user, channel) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                            (debate_id, key, result_id, subject, body, link, int(urgent), now, now, to_user, channel))
             return cur.rowcount == 1
 
     def due_outbox(self, now: float) -> list[dict]:
@@ -1138,7 +1451,14 @@ class Store:
         with self._conn() as c:
             c.execute("UPDATE outbox SET sent_at = ?, attempts = attempts + 1, last_error = '' WHERE id = ?",
                       (self.clock(), item["id"]))
-            self.record_delivery(item["debate_id"], item["result_id"] or item["key"], DELIVERY_NOTIFY, item["subject"], c=c)
+            if item.get("channel", "phone") == "phone":
+                self.record_delivery(item["debate_id"], item["result_id"] or item["key"], DELIVERY_NOTIFY,
+                                     item["subject"], c=c)
+
+    def outbox_skipped(self, item: dict, why: str) -> None:
+        """A message that can't be sent at all (no email set up): kept with the reason, never retried."""
+        with self._conn() as c:
+            c.execute("UPDATE outbox SET sent_at = ?, last_error = ? WHERE id = ?", (self.clock(), why[:300], item["id"]))
 
     def outbox_failed(self, item: dict, error: str, retry_in: float, sent_to: str | None = None) -> None:
         """A send that didn't fully go through. `sent_to` names the notifiers that did get it, so the retry
