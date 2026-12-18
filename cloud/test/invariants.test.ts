@@ -233,8 +233,9 @@ class Board {
       if (step.post) return c.postTurn(seat.app, id, TEXTS[step.text], seat.handle);
       if (step.wait && !step.wait_seconds) return c.waitForTurn(seat.app, id, 0, seat.handle);
       if (step.wait) {
-        // A wait that holds: the board sleeps in real time, so the test clock moves with it meanwhile.
-        const moving = setInterval(() => { this.t += 5; }, 5);
+        // A wait that holds: the board sleeps in real time, so the test clock moves meanwhile, four times as fast,
+        // so a slow machine can't hold the wait past the test's time limit (a comment 300 ms in still lands inside it).
+        const moving = setInterval(() => { this.t += 20; }, 5);
         try {
           return await c.waitForTurn(seat.app, id, step.wait_seconds, seat.handle);
         } finally {
