@@ -11,6 +11,7 @@ import secrets
 from board.grants import (Check, Grant, allow_message, block_message, env_changed, env_label, env_mismatch, env_of,
                           matching, scope_of)
 from board.models import Debate, Turn
+from board.notify import status_text
 from board.store import OWNER_ID, Store
 
 
@@ -156,11 +157,9 @@ def _ask_for_write(store: Store, public_url: str, d: Debate | None, w: _Write, a
                           connection_name=w.name, environment=w.env, action=w.action, scope=scope_of(req.get("scope")),
                           state="pending", source="check", request_text=text, requested_at=now, args_hash=args_hash,
                           env_from=w.env_from or "")
-    what = f"{w.action} on {w.name} ({env_label(w.env)}) for {w.client}"
-    subject = f"Approval needed: {d.title if d else what}"
-    why = f"{env_changed(w.env_from, w.env)}." if w.env_from else "Nothing approves it."
-    body = (f"A chat tried to {what}, and it didn't run. {why}\n\nWhat it said: {text[:800]}\n\n"
-            "Approve or decline on the board page.")
+    # Title, status and the board link only: what the chat said stays on the board page.
+    subject = f"Approval needed: {d.title}" if d else "Approval needed: a write outside any session"
+    body = status_text("a write is waiting for approval", "Approve or decline on the board page.")
     if d is not None and d.mode == "tasks" and d.status == "running":
         store.transition(d.id, "needs_approval", c=c, wait_reason=wait_reason_for(store, d.id, c))
     elif d is not None and d.status == "waiting_approval":

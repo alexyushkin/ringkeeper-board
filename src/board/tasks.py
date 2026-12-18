@@ -14,6 +14,7 @@ from board.comments import after_turn, reply_format
 from board.config import Settings
 from board.engine import Step, approval_state, revisions, task_count, waiting_for_approval
 from board.models import DISPLAY, Debate, Turn, other
+from board.notify import status_text
 from board.store import OWNER_ID, Store
 from board.turnfmt import (REVIEW_SECTIONS, TASK_SECTIONS, FormatError, parse_result, parse_review, parse_task,
                            text_of)
@@ -192,13 +193,11 @@ def post(store: Store, s: Settings, d: Debate, st: Step, me: str, content: str, 
         running = Debate(**{**d.__dict__, "status": "running"})
         pending = waiting_for_approval(running, turns)
         if pending is not None:
-            notes = " ".join(turn.sections.get("Notes", "").split())[:400]
             approvals.ask_for_steps(store, d.id, pending, c)
             store.transition(d.id, "needs_approval", c=c, wait_reason=approvals.wait_reason_for(store, d.id, c))
             store.enqueue(d.id, f"approval:{d.id}:{turn.id}", f"Approval needed: {d.title}",
-                          f"Your {DISPLAY[turn.author]} chat accepted the result. Your {DISPLAY[pending.author]} chat "
-                          f"wants to: " + "; ".join(pending.open_issues)[:800] + (f"\n\nReview: {notes}" if notes else "")
-                          + "\n\nApprove or decline on the board page.", link=link, urgent=True, c=c)
+                          status_text(f"waiting for approval of {len(pending.open_issues)} step(s)",
+                                      "Approve or decline on the board page."), link=link, urgent=True, c=c)
             from board.team import notify_approval
 
             notify_approval(store, s.public_url, d, f"approval:{d.id}:{turn.id}", c)
@@ -210,7 +209,10 @@ def post(store: Store, s: Settings, d: Debate, st: Step, me: str, content: str, 
         if next_step(running, turns) is None:
             outcome = outcome_of(turns)
             store.transition(d.id, "tasks_ended", c=c, outcome=outcome, wait_reason="")
-            store.enqueue(d.id, f"tasks_done:{d.id}:{turn.id}", f"Tasks done: {d.title}", summary(turns, d), link=link,
+            words = {"accepted": "the lead accepted the last result", "stopped": "the lead stopped",
+                     "task_limit": "it reached the task limit"}.get(outcome, "it ended")
+            store.enqueue(d.id, f"tasks_done:{d.id}:{turn.id}", f"Tasks done: {d.title}",
+                          status_text(f"done, {words}", "The results are on the board page."), link=link,
                           result_id=f"outcome:{turn.id}", c=c)
             from board.team import notify_done
 

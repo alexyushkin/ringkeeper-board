@@ -1,5 +1,13 @@
 # Changelog
 
+## Google Workspace retention, first part (December 2026)
+
+Both boards. See docs/WORKSPACE.md.
+
+- **Daily clean-up**: raw CLI logs and the board's old backup copies are deleted after the retention period (30 days, or less with `BOARD_RETENTION_DAYS` / `RETENTION_DAYS`), whatever they contain.
+- **Notifications** carry only the title, the status and the board link: no conclusion, step, comment or chat text.
+- **Coming next**: Workspace content in transcripts and tool results is redacted after 30 days once Ringkeeper tags each tool result with its source; the daily job is ready for it.
+
 ## Team rooms (December 2026)
 
 Bring teammates into a client's sessions on the board page. Python board (Docker and desktop app) and cloud board.

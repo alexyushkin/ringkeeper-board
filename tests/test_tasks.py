@@ -77,8 +77,9 @@ def test_the_lead_reviews_first_then_only_accepted_risky_steps_go_to_the_user(en
     e = env.store.get_debate(d.id)
     assert e.status == "waiting_approval" and "Waiting for your approval: Send the 12 drafts" in e.wait_reason
     subject, body = env.notifier.sent[-1]
-    assert subject == "Approval needed: Garage queue" and "ChatGPT chat accepted the result" in body
-    assert "sending is the user's call" in body
+    assert subject == "Approval needed: Garage queue" and body.startswith("Status: waiting for approval")
+    assert "Send" not in body.split("\n\n")[0]  # the steps themselves stay on the board page
+    assert "sending is the user's call" not in body  # nor the lead's review
     assert "approves or declines on the board page" in wait(env, "gpt", d)  # keeps waiting, doesn't stop
     assert "Nothing was posted" in post(env, "claude", d, result())
     page = web.thread_page(e, "", "", 4, env.store.turns(d.id))

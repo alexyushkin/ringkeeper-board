@@ -29,7 +29,8 @@ def test_a_dissent_says_how_to_keep_going(env):
     text = tools.get_conclusion(env.store, env.settings, d.id)
     assert "ChatGPT dissented" in text and f'extend_debate with debate_id "{d.id}"' in text
     subject, body = env.notifier.sent[-1]
-    assert "did not fully agree" in body and "Continue" in body
+    assert "dissented" in body and "Continue" in body
+    assert body.startswith("Status: done") and "conclusion is on the board page" in body  # no quote from the session
 
 
 def test_a_finished_debate_continues_after_its_conclusion_and_concludes_again(env):

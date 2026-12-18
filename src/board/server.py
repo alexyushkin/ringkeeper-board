@@ -1063,6 +1063,7 @@ class RunnerLoop:
                 for debate_id in self.pick():
                     self.pool.submit(self._run, debate_id)
                 self.runner.flush_outbox()  # notifications that failed earlier, or were queued before a restart
+                self.runner.housekeeping()  # the daily clean-up of old logs and backups
             except Exception as e:
                 print(f"runner loop error: {e!r}", flush=True)
             time.sleep(self.poll)

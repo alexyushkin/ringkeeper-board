@@ -48,6 +48,8 @@ export const CONTEXT_MAX_NAME = 80;
 export const CONTEXT_MAX_CHARS = 100_000;
 export const CONTEXTS_PER_DEBATE = 5;
 export const SCHEMA_VERSION = 4;
+/** The most days the board keeps what could hold Google Workspace content; a lower RETENTION_DAYS is fine. */
+export const RETENTION_DAYS_MAX = 30;
 /** The delivery target for the phone notification. */
 export const NOTIFY = "notify";
 
@@ -102,6 +104,9 @@ export type CheckAnswer = { allowed: boolean; check_id: string; grant_id: number
 export type ResultAnswer = "recorded" | "unknown" | "not_allowed" | "already";
 
 const LABEL: Record<string, string> = { claude: "Claude", gpt: "ChatGPT", other: "another app" };
+/** A notification's whole body: the status in plain words, never a quote from the session (it may hold Google
+ * Workspace content, which stays on the board). The title and the link to the board page go with it. */
+export const statusText = (status: string, more = "") => `Status: ${status}.${more ? ` ${more}` : ""}`;
 const when = (ms: number) => new Date(ms).toISOString().replace("T", " ").slice(0, 16) + " UTC";
 const oneLine = (s: string) => s.split(/\s+/).join(" ").trim();
 async function sha256(text: string): Promise<string> {
@@ -525,12 +530,11 @@ export class BoardCore {
     const row = this.sql(`INSERT INTO grants (debate_id, client_id, client, connection, connection_name, environment, action, scope, state, source, request_text, requested_at, args_hash, env_from)
               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'check', ?, ?, ?, ?) RETURNING id`,
       debateId, w.clientId, w.client, w.connection, w.connectionName, w.env, w.action, scopeOf(req.scope), text, now, argsHash, w.envFrom ?? "")[0];
-    const what = `${w.action} on ${w.connectionName} (${envLabel(w.env)}) for ${w.client}`;
     if (d && d.mode === "tasks" && d.status === "running") this.transition(d.id, "needs_approval", { waitReason: this.waitReasonFor(d.id) });
     else if (d && d.status === "waiting_approval") this.update(d.id, { waitReason: this.waitReasonFor(d.id) });
-    const why = w.envFrom ? `${envChanged(w.envFrom, w.env)}.` : "Nothing approves it.";
-    this.enqueue(debateId, `write:${row.id}`, `Approval needed: ${d ? d.title : what}`,
-      `A chat tried to ${what}, and it didn't run. ${why}\n\nWhat it said: ${text.slice(0, 800)}\n\nApprove or decline on the board page.`, link, true);
+    // Title, status and the board link only: what the chat said stays on the board page.
+    this.enqueue(debateId, `write:${row.id}`, d ? `Approval needed: ${d.title}` : "Approval needed: a write outside any session",
+      statusText("a write is waiting for approval", "Approve or decline on the board page."), link, true);
     if (d) this.notifyApproval(d, `write:${row.id}`);
     return { link };
   }
@@ -1590,8 +1594,13 @@ export class BoardCore {
     const live = turns.filter((t) => !t.superseded);
     const signoff = latest(live, "signoff");
     if (!signoff) return;
-    const decision = latest(live, "conclusion")?.sections.Decision ?? "";
-    this.enqueue(d.id, `done:${d.id}:${signoff.id}`, `Debate done: ${d.title}`, `${outcomeLine(live)}\n\n${oneLine(decision).slice(0, 1500)}`, this.link(d.id), false, resultIdFor(signoff));
+    // Title, status and the board link only: the conclusion itself stays on the board page.
+    const conclusion = latest(live, "conclusion");
+    const body = agreed(conclusion, signoff)
+      ? statusText("done, both sides agreed", "The conclusion is on the board page.")
+      : statusText(`done, ${DISPLAY[signoff.author]} ${signoff.sections.Verdict !== "sign-off" ? "dissented" : "signed off with open points"}`,
+        "The conclusion is on the board page. To let them keep going, ask your chat to extend the debate.");
+    this.enqueue(d.id, `done:${d.id}:${signoff.id}`, `Debate done: ${d.title}`, body, this.link(d.id), false, resultIdFor(signoff));
     this.notifyDone(d, `done:${d.id}:${signoff.id}`);
   }
 
@@ -1609,12 +1618,10 @@ export class BoardCore {
     const pending = waitingForApproval(running, turns);
     const turn = turns[turns.length - 1];
     if (pending) {
-      const notes = oneLine(turn.sections.Notes ?? "").slice(0, 400);
       this.askForSteps(d.id, pending);
       this.transition(d.id, "needs_approval", { waitReason: this.waitReasonFor(d.id) });
       this.enqueue(d.id, `approval:${d.id}:${turn.id}`, `Approval needed: ${d.title}`,
-        `Your ${DISPLAY[turn.author]} chat accepted the result. Your ${DISPLAY[pending.author]} chat wants to: ${pending.openIssues.join("; ").slice(0, 800)}` + (notes ? `\n\nReview: ${notes}` : "") + "\n\nApprove or decline on the board page.",
-        this.link(d.id), true);
+        statusText(`waiting for approval of ${pending.openIssues.length} step(s)`, "Approve or decline on the board page."), this.link(d.id), true);
       this.notifyApproval(d, `approval:${d.id}:${turn.id}`);
       return "Posted. You accepted a result that lists actions needing the user's approval, so the board asked the user. Call wait_for_turn again; it continues once they approve or decline.";
     }
@@ -1622,7 +1629,8 @@ export class BoardCore {
     if (!nextStep(running, turns, this.clock())) {
       const outcome = this.outcomeOf(turns);
       this.transition(d.id, "tasks_ended", { outcome, waitReason: "" });
-      this.enqueue(d.id, `tasks_done:${d.id}:${turn.id}`, `Tasks done: ${d.title}`, taskSummary(turns, running), this.link(d.id), false, `outcome:${turn.id}`);
+      const words = ({ accepted: "the lead accepted the last result", stopped: "the lead stopped", task_limit: "it reached the task limit" } as Record<string, string>)[outcome] ?? "it ended";
+      this.enqueue(d.id, `tasks_done:${d.id}:${turn.id}`, `Tasks done: ${d.title}`, statusText(`done, ${words}`, "The results are on the board page."), this.link(d.id), false, `outcome:${turn.id}`);
       this.notifyDone(d, `tasks_done:${d.id}:${turn.id}`);
       return "Posted. The collaboration is finished.\n\n" + taskSummary(turns, running);
     }
@@ -2004,6 +2012,44 @@ export class BoardCore {
 
   deleteContext(id: number): boolean {
     return this.sql("DELETE FROM contexts WHERE id = ? RETURNING id", id).length > 0;
+  }
+
+  // --- retention: the daily clean-up (the Python board's retention.py) ---------------------------------
+  // The board keeps what could hold Google Workspace content for at most 30 days (docs/WORKSPACE.md). On this board
+  // the old copies are the backup_v*_ tables a version change makes; they go 30 days after the board first saw them.
+  // Redacting Workspace content in turns needs Ringkeeper's source tags on tool results: those redactors plug into
+  // `redactors` once the tags exist. Nothing a person wrote is deleted by this job.
+
+  /** (cutoff) => how many records changed. Empty until the tag-based Workspace redaction exists. */
+  redactors: Record<string, (cutoff: number) => number> = {};
+
+  /** Run the clean-up once a day. Returns what it removed, or null when it isn't due yet. */
+  dailyRetention(days = RETENTION_DAYS_MAX): { backups: string[]; redacted: Record<string, number> } | null {
+    const now = this.clock();
+    const last = Number(this.meta("retention_last_run") ?? 0);
+    if (last && now - last < 86_400_000) return null;
+    this.setMeta("retention_last_run", String(now));
+    const keep = Math.max(1, Math.min(days || RETENTION_DAYS_MAX, RETENTION_DAYS_MAX)) * 86_400_000;
+    const cutoff = now - keep;
+    const dropped: string[] = [];
+    for (const r of this.sql("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'backup_v%'")) {
+      const name = String(r.name);
+      if (!/^backup_v\d+_[a-z_]+$/.test(name)) continue;
+      const key = `backup_seen:${name}`;
+      const seen = Number(this.meta(key) ?? 0);
+      if (!seen) {
+        this.setMeta(key, String(now));
+        continue;
+      }
+      if (seen < cutoff) {
+        this.sql(`DROP TABLE IF EXISTS ${name}`);
+        this.sql("DELETE FROM meta WHERE key = ?", key);
+        dropped.push(name);
+      }
+    }
+    const redacted = Object.fromEntries(Object.entries(this.redactors).map(([what, fn]) => [what, fn(cutoff)]));
+    if (dropped.length || Object.values(redacted).some(Boolean)) console.log(JSON.stringify({ ev: "daily_cleanup", dropped, redacted }));
+    return { backups: dropped, redacted };
   }
 
   // --- sign-in ----------------------------------------------------------------------------------

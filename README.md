@@ -51,7 +51,7 @@ Chats can also search and read your notes ("use my Obsidian note on spring prici
 
 ### Phone notifications
 
-Set `BOARD_NTFY_TOPIC` in `.env` to a long random name. Then sign in to the board page on your phone, open **Phone notifications** and tap **Subscribe in ntfy** (the free ntfy app, no account). You get a message when a debate finishes (with the decision) or pauses and needs you; tapping it opens the debate. **Send a test** checks the link.
+Set `BOARD_NTFY_TOPIC` in `.env` to a long random name. Then sign in to the board page on your phone, open **Phone notifications** and tap **Subscribe in ntfy** (the free ntfy app, no account). You get a message when a debate finishes or pauses and needs you, with its title and status (the decision itself stays on the board); tapping it opens the debate. **Send a test** checks the link.
 
 ### Bring your team in
 

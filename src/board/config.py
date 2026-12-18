@@ -95,6 +95,10 @@ class Settings:
     smtp_from: str | None = None
     smtp_security: str = "starttls"  # starttls | ssl | none
 
+    # How many days the board keeps what could hold Google Workspace content (raw CLI logs, old backups, and, once
+    # Ringkeeper tags tool results, Workspace content in transcripts). At most 30; see docs/WORKSPACE.md.
+    retention_days: int = 30
+
     @property
     def db_path(self) -> Path:
         return self.data_dir / "board.db"
@@ -156,4 +160,5 @@ class Settings:
             smtp_password=os.environ.get("BOARD_SMTP_PASSWORD") or None,
             smtp_from=os.environ.get("BOARD_SMTP_FROM", "").strip() or None,
             smtp_security=(os.environ.get("BOARD_SMTP_SECURITY", "").strip().lower() or "starttls"),
+            retention_days=_int("BOARD_RETENTION_DAYS", 30),
         )

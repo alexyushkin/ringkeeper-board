@@ -87,6 +87,7 @@ export class Board extends DurableObject<Env> {
 
   private async run<T>(base: string, fn: () => T | Promise<T>): Promise<T> {
     this.core.useBase(base);
+    this.cleanUp();
     try {
       return await this.after(await fn());
     } catch (e) {
@@ -108,7 +109,17 @@ export class Board extends DurableObject<Env> {
 
   async alarm(): Promise<void> {
     this.core.check();
+    this.cleanUp();
     await this.after(null);
+  }
+
+  /** The daily clean-up (core.dailyRetention): checked on every call, runs at most once a day. */
+  private cleanUp(): void {
+    try {
+      this.core.dailyRetention(Number((this.env as unknown as Record<string, string>).RETENTION_DAYS ?? "") || undefined);
+    } catch (e) {
+      console.log(`The daily clean-up failed: ${e instanceof Error ? e.message : e}`);
+    }
   }
 
   // --- chat tools ---
