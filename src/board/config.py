@@ -25,6 +25,21 @@ def _map(name: str) -> dict[str, str]:
     return out
 
 
+def _json_object(name: str) -> dict:
+    import json
+
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return {}
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        value = None
+    if not isinstance(value, dict):
+        raise SystemExit(f"{name} must be a JSON object, for example {{\"channel\": \"telegram\", \"to\": \"12345\"}}.")
+    return value
+
+
 @dataclass
 class Settings:
     data_dir: Path = field(default_factory=lambda: Path("data"))
@@ -99,6 +114,13 @@ class Settings:
     # Ringkeeper tags tool results, Workspace content in transcripts). At most 30; see docs/WORKSPACE.md.
     retention_days: int = 30
 
+    # A webhook when a debate or task session is done, for an always-on agent (e.g. OpenClaw's /hooks/agent) that
+    # tells the user. Off without a URL. Like every notification it carries the title, status and link only, never
+    # the conclusion: an agent with an agent key reads that with get_conclusion.
+    webhook_url: str | None = None
+    webhook_token: str | None = None  # sent as "Authorization: Bearer ..."; never logged
+    webhook_fields: dict = field(default_factory=dict)  # extra JSON fields, e.g. {"channel": "telegram", "to": "..."}
+
     @property
     def db_path(self) -> Path:
         return self.data_dir / "board.db"
@@ -161,4 +183,7 @@ class Settings:
             smtp_from=os.environ.get("BOARD_SMTP_FROM", "").strip() or None,
             smtp_security=(os.environ.get("BOARD_SMTP_SECURITY", "").strip().lower() or "starttls"),
             retention_days=_int("BOARD_RETENTION_DAYS", 30),
+            webhook_url=os.environ.get("BOARD_WEBHOOK_URL", "").strip() or None,
+            webhook_token=os.environ.get("BOARD_WEBHOOK_TOKEN", "").strip() or None,
+            webhook_fields=_json_object("BOARD_WEBHOOK_FIELDS"),
         )

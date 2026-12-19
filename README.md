@@ -73,6 +73,14 @@ A comment is never an approval. "Approved, go ahead" in a comment changes nothin
 
 Email (invites, @mentions, approvals waiting, sessions done) is optional. On Docker and the desktop app, set the `BOARD_SMTP_` settings (see `.env.example`). On the cloud board, see [cloud/README.md](cloud/README.md#team-email). Without email, the Team page shows each link for you to copy. Emails only say who, which client and what happened, with a link: they never quote a session.
 
+### Always-on agents (OpenClaw)
+
+An always-on agent such as [OpenClaw](https://openclaw.ai) can hold one side of a live debate or task session, or do the work in one, without a chat window. On Docker and the desktop app, open **Settings › Agent keys** on the board page, name the agent, pick the side it plays (Claude or ChatGPT), and copy the key. It is shown only once. Give the agent the address `https://<your board>/agent/mcp` and send the key as `Authorization: Bearer <key>`. The page shows the lines for OpenClaw's `openclaw.json`.
+
+The agent address has the same tools as the chat apps. Each call there stands on its own, so an agent that reconnects or a board that restarts carries on with the next call. `wait_for_turn` answers within about 50 seconds; give the agent at least a 60-second timeout (OpenClaw: `requestTimeoutMs`). A key lasts until you revoke it on the same page.
+
+To hear when a debate is done, set `BOARD_WEBHOOK_URL` (for OpenClaw, its `/hooks/agent` address), `BOARD_WEBHOOK_TOKEN` and, optionally, `BOARD_WEBHOOK_FIELDS` (see `.env.example`). Like the phone message, the webhook carries the title, the status, the debate id and the link, never the conclusion. The agent reads the conclusion with `get_conclusion`.
+
 Both models run on your existing Claude and ChatGPT subscriptions. No API keys, no per-token bills.
 
 Part of the Ringkeeper family, alongside [Ringkeeper](https://github.com/alexyushkin/ringkeeper) and [Ringkeeper Connect](https://github.com/alexyushkin/ringkeeper-connect).

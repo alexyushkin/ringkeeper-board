@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Protocol
@@ -79,10 +80,12 @@ class NtfyNotifier:
 class Notifiers:
     """Send to every notifier; one failing never stops the others or the debate."""
 
-    def __init__(self, *notifiers, log: LogNotifier | None = None, email: EmailSender | None = None):
+    def __init__(self, *notifiers, log: LogNotifier | None = None, email: EmailSender | None = None,
+                 webhook: WebhookSender | None = None):
         self.notifiers = [n for n in notifiers if n is not None]
         self.log = log
         self.email = email  # team rooms' email to one person; None when the board has no SMTP settings
+        self.webhook = webhook  # the done webhook; None without BOARD_WEBHOOK_URL
 
     @property
     def sent(self) -> list[tuple[str, str]]:
@@ -159,6 +162,55 @@ def build_email(s: Settings) -> EmailSender | None:
     return EmailSender(s.smtp_host, s.smtp_port, s.smtp_user, s.smtp_password, s.smtp_from, s.smtp_security)
 
 
+WEBHOOK_GIVE_UP = 24  # tries (about a day, with the outbox's back-off) before a webhook is dropped
+
+
+class WebhookSender:
+    """POST a small JSON message to one URL when a debate or task session is done. The fields fit OpenClaw's
+    /hooks/agent (message, name, idempotencyKey; extra fields such as channel and to come from
+    BOARD_WEBHOOK_FIELDS) and any other receiver can read event, debate_id and link. The token is never logged or
+    put in an error."""
+
+    name = "webhook"
+
+    def __init__(self, url: str, token: str | None = None, fields: dict | None = None, timeout: float = 15, post=None):
+        self.url, self.token, self.fields, self.timeout = url, token, dict(fields or {}), timeout
+        self.post = post or self._post
+
+    def payload(self, item: dict) -> dict:
+        key = item.get("key") or ""
+        event = "tasks_done" if key.startswith("webhook:tasks_done:") else "debate_done"
+        body = {**self.fields, "message": item["body"], "name": "Ringkeeper Board", "idempotencyKey": key[:200],
+                "event": event, "debate_id": item.get("debate_id") or "", "subject": item["subject"],
+                "link": item.get("link") or ""}
+        return body
+
+    def _post(self, data: bytes, headers: dict) -> None:
+        req = urllib.request.Request(self.url, data=data, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            r.read()
+
+    def send(self, item: dict) -> None:
+        headers = {"Content-Type": "application/json", "User-Agent": "ringkeeper-board"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        try:
+            self.post(json.dumps(self.payload(item)).encode("utf-8"), headers)
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"The webhook answered {e.code}. Check BOARD_WEBHOOK_URL and BOARD_WEBHOOK_TOKEN.") from None
+        except (OSError, ValueError) as e:
+            raise RuntimeError(f"Could not reach the webhook ({type(e).__name__}). Check BOARD_WEBHOOK_URL.") from None
+
+
+def queue_webhook(store, s: Settings, d, key: str, subject: str, status: str, link: str, c=None) -> None:
+    """Queue the done webhook with the notification that marks the session done, when a webhook is set up."""
+    if not s.webhook_url:
+        return
+    message = (f"Ringkeeper Board: {subject}. {status} Its id is {d.id}: an agent with a board key can read the "
+               f"result with get_conclusion (debate_id \"{d.id}\"). {link}")
+    store.enqueue(d.id, f"webhook:{key}", subject, message, link=link, c=c, channel="webhook")
+
+
 def notifier_name(n) -> str:
     return getattr(n, "name", None) or type(n).__name__
 
@@ -166,4 +218,5 @@ def notifier_name(n) -> str:
 def build(s: Settings, echo: bool = True) -> Notifiers:
     log = LogNotifier(s.data_dir / "notifications.log", echo=echo)
     push = NtfyNotifier(s.ntfy_server, s.ntfy_topic, s.ntfy_token) if s.ntfy_topic else None
-    return Notifiers(log, push, log=log, email=build_email(s))
+    hook = WebhookSender(s.webhook_url, s.webhook_token, s.webhook_fields) if s.webhook_url else None
+    return Notifiers(log, push, log=log, email=build_email(s), webhook=hook)

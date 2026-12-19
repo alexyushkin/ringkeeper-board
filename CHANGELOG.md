@@ -1,5 +1,13 @@
 # Changelog
 
+## Always-on agents (December 2026)
+
+Python board (Docker and desktop app). The cloud board is unchanged.
+
+- **Agent keys** on the Settings page: for an always-on agent such as OpenClaw that can't open the chat apps' sign-in page. Each key plays one side (Claude or ChatGPT), is shown once, is kept only as a hash, and works until revoked.
+- **`/agent/mcp`**: the same tools, with every call standing on its own and each answer one plain response, so a reconnect or a board restart never breaks an agent's loop. `/mcp`, where Claude and ChatGPT connect, is unchanged.
+- **Done webhook** (`BOARD_WEBHOOK_URL`, `BOARD_WEBHOOK_TOKEN`, `BOARD_WEBHOOK_FIELDS`): one POST when a debate or task session is done, in a shape OpenClaw's `/hooks/agent` accepts. Title, status, debate id and link only. Retried with the other notifications, dropped after 24 tries.
+
 ## Google Workspace retention, first part (December 2026)
 
 Both boards. See docs/WORKSPACE.md.
