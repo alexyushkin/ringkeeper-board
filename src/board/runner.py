@@ -19,7 +19,7 @@ from board.context import build_context, prepare_workdir
 from board.engine import Step, finished_debating, latest, next_step, stop_reason
 from board.comments import after_turn, check_replies, must_answer
 from board.models import DISPLAY, Comment, Debate, Turn
-from board.notify import Notifier, status_text
+from board.notify import WEBHOOK_GIVE_UP, Notifier, queue_webhook, status_text
 from board.sleep import WAKE_GRACE, Sleep, SleepWatch
 from board.store import Store
 from board.transitions import TransitionRefused
@@ -398,6 +398,22 @@ def flush_outbox(store: Store, notifier: Notifier) -> int:
                 store.outbox_sent(item)
                 sent += 1
                 continue
+            if item.get("channel") == "webhook":
+                hook = getattr(notifier, "webhook", None)
+                if hook is None:
+                    store.outbox_skipped(item, "No webhook sent: BOARD_WEBHOOK_URL isn't set any more.")
+                    continue
+                try:
+                    hook.send(item)
+                except Exception as e:
+                    if item["attempts"] + 1 >= WEBHOOK_GIVE_UP:
+                        store.outbox_skipped(item, f"Gave up on the webhook after {WEBHOOK_GIVE_UP} tries: {e}")
+                    else:
+                        store.outbox_failed(item, str(e), retry_in)
+                    continue
+                store.outbox_sent(item)
+                sent += 1
+                continue
             if hasattr(notifier, "send_each"):
                 done = set(filter(None, (item.get("sent_to") or "").split(",")))
                 got, problems = notifier.send_each(item["subject"], item["body"], link, urgent, skip=frozenset(done))
@@ -427,6 +443,8 @@ def queue_done(store: Store, s: Settings, d: Debate, conclusion: Turn | None, si
                         "your chat to extend the debate."))
     store.enqueue(d.id, f"done:{d.id}:{signoff.id}", f"Debate done: {d.title}", body,
                   link=f"{s.public_url}/d/{d.id}", result_id=result_id_for(signoff), c=c)
+    queue_webhook(store, s, d, f"done:{d.id}:{signoff.id}", f"Debate done: {d.title}", body,
+                  f"{s.public_url}/d/{d.id}", c)
     from board.team import notify_done
 
     notify_done(store, s.public_url, d, f"done:{d.id}:{signoff.id}", c)

@@ -14,7 +14,7 @@ from board.comments import after_turn, reply_format
 from board.config import Settings
 from board.engine import Step, approval_state, revisions, task_count, waiting_for_approval
 from board.models import DISPLAY, Debate, Turn, other
-from board.notify import status_text
+from board.notify import queue_webhook, status_text
 from board.store import OWNER_ID, Store
 from board.turnfmt import (REVIEW_SECTIONS, TASK_SECTIONS, FormatError, parse_result, parse_review, parse_task,
                            text_of)
@@ -214,6 +214,8 @@ def post(store: Store, s: Settings, d: Debate, st: Step, me: str, content: str, 
             store.enqueue(d.id, f"tasks_done:{d.id}:{turn.id}", f"Tasks done: {d.title}",
                           status_text(f"done, {words}", "The results are on the board page."), link=link,
                           result_id=f"outcome:{turn.id}", c=c)
+            queue_webhook(store, s, d, f"tasks_done:{d.id}:{turn.id}", f"Tasks done: {d.title}",
+                          status_text(f"done, {words}", "The results are on the board page."), link, c)
             from board.team import notify_done
 
             notify_done(store, s.public_url, d, f"tasks_done:{d.id}:{turn.id}", c)

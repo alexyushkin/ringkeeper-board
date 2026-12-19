@@ -418,7 +418,38 @@ out at once, and approvals they gave for this client stop working.')">Remove</bu
 <input name="name" value="{e(client['name'])}" maxlength="120"><button class="secondary">Rename the client</button></form></div>""")
 
 
-def settings_page(me: dict, owner: bool, notice: str = "") -> str:
+def agent_keys_card(keys: list[dict], public_url: str, new_key: str = "", new_side: str = "", error: str = "") -> str:
+    """Keys for always-on agents (OpenClaw and other MCP clients that can't open the chat apps' sign-in page)."""
+    e = html.escape
+    sides = {"claude": "Claude", "gpt": "ChatGPT"}
+    shown = ""
+    if new_key:
+        snippet = ('{\n  "mcp": {\n    "servers": {\n      "ringkeeper-board": {\n'
+                   f'        "url": "{public_url}/agent/mcp",\n        "transport": "streamable-http",\n'
+                   f'        "headers": {{ "Authorization": "Bearer {new_key}" }},\n'
+                   '        "requestTimeoutMs": 120000\n      }\n    }\n  }\n}')
+        shown = (f'<p><strong>The new key</strong> (shown only now; copy it before you leave this page):</p>'
+                 f'<p><code>{e(new_key)}</code></p><p>It plays the <strong>{e(sides.get(new_side, new_side))}</strong> '
+                 f'side. Give your agent this address and the key:</p><p><code>{e(public_url)}/agent/mcp</code></p>'
+                 f'<details><summary>For OpenClaw: add this to <code>openclaw.json</code></summary>'
+                 f'<pre style="white-space:pre-wrap">{e(snippet)}</pre></details>')
+    rows = "".join(
+        f'<li>{e(k["name"])} <span class="muted">({e(sides.get(k["side"], k["side"]))} side, made {e(stamp(k["created_at"]))}'
+        f'{", last used " + e(stamp(k["last_used_at"])) if k.get("last_used_at") else ", not used yet"})</span> '
+        f'<form method="post" action="/me/agent-keys/{int(k["id"])}/revoke" style="display:inline">'
+        f'<button class="secondary">Revoke</button></form></li>' for k in keys)
+    listed = f"<ul>{rows}</ul>" if rows else '<p class="muted">No agent keys yet.</p>'
+    err = f'<p class="error">{e(error)}</p>' if error else ""
+    return f"""<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Agent keys</h2>
+<p class="muted">For an always-on agent, such as OpenClaw, that takes part in debates without a chat window. Each key
+plays one side and can do what your Claude and ChatGPT chats can do on this board, so keep it private. Revoke a key you no
+longer use.</p>{err}{shown}{listed}
+<form method="post" action="/me/agent-keys" class="row"><input name="name" placeholder="Name, e.g. OpenClaw" maxlength="60" required>
+<select name="side"><option value="claude">Claude side</option><option value="gpt">ChatGPT side</option></select>
+<button>Make a key</button></form></div>"""
+
+
+def settings_page(me: dict, owner: bool, notice: str = "", agents: str = "") -> str:
     e = html.escape
     ok = f'<p class="pill">{e(notice)}</p>' if notice else ""
     opts = {"all": "Everything: mentions, approvals waiting (Approvers), sessions done",
@@ -428,7 +459,7 @@ def settings_page(me: dict, owner: bool, notice: str = "") -> str:
     return page("Settings", f"""<h1>Settings</h1>{ok}<div class="card"><form method="post" action="/me">
 <p><strong>Email from the board</strong>{'' if me.get('email') else ' <span class="muted">(add your email on the Team page first)</span>'}</p>
 {radios}<p class="muted">Emails only say what happened and link here. They never quote a comment or a session.</p>
-<p><button>Save</button></p></form></div>""", owner=owner)
+<p><button>Save</button></p></form></div>{agents}""", owner=owner)
 
 
 def link_page(info: dict, action: str, error: str = "") -> str:

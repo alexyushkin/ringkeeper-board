@@ -25,7 +25,7 @@ from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, R
 
 from board import approvals, debates, live, notify, tasks, team, tools, vault, web
 from board.checklist import CHECKLIST
-from board.auth import BoardOAuth, Sessions, check_password, user_of
+from board.auth import AGENT_SIDES, BoardOAuth, Sessions, agent_side, check_password, user_of
 from board.config import Settings
 from board.runner import Runner
 from board.store import OWNER_ID, NotYours, Store
@@ -104,6 +104,10 @@ SAVE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint
 
 
 def _caller_app(ctx: Context | None) -> str | None:
+    """The side the caller plays: an agent key's own side, otherwise the chat app its User-Agent names."""
+    side = agent_side(get_access_token())
+    if side:
+        return side
     try:
         req = ctx.request_context.request
         return tools.app_from_user_agent(req.headers.get("user-agent", "")) if req is not None else None
@@ -889,6 +893,37 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
             return team_view(uid, cid, error=str(e), code=400)
         return RedirectResponse(f"/team/{cid}", status_code=303)
 
+    def settings_view(uid: int, notice: str = "", new_key: str = "", new_side: str = "", error: str = "") -> HTMLResponse:
+        agents = (web.agent_keys_card(oauth.agent_keys(uid), s.public_url, new_key, new_side, error)
+                  if team.is_account(store, uid) else "")
+        return HTMLResponse(web.settings_page(store.user(uid) or {}, team.is_owner(uid), notice, agents),
+                            status_code=400 if error else 200, headers={"Cache-Control": "no-store"})
+
+    @mcp.custom_route("/me/agent-keys", methods=["POST"])
+    async def agent_key_new(request: Request) -> Response:
+        uid = who(request)
+        if uid is None:
+            return RedirectResponse("/login", status_code=303)
+        if not team.is_account(store, uid):  # a teammate's access is per client; keys are for accounts only
+            return not_found(uid)
+        form = await request.form()
+        side = str(form.get("side", ""))
+        try:
+            key = oauth.make_agent_key(uid, str(form.get("name", "")), side)
+        except ValueError as e:
+            return settings_view(uid, error=str(e))
+        return settings_view(uid, new_key=key, new_side=side)
+
+    @mcp.custom_route("/me/agent-keys/{key_id}/revoke", methods=["POST"])
+    async def agent_key_revoke(request: Request) -> Response:
+        uid = who(request)
+        if uid is None:
+            return RedirectResponse("/login", status_code=303)
+        key_id = _int_param(request, "key_id")
+        if key_id is None or not team.is_account(store, uid) or not oauth.revoke_agent_key(uid, key_id):
+            return not_found(uid)
+        return RedirectResponse("/me", status_code=303)
+
     @mcp.custom_route("/me", methods=["GET", "POST"])
     async def my_settings(request: Request) -> Response:
         uid = who(request)
@@ -896,7 +931,7 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
             return to_login(request)
         owner = team.is_owner(uid)
         if request.method == "GET":
-            return HTMLResponse(web.settings_page(store.user(uid) or {}, owner))
+            return settings_view(uid)
         form = await request.form()
         change = {}
         if form.get("notify") in team.NOTIFY_CHOICES:
@@ -915,7 +950,7 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         store.update_user(uid, **change)
         if owner and "name" in form:
             return team_home(uid, notice="Saved.")
-        return HTMLResponse(web.settings_page(store.user(uid) or {}, owner, notice="Saved."))
+        return settings_view(uid, notice="Saved.")
 
     def link_route(kind: str, path: str):
         async def handle(request: Request) -> Response:
@@ -1001,9 +1036,41 @@ def build_app(store: Store, s: Settings, runner: Runner):
     add_web_routes(mcp, store, s, oauth, sessions, runner)
     host = urlparse(s.public_url).netloc
     allowed_hosts = sorted({host, f"localhost:{s.port}", f"127.0.0.1:{s.port}", "localhost", "127.0.0.1"})
-    return mcp.streamable_http_app(transport_security=TransportSecuritySettings(
-        allowed_hosts=allowed_hosts,
-        allowed_origins=[s.public_url, "https://claude.ai", "https://chatgpt.com"]))
+    security = TransportSecuritySettings(allowed_hosts=allowed_hosts,
+                                         allowed_origins=[s.public_url, "https://claude.ai", "https://chatgpt.com"])
+    app = mcp.streamable_http_app(transport_security=security)
+    add_agent_endpoint(app, mcp, s, security)
+    return app
+
+
+AGENT_PATH = "/agent/mcp"
+
+
+def add_agent_endpoint(app, mcp: MCPServer, s: Settings, security: TransportSecuritySettings) -> None:
+    """The same tools at /agent/mcp for always-on agents (OpenClaw and other MCP clients without a chat window).
+
+    Every request stands alone (no session to lose) and each answer is one plain response (no open stream), so an
+    agent that reconnects, or a board that restarted in between, just carries on with its next call, and a
+    proxy can't cut a 50-second wait_for_turn in the middle. /mcp, where Claude and ChatGPT connect, is unchanged."""
+    from contextlib import asynccontextmanager
+
+    from mcp.server.auth.middleware.bearer_auth import RequireAuthMiddleware
+    from mcp.server.auth.routes import build_resource_metadata_url
+    from mcp.server.streamable_http_manager import StreamableHTTPASGIApp, StreamableHTTPSessionManager
+    from starlette.routing import Route
+
+    manager = StreamableHTTPSessionManager(app=mcp._lowlevel_server, json_response=True, stateless=True,
+                                           security_settings=security)
+    meta = build_resource_metadata_url(f"{s.public_url}/mcp")
+    app.router.routes.append(Route(AGENT_PATH, endpoint=RequireAuthMiddleware(StreamableHTTPASGIApp(manager), [], meta)))
+    inner = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def lifespan(a):
+        async with inner(a), manager.run():
+            yield
+
+    app.router.lifespan_context = lifespan
 
 
 class RunnerLoop:

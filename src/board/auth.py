@@ -41,11 +41,29 @@ CREATE TABLE IF NOT EXISTS oauth_clients (client_id TEXT PRIMARY KEY, info_json 
 CREATE TABLE IF NOT EXISTS oauth_pending (req TEXT PRIMARY KEY, client_id TEXT, params_json TEXT, expires_at REAL);
 CREATE TABLE IF NOT EXISTS oauth_codes (code_hash TEXT PRIMARY KEY, data_json TEXT, expires_at REAL);
 CREATE TABLE IF NOT EXISTS oauth_tokens (token_hash TEXT PRIMARY KEY, kind TEXT, data_json TEXT, expires_at REAL);
+CREATE TABLE IF NOT EXISTS agent_keys (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, name TEXT NOT NULL,
+    side TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE, created_at REAL NOT NULL, last_used_at REAL, revoked_at REAL);
 """
+
+# Agent keys: for an always-on agent (OpenClaw or any other MCP client without a browser) that can't do the chat
+# apps' sign-in. The person makes one on the Settings page and picks which side it plays; the agent sends it as
+# "Authorization: Bearer rbk_...". Only its hash is kept. A key doesn't expire; revoking it stops it at once.
+AGENT_KEY_PREFIX = "rbk_"
+AGENT_SIDES = {"claude": "Claude", "gpt": "ChatGPT"}
+AGENT_CLIENT = "agent-key:"
+_USED_EVERY = 60  # how often a key's "last used" time is written
 
 
 def _h(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def agent_side(token: AccessToken | None) -> str | None:
+    """The side an agent key plays ("claude" or "gpt"), or None for a chat app's own sign-in."""
+    if token is None or not (token.client_id or "").startswith(AGENT_CLIENT):
+        return None
+    side = next((x.removeprefix("side:") for x in token.scopes if x.startswith("side:")), None)
+    return side if side in AGENT_SIDES else None
 
 
 def check_password(given: str, expected: str) -> bool:
@@ -182,12 +200,55 @@ class BoardOAuth:
                            refresh_token.subject or "owner")
 
     async def load_access_token(self, token: str) -> AccessToken | None:
+        if token.startswith(AGENT_KEY_PREFIX):
+            return self.agent_token(token)
         raw = self._load(token, "access")
         return AccessToken.model_validate_json(raw).model_copy(update={"token": token}) if raw else None
 
     async def revoke_token(self, token) -> None:
         with self._db() as c:
             c.execute("DELETE FROM oauth_tokens WHERE token_hash = ?", (_h(token.token),))
+
+
+    # --- agent keys --------------------------------------------------------------------------
+
+    def make_agent_key(self, user_id: int, name: str, side: str) -> str:
+        """A new key for one agent of `user_id`, playing `side`. Returned once; only its hash is kept."""
+        name = " ".join((name or "").split())[:60]
+        if not name:
+            raise ValueError("Give the agent a name, for example OpenClaw on the office PC.")
+        if side not in AGENT_SIDES:
+            raise ValueError("Pick the side the agent plays: Claude or ChatGPT.")
+        key = AGENT_KEY_PREFIX + secrets.token_urlsafe(32)
+        with self._db() as c:
+            c.execute("INSERT INTO agent_keys (user_id, name, side, key_hash, created_at) VALUES (?,?,?,?,?)",
+                      (user_id, name, side, _h(key), self.clock()))
+        return key
+
+    def agent_keys(self, user_id: int) -> list[dict]:
+        with self._db() as c:
+            c.row_factory = sqlite3.Row
+            rows = c.execute("SELECT id, name, side, created_at, last_used_at FROM agent_keys "
+                             "WHERE user_id = ? AND revoked_at IS NULL ORDER BY id", (user_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def revoke_agent_key(self, user_id: int, key_id: int) -> bool:
+        with self._db() as c:
+            return c.execute("UPDATE agent_keys SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL",
+                             (self.clock(), key_id, user_id)).rowcount == 1
+
+    def agent_token(self, key: str) -> AccessToken | None:
+        """The access an agent key gives: the same as a chat app's sign-in for that person, playing one side."""
+        now = self.clock()
+        with self._db() as c:
+            row = c.execute("SELECT id, user_id, side, last_used_at FROM agent_keys WHERE key_hash = ? "
+                            "AND revoked_at IS NULL", (_h(key),)).fetchone()
+            if not row:
+                return None
+            if row[3] is None or now - row[3] >= _USED_EVERY:
+                c.execute("UPDATE agent_keys SET last_used_at = ? WHERE id = ?", (now, row[0]))
+        return AccessToken(token=key, client_id=f"{AGENT_CLIENT}{row[0]}", scopes=["board", f"side:{row[2]}"],
+                           expires_at=None, subject=str(row[1]))
 
 
 class _Closing:
