@@ -11,7 +11,7 @@ from board import debates, team
 from board.models import Debate
 from board.notify import EmailSender
 from board.runner import flush_outbox
-from board.store import OWNER_ID, Store
+from board.store import OWNER_ID, SCHEMA_VERSION, Store
 from conftest import GOOD_BRIEF
 
 PEOPLE = [{"user_id": 2, "name": "Dana Lee"}, {"user_id": 3, "name": "Erin"}, {"user_id": 4, "name": "Dan Ito"}]
@@ -238,9 +238,9 @@ def test_an_old_board_file_gets_its_clients_and_keeps_old_notes_read(tmp_path):
     conn.commit()
     conn.close()
     store = Store(path)
-    assert store.backup is not None and store.backup.name.startswith("board.before-v6-")
+    assert store.backup is not None and store.backup.name.startswith(f"board.before-v{SCHEMA_VERSION}-")
     a, b = store.get_debate("d00000001"), store.get_debate("d00000002")
     assert a.client_id is not None and a.client_id == b.client_id and len(store.clients()) == 1
     c = store.comments("d00000001")[0]
     assert c.author_id is None and c.read_by == {"claude": 7, "gpt": 7} and not c.needs_reply_from("claude")
-    assert json.loads(sqlite3.connect(path).execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]) == 6
+    assert json.loads(sqlite3.connect(path).execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]) == SCHEMA_VERSION

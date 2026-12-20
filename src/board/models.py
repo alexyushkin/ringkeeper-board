@@ -189,3 +189,23 @@ class Debate:
     # Seconds the board was asleep or not running since the debate started (or was extended): its time limit
     # counts awake time only. Filled in from the sleeps table when the debate is read.
     asleep: float = 0.0
+
+
+@dataclass
+class SharedFile:
+    """One version of a file shared in a session or saved context: text and images are stored on the board (their
+    bytes in file_blobs), a Google file only as its link."""
+
+    id: int
+    owner_kind: str  # debate | context
+    owner_id: str  # the debate id, or the saved context's id
+    name: str
+    version: int
+    kind: str  # text | image | link
+    mime: str  # image/png, text/markdown, ...; "google" or "url" for a link
+    size: int
+    url: str = ""
+    created_by: str = ""
+    created_at: float = 0.0
+    note: str = ""
+    from_context: str = ""  # copied from this saved context when the session was opened with it

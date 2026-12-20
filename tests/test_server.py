@@ -95,7 +95,7 @@ def test_chat_app_can_open_and_follow_a_debate(board):
                                   {"title": "After-hours calls", "brief": GOOD_BRIEF, "mode": "handoff"}))
     assert set(tools) == {"open_debate", "follow_debate", "get_status", "get_conclusion", "add_comment",
                           "list_debates", "save_context", "list_contexts", "read_context", "extend_debate", "join_debate", "wait_for_turn",
-                          "post_turn"}
+                          "post_turn", "share_file", "list_files", "read_file", "compare_versions"}
     assert tools["read_context"].annotations.read_only_hint is True
     assert tools["follow_debate"].annotations.read_only_hint is True
     assert tools["open_debate"].annotations.destructive_hint is False

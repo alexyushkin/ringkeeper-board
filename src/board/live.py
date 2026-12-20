@@ -210,6 +210,7 @@ def join(store: Store, s: Settings, caller_app: str | None, debate_id: str = "",
     take_seat(store, d, me, project, chat, session)
     seat = store.seats(d.id)[me]
     from board.brief import Brief
+    from board.files import files_block
 
     brief = Brief.from_dict(d.brief).to_markdown()
     background = [doc.name for doc in store.documents(d.id) if doc.kind == "context"]
@@ -218,7 +219,8 @@ def join(store: Store, s: Settings, caller_app: str | None, debate_id: str = "",
             if d.mode == "tasks" else f"holds the {DISPLAY[me]} side of live debate {d.id}: {d.title}")
     rules = tasks.TASK_RULES if d.mode == "tasks" else LIVE_RULES
     return (f"This chat now {role}.\n\n"
-            f"The brief from the {DISPLAY[d.origin]} chat that opened it:\n\n{brief}\n{bg}\n{rules}\n"
+            f"The brief from the {DISPLAY[d.origin]} chat that opened it:\n\n{brief}\n{bg}{files_block(store, d.id)}\n"
+            f"{rules}\n"
             f"Now call wait_for_turn with debate_id \"{d.id}\" and handle \"{seat.handle}\"." + handle_line(d, seat))
 
 

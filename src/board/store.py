@@ -15,13 +15,14 @@ from typing import TYPE_CHECKING
 
 from board import transitions
 from board.grants import Check, Grant
-from board.models import Comment, Debate, DebateSettings, Decision, Document, SavedContext, Seat, ToolCall, Turn
+from board.models import (Comment, Debate, DebateSettings, Decision, Document, SavedContext, Seat, SharedFile,
+                          ToolCall, Turn)
 from board.transitions import TransitionRefused
 
 if TYPE_CHECKING:
     from board.sleep import Sleep
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 # Every row belongs to one user. A self-hosted board has a single user, the owner, with id 1; rows from
 # before accounts existed belong to the owner too.
@@ -292,6 +293,38 @@ CREATE TABLE IF NOT EXISTS sleep_debates (
     debate_id TEXT NOT NULL REFERENCES debates(id) ON DELETE CASCADE,
     PRIMARY KEY (sleep_id, debate_id)
 );
+-- Shared files (version 7): each version is a row; its bytes are a blob kept in 1 MB pieces, shared by copies.
+CREATE TABLE IF NOT EXISTS file_blobs (
+    id INTEGER PRIMARY KEY,
+    size INTEGER NOT NULL,
+    chunks INTEGER NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS file_chunks (
+    blob_id INTEGER NOT NULL,
+    n INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    PRIMARY KEY (blob_id, n)
+);
+CREATE TABLE IF NOT EXISTS files (
+    id INTEGER PRIMARY KEY,
+    owner_kind TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    key TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    blob_id INTEGER,
+    url TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    from_context TEXT NOT NULL DEFAULT '',
+    UNIQUE (owner_kind, owner_id, key, version)
+);
+CREATE INDEX IF NOT EXISTS files_owner ON files (owner_kind, owner_id, key, version);
 """
 
 DELIVERY_NOTIFY = "notify"  # the delivery target for the phone notification
@@ -1355,9 +1388,106 @@ class Store:
         return self._context(row) if row else None
 
     def delete_context(self, context_id: int) -> bool:
+        """Deletes a saved context with its files (and the stored bytes no other file uses)."""
         where, args = self._mine()
         with self._conn() as c:
-            return c.execute("DELETE FROM saved_contexts WHERE id = ?" + where, (context_id, *args)).rowcount == 1
+            gone = c.execute("DELETE FROM saved_contexts WHERE id = ?" + where, (context_id, *args)).rowcount == 1
+            if gone:
+                self.delete_files_of("context", str(context_id), c=c)
+            return gone
+
+    # --- shared files and images (files.py has the checks) -------------------------------------
+
+    CHUNK = 1024 * 1024  # bytes per stored piece
+
+    @staticmethod
+    def _file(r: sqlite3.Row) -> SharedFile:
+        return SharedFile(id=r["id"], owner_kind=r["owner_kind"], owner_id=r["owner_id"], name=r["name"],
+                          version=r["version"], kind=r["kind"], mime=r["mime"], size=r["size"], url=r["url"],
+                          created_by=r["created_by"], created_at=r["created_at"], note=r["note"],
+                          from_context=r["from_context"])
+
+    def files_of(self, kind: str, owner_id: str) -> list[SharedFile]:
+        """Every version of the files of one session or saved context, newest version of each name first. The
+        caller has already checked that this user may see that session or context."""
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM files WHERE owner_kind = ? AND owner_id = ? ORDER BY key, version DESC",
+                             (kind, str(owner_id))).fetchall()
+        return [self._file(r) for r in rows]
+
+    def file_named(self, kind: str, owner_id: str, key: str, version: int | None = None) -> SharedFile | None:
+        with self._conn() as c:
+            if version:
+                row = c.execute("SELECT * FROM files WHERE owner_kind = ? AND owner_id = ? AND key = ? AND version = ?",
+                                (kind, str(owner_id), key, version)).fetchone()
+            else:
+                row = c.execute("""SELECT * FROM files WHERE owner_kind = ? AND owner_id = ? AND key = ?
+                                   ORDER BY version DESC LIMIT 1""", (kind, str(owner_id), key)).fetchone()
+        return self._file(row) if row else None
+
+    def file_by_id(self, file_id: int) -> SharedFile | None:
+        """One file by its id, for the board page (which checks access on its session or saved context)."""
+        with self._conn() as c:
+            row = c.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
+        return self._file(row) if row else None
+
+    def file_data(self, file_id: int) -> bytes:
+        with self._conn() as c:
+            row = c.execute("SELECT blob_id FROM files WHERE id = ?", (file_id,)).fetchone()
+            if not row or row["blob_id"] is None:
+                return b""
+            parts = c.execute("SELECT data FROM file_chunks WHERE blob_id = ? ORDER BY n", (row["blob_id"],)).fetchall()
+        return b"".join(bytes(p["data"]) for p in parts)
+
+    def files_bytes(self) -> int:
+        """Bytes all the board's files take together (copies share their bytes, so they count once)."""
+        with self._conn() as c:
+            return int(c.execute("SELECT COALESCE(SUM(size), 0) FROM file_blobs").fetchone()[0])
+
+    def add_file(self, kind: str, owner_id: str, name: str, key: str, file_kind: str, mime: str, data: bytes | None,
+                 url: str, by: str, note: str) -> int:
+        """Stores a file as the next version of its name, in one transaction. Returns the version."""
+        now = self.clock()
+        with self._conn() as c:
+            version = c.execute("SELECT COALESCE(MAX(version), 0) FROM files WHERE owner_kind = ? AND owner_id = ? "
+                                "AND key = ?", (kind, str(owner_id), key)).fetchone()[0] + 1
+            blob = None
+            if data is not None:
+                n = max(1, -(-len(data) // self.CHUNK))
+                blob = c.execute("INSERT INTO file_blobs (size, chunks, created_at) VALUES (?,?,?)",
+                                 (len(data), n, now)).lastrowid
+                c.executemany("INSERT INTO file_chunks (blob_id, n, data) VALUES (?,?,?)",
+                              [(blob, i, data[i * self.CHUNK:(i + 1) * self.CHUNK]) for i in range(n)])
+            c.execute("""INSERT INTO files (owner_kind, owner_id, name, key, version, kind, mime, size, blob_id, url,
+                         created_by, created_at, note) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                      (kind, str(owner_id), name, key, version, file_kind, mime, len(data) if data is not None else 0,
+                       blob, url, by[:200], now, note))
+        return version
+
+    def copy_context_files(self, debate_id: str, context_id: int, context_name: str) -> int:
+        """Gives a session copies of a saved context's files. The copies share the stored bytes."""
+        with self._conn() as c:
+            return c.execute("""INSERT OR IGNORE INTO files (owner_kind, owner_id, name, key, version, kind, mime, size,
+                                blob_id, url, created_by, created_at, note, from_context)
+                                SELECT 'debate', ?, name, key, version, kind, mime, size, blob_id, url, created_by,
+                                created_at, note, ? FROM files WHERE owner_kind = 'context' AND owner_id = ?""",
+                             (debate_id, context_name, str(context_id))).rowcount
+
+    def delete_files_of(self, kind: str, owner_id: str, c: sqlite3.Connection | None = None) -> int:
+        """Deletes every file of a session or saved context, and the stored bytes no file uses any more."""
+        with self._use(c) as c:
+            n = c.execute("DELETE FROM files WHERE owner_kind = ? AND owner_id = ?", (kind, str(owner_id))).rowcount
+            c.execute("DELETE FROM file_chunks WHERE blob_id NOT IN (SELECT blob_id FROM files WHERE blob_id IS NOT NULL)")
+            c.execute("DELETE FROM file_blobs WHERE id NOT IN (SELECT blob_id FROM files WHERE blob_id IS NOT NULL)")
+        return n
+
+    def delete_debate(self, debate_id: str) -> bool:
+        """Deletes a session: its turns, seats, comments, documents, notifications and files go (the tables that
+        point at it go with it). Approvals and write checks stay on record."""
+        with self._conn() as c:
+            self._guard(c, debate_id)
+            self.delete_files_of("debate", debate_id, c=c)
+            return c.execute("DELETE FROM debates WHERE id = ?", (debate_id,)).rowcount == 1
 
     # --- live debates: which chat holds each side ----------------------------------------
 
