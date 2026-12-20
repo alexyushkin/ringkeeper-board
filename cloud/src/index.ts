@@ -1,9 +1,6 @@
 import { OAuthProvider } from "@cloudflare/workers-oauth-provider";
 import type { OAuthHelpers } from "@cloudflare/workers-oauth-provider";
-import { createMcpHandler } from "agents/mcp/server";
 import { SCOPE, authorize } from "./signin";
-import { createServer } from "./tools";
-import { requestInfo } from "./request";
 import { APP_JS, html } from "./web";
 import { sameOrigin } from "./session";
 import { boardPages } from "./pages";
@@ -20,12 +17,16 @@ const providers = new Map<string, OAuthProvider<Env>>();
 function providerFor(origin: string): OAuthProvider<Env> {
   let provider = providers.get(origin);
   if (!provider) {
-    const mcp = createMcpHandler(() => createServer(origin));
     provider = new OAuthProvider<Env>({
       apiRoute: "/mcp",
       apiHandler: {
-        fetch: (request, env, ctx) =>
-          requestInfo.run({ openaiSession: (request.headers.get("x-openai-session") ?? "").slice(0, 200) }, () => mcp(request, env, ctx)),
+        // The sign-in is checked here; the tools run in the board's storage (see Board.fetch).
+        fetch: (request, env, ctx) => {
+          const headers = new Headers(request.headers);
+          headers.set("x-board-props", JSON.stringify((ctx as unknown as { props?: unknown }).props ?? {}));
+          headers.set("x-board-origin", origin);
+          return (env as Env).BOARD.getByName("main").fetch(new Request(request, { headers }));
+        },
       },
       defaultHandler: { fetch: (request, env) => site(request, env as Ctx["env"]) },
       authorizeEndpoint: "/authorize",

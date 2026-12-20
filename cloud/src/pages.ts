@@ -18,7 +18,7 @@ export type BoardApi = {
   [K in "signInLocked" | "wrongPassword" | "rightPassword" | "sessionOk" | "isTeammate" | "myClients" | "listView" | "topic" | "sendTest"
     | "contextsView" | "deleteContextAs" | "grantsViewAs" | "newCheckKey" | "decideWriteAs" | "revokeAs" | "debateView" | "comment"
     | "control" | "decideSteps" | "person" | "clients" | "teamView" | "addClient" | "renameClient" | "invite" | "setRole" | "remove"
-    | "signInFor" | "signInLink" | "linkInfo" | "useLink" | "updatePerson" | "email"]: (...args: any[]) => Maybe<any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+    | "signInFor" | "signInLink" | "linkInfo" | "useLink" | "updatePerson" | "email" | "fileForPage" | "shareFileAs" | "deleteDebateAs"]: (...args: any[]) => Maybe<any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 };
 
 const redirect = (to: string, headers = new Headers()) => {
@@ -141,6 +141,37 @@ export async function boardPages(request: Request, b: BoardApi, password: string
     return teamRoutes(request, b, path, base, emailOn);
   }
 
+  const fm = path.match(/^\/files\/(\d+)$/);
+  if (fm && request.method === "GET") {
+    const r: PageResult<{ file: { name: string; mime: string; kind: string; url: string }; bytes: Uint8Array }> = await b.fileForPage(uid, Number(fm[1]));
+    if (!r.ok) return notFound(owner);
+    const { file, bytes } = r.value;
+    if (file.kind === "link") return redirect(file.url);
+    const download = url.searchParams.get("download") === "1";
+    const type = file.kind === "text" ? "text/plain; charset=utf-8" : file.mime;
+    const headers = new Headers({
+      "Content-Type": type, "Cache-Control": "private, max-age=300", "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox",
+      "Content-Disposition": `${download ? "attachment" : "inline"}; filename="${file.name.replace(/[^\w.\- ]/g, "_")}"`,
+    });
+    return new Response(bytes, { headers });
+  }
+  const up = path.match(/^\/d\/(d[0-9a-f]{8})\/(files|delete)$/);
+  if (up && request.method === "POST") {
+    const [, id, what] = up;
+    if (what === "delete") {
+      const r: PageResult = await b.deleteDebateAs(uid, id);
+      return r.ok ? redirect("/?done=deleted") : failed(r, owner, `/d/${id}`);
+    }
+    const form = await formOf(request);
+    const file = form.get("file");
+    const view = async (error: string) => { const v = await b.debateView(id, uid); return v ? debatePage(v, error) : notFound(owner); };
+    if (!file || typeof file === "string") return view("Pick a file to add.");
+    const name = String(form.get("name") ?? "").trim() || (file as File).name || "file";
+    const r: PageResult<string> = await b.shareFileAs(uid, id, name, new Uint8Array(await (file as File).arrayBuffer()), String(form.get("note") ?? ""), base);
+    if (!r.ok) return r.kind === "invalid" ? view(r.message) : failed(r, owner, `/d/${id}`);
+    return redirect(`/d/${id}`);
+  }
   const m = path.match(/^\/d\/(d[0-9a-f]{8})(\/live|\/stop|\/pause|\/resume|\/finalize|\/note|\/comment|\/approve|\/decline)?$/);
   if (!m) return notFound(owner);
   const [, id, action] = m;

@@ -1,6 +1,8 @@
 import { DISPLAY } from "./rules";
 import { ENDED, STATUS_WORDS, offered } from "./transitions";
 import type { DebateView, SavedContext } from "./board";
+import type { SharedFile } from "./core";
+import { sizeText, typeWord } from "./files";
 import { envChanged, envLabel, envMismatch, person, scopeLabel, scopeMeans } from "./grants";
 import { CAN, COMMENT_HINT, ROLES } from "./team";
 import type { Role } from "./team";
@@ -23,12 +25,14 @@ button{background:var(--accent);border:0;color:#fff;cursor:pointer}button.second
 textarea{width:100%;min-height:4.5rem}.row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}
 .what{display:grid;grid-template-columns:max-content 1fr;gap:.2rem 1rem;margin:.5rem 0}.what dt{color:var(--muted)}.what dd{margin:0}
 button[disabled]{opacity:.45;cursor:not-allowed}
-.turn{white-space:pre-wrap;overflow-wrap:anywhere}ul.list{list-style:none;padding:0;margin:0}ul.list li{padding:.6rem 0;border-bottom:1px solid var(--line)}`;
+.turn{white-space:pre-wrap;overflow-wrap:anywhere}
+.files{display:grid;grid-template-columns:repeat(auto-fill,minmax(11rem,1fr));gap:.75rem;margin:.5rem 0}.file{border:1px solid var(--line);border-radius:10px;padding:.5rem}
+.file img{display:block;width:100%;height:9rem;object-fit:contain;background:#fff;border-radius:6px}.drop{border:2px dashed var(--line);border-radius:10px;padding:.75rem;margin:.5rem 0}.drop.over{border-color:var(--accent)}ul.list{list-style:none;padding:0;margin:0}ul.list li{padding:.6rem 0;border-bottom:1px solid var(--line)}`;
 
 export function html(title: string, body: string, opts: { signedIn?: boolean; status?: number; headers?: Headers; owner?: boolean } = {}): Response {
   const headers = opts.headers ?? new Headers();
   headers.set("Content-Type", "text/html; charset=utf-8");
-  headers.set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'");
+  headers.set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'");
   headers.set("X-Frame-Options", "DENY");
   headers.set("Referrer-Policy", "same-origin");
   headers.set("Cache-Control", "no-store");
@@ -43,7 +47,13 @@ export function html(title: string, body: string, opts: { signedIn?: boolean; st
 }
 
 /** Shows times in the reader's own time zone, and keeps a debate page up to date. */
-export const APP_JS = `document.querySelectorAll("time[datetime]").forEach(function(t){t.textContent=new Date(t.getAttribute("datetime")).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"});});
+export const APP_JS = `var drop=document.getElementById("drop");
+if(drop){var inp=drop.querySelector("input[type=file]"),frm=drop.closest("form");var put=function(files){if(!files||!files.length)return;var dt=new DataTransfer();dt.items.add(files[0]);inp.files=dt.files;frm.submit();};
+["dragenter","dragover"].forEach(function(e){drop.addEventListener(e,function(ev){ev.preventDefault();drop.classList.add("over");});});
+["dragleave","drop"].forEach(function(e){drop.addEventListener(e,function(ev){ev.preventDefault();drop.classList.remove("over");});});
+drop.addEventListener("drop",function(ev){put(ev.dataTransfer&&ev.dataTransfer.files);});
+document.addEventListener("paste",function(ev){var t=ev.target;if(t&&(t.tagName==="TEXTAREA"||t.tagName==="INPUT"))return;var f=ev.clipboardData&&ev.clipboardData.files;if(f&&f.length){ev.preventDefault();put(f);}});}
+document.querySelectorAll("time[datetime]").forEach(function(t){t.textContent=new Date(t.getAttribute("datetime")).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"});});
 var live=document.getElementById("live");
 if(live&&live.dataset.src){setInterval(function(){if(live.contains(document.activeElement))return;fetch(live.dataset.src,{credentials:"same-origin"}).then(function(r){return r.ok?r.text():null}).then(function(t){if(t!==null&&t!==live.innerHTML){live.innerHTML=t;live.querySelectorAll("time[datetime]").forEach(function(x){x.textContent=new Date(x.getAttribute("datetime")).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"});});}}).catch(function(){});},10000);}`;
 
@@ -256,6 +266,29 @@ ${waiting.map((g) => requestCard(g, "/approvals", may(g))).join("")}
 ${owner ? `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Ringkeeper Connect's check key</h2>${key}<form method="post" action="/approvals/key"><button class="secondary">Make a new key</button></form></div>` : ""}`, { signedIn: true, owner });
 }
 
+/** The session's Files panel: the latest version of each file, its older versions, and a place to drop or paste a new one. */
+export function filesPanel(id: string, files: SharedFile[], canAdd: boolean): string {
+  const byName = new Map<string, SharedFile[]>();
+  for (const f of files) {
+    const k = f.name.toLowerCase();
+    byName.set(k, [...(byName.get(k) ?? []), f]);
+  }
+  const cards = [...byName.values()].map((vs) => {
+    const f = vs[0];
+    const show = f.kind === "image" ? `<a href="/files/${f.id}"><img src="/files/${f.id}" alt="${escape(f.name)}" loading="lazy"></a>`
+      : f.kind === "link" ? `<p><a href="${escape(f.url)}" rel="noreferrer noopener" target="_blank">Open the link</a></p>` : "";
+    const older = vs.slice(1).map((o) => `<a href="/files/${o.id}">v${o.version}</a>`).join(" ");
+    return `<div class="file">${show}<strong>${escape(f.name)}</strong> <span class="pill">v${f.version}</span>
+<div class="muted" style="font-size:.85rem">${escape(typeWord(f.kind, f.mime))}${f.kind === "link" ? "" : `, ${escape(sizeText(f.size))}`} · ${escape(f.createdBy || "someone")} · ${time(f.createdAt)}${f.fromContext ? ` · from "${escape(f.fromContext)}"` : ""}</div>
+${f.note ? `<div style="font-size:.9rem">${escape(f.note)}</div>` : ""}
+<div class="row" style="font-size:.85rem">${f.kind === "link" ? "" : `<a href="/files/${f.id}?download=1">Download</a>`}${f.kind === "text" ? `<a href="/files/${f.id}">Open</a>` : ""}${older ? `<span class="muted">Older: ${older}</span>` : ""}</div></div>`;
+  }).join("");
+  const add = canAdd ? `<form method="post" action="/d/${escape(id)}/files" enctype="multipart/form-data"><div class="drop" id="drop">
+<p class="muted" style="margin:0 0 .4rem">Drop a file here, paste an image, or pick one. Images up to the board's limit (5 MB unless changed), text files up to 1 MB. Every chat in the session can read it.</p>
+<p class="row" style="margin:0"><input type="file" name="file" required><input name="name" placeholder="Name (optional)" maxlength="120"><input name="note" placeholder="Note (optional)" maxlength="500"><button>Add file</button></p></div></form>` : "";
+  return `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Files</h2>${files.length ? `<div class="files">${cards}</div>` : `<p class="muted">No files yet. A chat shares one with share_file, or add one here.</p>`}${add}</div>`;
+}
+
 export function debatePage(v: DebateView, error = ""): Response {
   const d = v.debate;
   const b = d.brief;
@@ -274,10 +307,12 @@ ${CAN.control.includes(v.role) ? buttons(d) : ""}</div>`;
 ${error ? `<p class="error">${escape(error)}</p>` : ""}
 <div id="live" data-src="/d/${escape(d.id)}/live">${thread(v)}</div>
 ${controls}
+${filesPanel(d.id, v.files ?? [], CAN.comment.includes(v.role))}
 <div class="card"><details><summary>Brief</summary><h3 style="font-size:1rem">Summary</h3><div class="turn">${escape(b.summary)}</div>
 <h3 style="font-size:1rem">Goal</h3><div class="turn">${escape(b.goal)}</div><h3 style="font-size:1rem">Decisions so far</h3>${list(b.decisions_so_far)}
 <h3 style="font-size:1rem">Open questions</h3>${list(b.open_questions)}<h3 style="font-size:1rem">Constraints</h3>${list(b.constraints)}
-${d.focus ? `<h3 style="font-size:1rem">Focus</h3><div class="turn">${escape(d.focus)}</div>` : ""}</details>${docs}</div>`, { signedIn: true, owner: v.role === "Owner" });
+${d.focus ? `<h3 style="font-size:1rem">Focus</h3><div class="turn">${escape(d.focus)}</div>` : ""}</details>${docs}</div>
+${ended && v.role === "Owner" ? `<form method="post" action="/d/${escape(d.id)}/delete"><p><button class="secondary">Delete this session</button> <span class="muted">Deletes its turns, comments, documents and files. Approvals stay on record.</span></p></form>` : ""}`, { signedIn: true, owner: v.role === "Owner" });
 }
 
 const ROLE_HELP: Record<string, string> = {

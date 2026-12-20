@@ -1,6 +1,10 @@
 import { DurableObject } from "cloudflare:workers";
+import { createMcpHandler } from "agents/mcp/server";
 import { BoardCore } from "./core";
-import type { ContextArgs, Message, OpenArgs, OutboxItem, Value } from "./core";
+import type { ContextArgs, FileLimits, Message, OpenArgs, OutboxItem, ShareArgs, Value } from "./core";
+import { DEFAULT_IMAGE_MB, DEFAULT_TOTAL_MB, MB } from "./files";
+import { createServer } from "./tools";
+import { requestInfo } from "./request";
 import { asResult, asResultAsync } from "./result";
 export type { PageResult } from "./result";
 import type { CheckRequest } from "./grants";
@@ -59,8 +63,31 @@ export class Board extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    const sql = (q: string, ...args: Value[]) => ctx.storage.sql.exec(q, ...(args as SqlStorageValue[])).toArray() as Record<string, Value>[];
+    // Bytes go to SQLite as an ArrayBuffer of their own length.
+    const sql = (q: string, ...args: Value[]) => ctx.storage.sql.exec(q, ...(args.map((a) => (a instanceof Uint8Array ? a.slice().buffer : a)) as SqlStorageValue[])).toArray() as Record<string, Value>[];
     this.core = new BoardCore(sql, Date.now, (fn) => ctx.storage.transactionSync(fn));
+  }
+
+  private mcp?: { origin: string; handle: (request: Request, env: Env, ctx: ExecutionContext) => Promise<Response> };
+
+  /** The chat tools, run here rather than in the Worker: showing images takes more computing time than the free plan
+   * gives a Worker request (10 ms), and a Durable Object request may use much more. The Worker has already checked the
+   * app's sign-in and passes what it said about itself in x-board-props; only the Worker can reach this. */
+  async fetch(request: Request): Promise<Response> {
+    let props: Record<string, unknown> = {};
+    try { props = JSON.parse(request.headers.get("x-board-props") || "{}"); } catch { /* none */ }
+    const origin = request.headers.get("x-board-origin") || new URL(request.url).origin;
+    if (!this.mcp || this.mcp.origin !== origin) this.mcp = { origin, handle: createMcpHandler(() => createServer(origin, () => this)) };
+    const ctx = { waitUntil: (p: Promise<unknown>) => this.ctx.waitUntil(p), passThroughOnException() {}, props } as unknown as ExecutionContext;
+    const session = (request.headers.get("x-openai-session") ?? "").slice(0, 200);
+    return requestInfo.run({ openaiSession: session }, () => this.mcp!.handle(request, this.env, ctx));
+  }
+
+  /** The file size limits: MAX_IMAGE_MB per image (default 5) and MAX_FILES_MB for all files together (default 1024). */
+  limits(): FileLimits {
+    const e = this.env as unknown as Record<string, string | undefined>;
+    const n = (v: string | undefined, d: number) => (Number(v) > 0 ? Number(v) : d);
+    return { imageBytes: n(e.MAX_IMAGE_MB, DEFAULT_IMAGE_MB) * MB, totalBytes: n(e.MAX_FILES_MB, DEFAULT_TOTAL_MB) * MB };
   }
 
   /** Sends what's waiting in the outbox (a failed one stays and is tried again later), and keeps the timer
@@ -135,6 +162,14 @@ export class Board extends DurableObject<Env> {
   saveContext(app: App | null, a: ContextArgs, base: string) { return this.run(base, () => this.core.saveContext(app, a)); }
   listContexts(search: string, app: App | undefined, base: string) { return this.run(base, () => this.core.listContexts(search, app)); }
   readContext(name: string, app: App | undefined, base: string) { return this.run(base, () => this.core.readContext(name, app)); }
+  shareFile(app: App | null, a: ShareArgs, base: string) { return this.run(base, () => this.core.shareFile(app, a, this.limits())); }
+  listFiles(debateId: string | undefined, context: string | undefined, base: string) { return this.run(base, () => this.core.listFiles(debateId, context)); }
+  readFile(debateId: string | undefined, context: string | undefined, name: string, version: number, offset: number, part: number, base: string) {
+    return this.run(base, () => this.core.readFile(debateId, context, name, version, offset, part));
+  }
+  compareVersions(debateId: string | undefined, context: string | undefined, name: string, from: number, to: number, base: string) {
+    return this.run(base, () => this.core.compareVersions(debateId, context, name, from, to));
+  }
 
   // --- board page, as a person (the Owner is user 1) ---
   listView(userId: number) { return this.core.listView(userId); }
@@ -147,6 +182,11 @@ export class Board extends DurableObject<Env> {
   decideWriteAs(userId: number, id: number, approve: boolean, scope: string, note: string, base: string) { return this.run(base, () => asResult(() => this.core.pageDecideWrite(userId, id, approve, scope, note))); }
   revokeAs(userId: number, id: number, base: string) { return this.run(base, () => asResult(() => this.core.pageRevoke(userId, id))); }
   deleteContextAs(userId: number, id: number) { return asResult(() => this.core.pageDeleteContext(userId, id)); }
+  fileForPage(userId: number, fileId: number) { return asResult(() => this.core.fileForPage(userId, fileId)); }
+  shareFileAs(userId: number, id: string, name: string, bytes: Uint8Array, note: string, base: string) {
+    return this.run(base, () => asResult(() => this.core.pageShareFile(userId, id, name, bytes, note, this.limits())));
+  }
+  deleteDebateAs(userId: number, id: string) { return asResult(() => this.core.pageDeleteDebate(userId, id)); }
   grantsViewAs(userId: number) { return this.core.grantsView(userId); }
 
   // --- team rooms ---
