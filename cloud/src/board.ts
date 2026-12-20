@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { createMcpHandler } from "agents/mcp/server";
 import { BoardCore } from "./core";
-import type { ContextArgs, FileLimits, Message, OpenArgs, OutboxItem, ShareArgs, Value } from "./core";
+import type { ContextArgs, FileLimits, Message, OpenArgs, OutboxItem, ShareArgs, Switches, Value } from "./core";
 import { DEFAULT_IMAGE_MB, DEFAULT_TOTAL_MB, MB } from "./files";
 import { createServer } from "./tools";
 import { requestInfo } from "./request";
@@ -66,6 +66,8 @@ export class Board extends DurableObject<Env> {
     // Bytes go to SQLite as an ArrayBuffer of their own length.
     const sql = (q: string, ...args: Value[]) => ctx.storage.sql.exec(q, ...(args.map((a) => (a instanceof Uint8Array ? a.slice().buffer : a)) as SqlStorageValue[])).toArray() as Record<string, Value>[];
     this.core = new BoardCore(sql, Date.now, (fn) => ctx.storage.transactionSync(fn));
+    const most = Number((env as unknown as Record<string, string | undefined>).MAX_SEATS);
+    if (most >= 2) this.core.maxSeats = Math.min(most, 12);
   }
 
   private mcp?: { origin: string; handle: (request: Request, env: Env, ctx: ExecutionContext) => Promise<Response> };
@@ -162,6 +164,12 @@ export class Board extends DurableObject<Env> {
   saveContext(app: App | null, a: ContextArgs, base: string) { return this.run(base, () => this.core.saveContext(app, a)); }
   listContexts(search: string, app: App | undefined, base: string) { return this.run(base, () => this.core.listContexts(search, app)); }
   readContext(name: string, app: App | undefined, base: string) { return this.run(base, () => this.core.readContext(name, app)); }
+  setMyJob(app: App, id: string, handle: string, job: string, base: string) { return this.run(base, () => this.core.setMyJob(app, id, handle, job)); }
+  setSeatJob(app: App, id: string, handle: string, seat: string, job: string | undefined, sw: Switches, words: string, base: string) {
+    return this.run(base, () => this.core.setSeatJob(app, id, handle, seat, job, sw, words));
+  }
+  addSeat(app: App, id: string, handle: string, a: Parameters<BoardCore["addSeat"]>[3], base: string) { return this.run(base, () => this.core.addSeat(app, id, handle, a)); }
+  postAsMe(app: App, id: string, handle: string, words: string, to: string, base: string) { return this.run(base, () => this.core.postAsMe(app, id, handle, words, to)); }
   shareFile(app: App | null, a: ShareArgs, base: string) { return this.run(base, () => this.core.shareFile(app, a, this.limits())); }
   listFiles(debateId: string | undefined, context: string | undefined, base: string) { return this.run(base, () => this.core.listFiles(debateId, context)); }
   readFile(debateId: string | undefined, context: string | undefined, name: string, version: number, offset: number, part: number, base: string) {
@@ -187,6 +195,11 @@ export class Board extends DurableObject<Env> {
     return this.run(base, () => asResult(() => this.core.pageShareFile(userId, id, name, bytes, note, this.limits())));
   }
   deleteDebateAs(userId: number, id: string) { return asResult(() => this.core.pageDeleteDebate(userId, id)); }
+  setSeatAs(userId: number, id: string, key: string, job: string, sw: Switches, base: string) { return this.run(base, () => asResult(() => this.core.pageSetSeat(userId, id, key, job, sw))); }
+  undoJobAs(userId: number, id: string, key: string, base: string) { return this.run(base, () => asResult(() => this.core.pageUndoJob(userId, id, key))); }
+  acceptAnywayAs(userId: number, id: string, note: string, base: string) { return this.run(base, () => asResult(() => this.core.pageAcceptAnyway(userId, id, note))); }
+  sendBackAs(userId: number, id: string, note: string, base: string) { return this.run(base, () => asResult(() => this.core.pageSendBack(userId, id, note))); }
+  checkAs(userId: number, id: string, verdict: string, notes: string, changes: string, base: string) { return this.run(base, () => asResult(() => this.core.pageCheckAs(userId, id, verdict, notes, changes))); }
   grantsViewAs(userId: number) { return this.core.grantsView(userId); }
 
   // --- team rooms ---

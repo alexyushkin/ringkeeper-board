@@ -199,6 +199,22 @@ function checkEvent(c: Check): { at: number; html: string } {
   return { at: c.createdAt, html: `<div class="card"><strong>${escape(head)}</strong>${ran} <span class="muted">· ${time(c.createdAt)} · ${escape(c.id)}</span><div class="turn muted">${escape(c.message)}</div></div>` };
 }
 
+/** A result being checked, or flagged for the user: Accept anyway, Send back, and a person seat's own check. */
+function reviewCard(v: DebateView, name: (k: string) => string, canApprove: boolean): string {
+  const d = v.debate;
+  const id = escape(d.id);
+  const flagged = d.status === "flagged";
+  const mine = v.seats.find((s) => s.kind === "person" && s.userId === v.viewerId && v.pendingChecks.includes(s.key));
+  const head = flagged ? `Waiting for you: ${escape(d.waitReason || "a checker wants you to look at the latest result")}` : `Being checked by ${escape(v.pendingChecks.map(name).join(" and ") || "the checkers")}`;
+  const buttons = canApprove ? `<form method="post" action="/d/${id}/accept-anyway"><label>Optional note<textarea name="note" maxlength="1000"></textarea></label>
+<p class="row"><button>Accept anyway</button>${flagged ? ` <button class="secondary" formaction="/d/${id}/send-back">Send back</button>` : ""}</p></form>
+<p class="muted" style="font-size:.85rem">Accept anyway gives the result to the lead now and is logged. Send back returns it to the worker with your note. Stop is below.</p>` : "";
+  const check = mine ? `<form method="post" action="/d/${id}/check"><h3 style="font-size:1rem">Your check, as ${escape(mine.label)}</h3>
+<p class="row"><label><input type="radio" name="verdict" value="pass" required> Pass</label><label><input type="radio" name="verdict" value="fix"> Fix</label><label><input type="radio" name="verdict" value="flag"> Flag for me later</label></p>
+<label>Notes<textarea name="notes" required maxlength="4000"></textarea></label><label>Changes (for fix, one per line)<textarea name="changes" maxlength="4000"></textarea></label><p><button>Post my check</button></p></form>` : "";
+  return `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">${head}</h2>${buttons}${check}</div>`;
+}
+
 /** The part of a debate page that refreshes itself. */
 export function thread(v: DebateView): string {
   const d = v.debate;
@@ -230,11 +246,12 @@ ${canApprove ? `<form method="post" action="/d/${escape(d.id)}/approve"><label>O
 <p class="row"><button>Approve</button> <button class="secondary" formaction="/d/${escape(d.id)}/decline">Decline</button></p></form>
 <p class="muted">Only the Owner or this client's Approver can approve these. The chats cannot, and a comment saying "approved" doesn't count.</p>` : WAIT_FOR_APPROVER}</div>`
     : "";
+  const review = (d.status === "in_review" || d.status === "flagged") ? reviewCard(v, name, canApprove) : "";
   const word = d.mode === "tasks" && d.status === "running" ? "Working" : STATUS_WORDS[d.status];
   const back = `/d/${d.id}`;
   const requests = v.requests.map((g) => requestCard(g, back, canApprove)).join("");
   const grants = v.grants.length ? `<div class="card"><h2 style="font-size:1.05rem;margin-top:0">Approved writes in this session</h2><ul class="list">${v.grants.map((g) => grantRow(g, back, "", canApprove)).join("")}</ul></div>` : "";
-  return `${requests}${approval}${grants}<div class="card"><p style="margin-top:0"><span class="pill">${escape(word)}</span> ${escape(reason)}</p>
+  return `${requests}${review}${approval}${grants}<div class="card"><p style="margin-top:0"><span class="pill">${escape(word)}</span> ${escape(reason)}</p>
 ${v.outcome && d.status === "done" ? `<p><strong>${escape(v.outcome)}</strong></p>` : ""}
 <ul>${seats}</ul><p class="muted">${d.mode === "tasks" ? `Task session, up to ${d.settings.maxRounds} task(s)` : `Up to ${d.settings.maxRounds} round(s)`}. Started ${time(d.createdAt)} from ${escape(name(d.origin))}.</p>
 ${ended ? "" : `<p class="muted">If a chat stopped (its reply ended or you closed it), open it and say "continue the board debate ${escape(d.id)}".</p>`}</div>
@@ -291,6 +308,38 @@ ${f.note ? `<div style="font-size:.9rem">${escape(f.note)}</div>` : ""}
   return `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Files</h2>${files.length ? `<div class="files">${cards}</div>` : `<p class="muted">No files yet. A chat shares one with share_file, or add one here.</p>`}${add}</div>`;
 }
 
+const SWITCH_LABELS: [keyof Pick<DebateView["seats"][number], "givesWork" | "mustPass" | "seesEveryVersion" | "runsHeadless">, string, string][] = [
+  ["givesWork", "gives_out_work", "Gives out work"], ["mustPass", "must_pass", "Must pass results"],
+  ["seesEveryVersion", "every_version", "Must see every version"], ["runsHeadless", "runs_on_its_own", "Runs on its own"],
+];
+
+/** Each seat with its job and switches; the Owner can change them, and undo a change another seat made. */
+export function seatsPanel(v: DebateView): string {
+  const d = v.debate;
+  const owner = v.role === "Owner";
+  const ended = ENDED.includes(d.status);
+  const rows = v.seats.map((s) => {
+    const kind = s.kind === "person" ? "person on the board page" : s.kind === "headless" ? "runs on its own" : s.kind === "code" ? "Claude Code" : `${s.app === "gpt" ? "ChatGPT" : "Claude"} chat`;
+    const role = s.key === d.origin ? (d.mode === "tasks" ? "lead" : "opened it") : s.key === d.partner ? (d.mode === "tasks" ? "does the work" : "other side") : "";
+    const on = SWITCH_LABELS.filter(([k]) => s[k]).map(([, , label]) => label).join(", ");
+    const view = `<strong>${escape(s.label)}</strong> <span class="muted">(${escape(kind)}${role ? `, ${role}` : ""})</span>
+<div>${s.job ? `Job: “${escape(s.job)}”` : `<span class="muted">No job set.</span>`}${s.jobBy ? ` <span class="muted">· set by ${escape(s.jobBy)}${s.jobAt ? `, ${time(s.jobAt)}` : ""}</span>` : ""}</div>
+${on ? `<div class="muted" style="font-size:.9rem">${escape(on)}</div>` : ""}`;
+    if (!owner || ended) return `<li>${view}</li>`;
+    const boxes = SWITCH_LABELS.map(([k, name, label]) => {
+      const off = name === "runs_on_its_own" && !v.headless;
+      return `<label style="margin-right:.75rem"><input type="checkbox" name="${name}" value="1"${s[k] ? " checked" : ""}${off ? ` disabled title="Runs on its own needs the Docker board"` : ""}> ${label}</label>`;
+    }).join("");
+    const undo = s.jobUndo != null ? `<form method="post" action="/d/${escape(d.id)}/seat/${escape(s.key)}/undo" style="margin:.25rem 0"><button class="secondary">Undo the last change</button></form>` : "";
+    return `<li>${view}<details><summary>Change</summary><form method="post" action="/d/${escape(d.id)}/seat/${escape(s.key)}">
+<label>Job, in your words<textarea name="job" maxlength="2000">${escape(s.job)}</textarea></label><p class="row" style="font-size:.9rem">${boxes}</p>
+${v.headless ? "" : `<p class="muted" style="font-size:.85rem">Runs on its own needs the Docker board, which runs Claude and ChatGPT in the background. This board only works while your chats are open.</p>`}
+<p><button>Save</button></p></form>${undo}</details></li>`;
+  }).join("");
+  return `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Seats</h2><ul class="list">${rows}</ul>
+<p class="muted" style="font-size:.85rem;margin-bottom:0">Tell a chat its job in your words ("your job here is to fact-check every claim"), or ask the lead to bring in another seat. A job never approves anything or changes access.</p></div>`;
+}
+
 export function debatePage(v: DebateView, error = ""): Response {
   const d = v.debate;
   const b = d.brief;
@@ -309,6 +358,7 @@ ${CAN.control.includes(v.role) ? buttons(d) : ""}</div>`;
 ${error ? `<p class="error">${escape(error)}</p>` : ""}
 <div id="live" data-src="/d/${escape(d.id)}/live">${thread(v)}</div>
 ${controls}
+${seatsPanel(v)}
 ${filesPanel(d.id, v.files ?? [], CAN.comment.includes(v.role))}
 <div class="card"><details><summary>Brief</summary><h3 style="font-size:1rem">Summary</h3><div class="turn">${escape(b.summary)}</div>
 <h3 style="font-size:1rem">Goal</h3><div class="turn">${escape(b.goal)}</div><h3 style="font-size:1rem">Decisions so far</h3>${list(b.decisions_so_far)}

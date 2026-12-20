@@ -18,7 +18,7 @@ export type BoardApi = {
   [K in "signInLocked" | "wrongPassword" | "rightPassword" | "sessionOk" | "isTeammate" | "myClients" | "listView" | "topic" | "sendTest"
     | "contextsView" | "deleteContextAs" | "grantsViewAs" | "newCheckKey" | "decideWriteAs" | "revokeAs" | "debateView" | "comment"
     | "control" | "decideSteps" | "person" | "clients" | "teamView" | "addClient" | "renameClient" | "invite" | "setRole" | "remove"
-    | "signInFor" | "signInLink" | "linkInfo" | "useLink" | "updatePerson" | "email" | "fileForPage" | "shareFileAs" | "deleteDebateAs"]: (...args: any[]) => Maybe<any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+    | "signInFor" | "signInLink" | "linkInfo" | "useLink" | "updatePerson" | "email" | "fileForPage" | "shareFileAs" | "deleteDebateAs" | "setSeatAs" | "undoJobAs" | "acceptAnywayAs" | "sendBackAs" | "checkAs"]: (...args: any[]) => Maybe<any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 };
 
 const redirect = (to: string, headers = new Headers()) => {
@@ -155,6 +155,24 @@ export async function boardPages(request: Request, b: BoardApi, password: string
       "Content-Disposition": `${download ? "attachment" : "inline"}; filename="${file.name.replace(/[^\w.\- ]/g, "_")}"`,
     });
     return new Response(bytes, { headers });
+  }
+  const sm = path.match(/^\/d\/(d[0-9a-f]{8})\/(?:seat\/([a-z0-9]{1,12})(\/undo)?|(accept-anyway|send-back|check))$/);
+  if (sm && request.method === "POST") {
+    const [, id, key, undo, act] = sm;
+    const form = await formOf(request);
+    const on = (n: string) => form.get(n) === "1";
+    let r: PageResult;
+    if (key && undo) r = await b.undoJobAs(uid, id, key, base);
+    else if (key) r = await b.setSeatAs(uid, id, key, String(form.get("job") ?? ""), { givesWork: on("gives_out_work"), mustPass: on("must_pass"), seesEveryVersion: on("every_version"), runsOnItsOwn: on("runs_on_its_own") }, base);
+    else if (act === "accept-anyway") r = await b.acceptAnywayAs(uid, id, String(form.get("note") ?? ""), base);
+    else if (act === "send-back") r = await b.sendBackAs(uid, id, String(form.get("note") ?? ""), base);
+    else r = await b.checkAs(uid, id, String(form.get("verdict") ?? ""), String(form.get("notes") ?? ""), String(form.get("changes") ?? ""), base);
+    if (!r.ok) {
+      if (r.kind !== "invalid") return failed(r, owner, `/d/${id}`);
+      const view = await b.debateView(id, uid);
+      return view ? debatePage(view, r.message) : redirect("/");
+    }
+    return redirect(`/d/${id}`);
   }
   const up = path.match(/^\/d\/(d[0-9a-f]{8})\/(files|delete)$/);
   if (up && request.method === "POST") {
