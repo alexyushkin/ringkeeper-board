@@ -10,7 +10,7 @@ import {
   approvalsPage, contextsPage, debatePage, html, linkPage, listPage, messagePage, settingsPage, signInPage, teamHome, teamPage,
   teammateList, thread,
 } from "./web";
-import { COOKIE, clearCookie, cookieValue, makeSession, makeTeammateSession, safeNext, samePassword, sessionUser, setCookie } from "./session";
+import { COOKIE, clearCookie, cookieValue, formOf, makeSession, makeTeammateSession, safeNext, samePassword, sessionUser, setCookie } from "./session";
 
 type Maybe<T> = T | Promise<T>;
 /** The board methods the pages use (the Durable Object stub has them all). */
@@ -41,7 +41,7 @@ export async function boardPages(request: Request, b: BoardApi, password: string
 
   if (path === "/signin" && request.method === "POST") {
     if (await b.signInLocked()) return signInPage("Too many wrong passwords. Wait 15 minutes, then try again.", 429);
-    const form = await request.formData();
+    const form = await formOf(request);
     const next = safeNext(form.get("next")) ?? "/";
     if (!(await samePassword(String(form.get("password") ?? ""), password))) {
       await b.wrongPassword();
@@ -52,7 +52,7 @@ export async function boardPages(request: Request, b: BoardApi, password: string
   }
   if (path === "/signout") return redirect("/", new Headers({ "Set-Cookie": clearCookie() }));
   if (path === "/signin/link" && request.method === "POST") {
-    const email = String((await request.formData()).get("email") ?? "");
+    const email = String((await formOf(request)).get("email") ?? "");
     if (!emailOn) return messagePage("Sign in", "This board can't send email. Ask the Owner for a sign-in link.");
     const found = await b.signInLink(email);
     if (found) {
@@ -111,7 +111,7 @@ export async function boardPages(request: Request, b: BoardApi, password: string
   }
   const g = path.match(/^\/grants\/(\d+)\/(approve|decline|revoke)$/);
   if (g && request.method === "POST") {
-    const form = await request.formData();
+    const form = await formOf(request);
     const back = safeNext(form.get("back")) ?? "/approvals";
     const r: PageResult = g[2] === "revoke"
       ? await b.revokeAs(uid, Number(g[1]), base)
@@ -122,7 +122,7 @@ export async function boardPages(request: Request, b: BoardApi, password: string
 
   if (path === "/me") {
     if (request.method === "POST") {
-      const form = await request.formData();
+      const form = await formOf(request);
       const change: { name?: string; email?: string | null; notify?: string } = {};
       if (form.get("notify")) change.notify = String(form.get("notify"));
       if (owner && form.get("owner")) {
@@ -145,7 +145,7 @@ export async function boardPages(request: Request, b: BoardApi, password: string
   if (!m) return notFound(owner);
   const [, id, action] = m;
   if (request.method === "POST" && action && action !== "/live") {
-    const form = await request.formData();
+    const form = await formOf(request);
     let r: PageResult;
     if (action === "/note" || action === "/comment") r = await b.comment(uid, id, String(form.get("text") ?? ""), base);
     else if (action === "/approve" || action === "/decline") r = await b.decideSteps(uid, id, action === "/approve", String(form.get("note") ?? ""), base);
@@ -172,7 +172,7 @@ async function teamRoutes(request: Request, b: BoardApi, path: string, base: str
   };
   if (path === "/team" && request.method === "GET") return home();
   if (path === "/team/clients" && request.method === "POST") {
-    const r: PageResult<number> = await b.addClient(OWNER, String((await request.formData()).get("name") ?? ""));
+    const r: PageResult<number> = await b.addClient(OWNER, String((await formOf(request)).get("name") ?? ""));
     return r.ok ? redirect(`/team/${r.value}`) : home(r.message, "", 400);
   }
   const t = path.match(/^\/team\/(\d+)(?:\/(invite|rename)|\/people\/(\d+))?$/);
@@ -181,7 +181,7 @@ async function teamRoutes(request: Request, b: BoardApi, path: string, base: str
   const v = await b.teamView(clientId);
   if (!v) return notFound(true);
   if (request.method !== "POST") return view(clientId);
-  const form = await request.formData();
+  const form = await formOf(request);
   if (t[2] === "invite") {
     const name = String(form.get("name") ?? "").split(/\s+/).join(" ").trim();
     const email = String(form.get("email") ?? "").trim();
