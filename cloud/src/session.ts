@@ -85,3 +85,12 @@ export async function samePassword(typed: string, expected: string): Promise<boo
   const [a, b] = await Promise.all([crypto.subtle.digest("SHA-256", enc.encode(typed)), crypto.subtle.digest("SHA-256", enc.encode(expected))]);
   return crypto.subtle.timingSafeEqual(a, b);
 }
+
+/** The posted form, or an empty one when the request has no form body (a bare POST from a script or an old page). */
+export async function formOf(request: Request): Promise<FormData> {
+  try {
+    return await request.formData();
+  } catch {
+    return new FormData();
+  }
+}

@@ -1,6 +1,6 @@
 import { AuthorizationError, CimdFetchError } from "@cloudflare/workers-oauth-provider";
 import type { ConsentDescription, OAuthHelpers } from "@cloudflare/workers-oauth-provider";
-import { samePassword } from "./session";
+import { formOf, samePassword } from "./session";
 import { appOf } from "./tools";
 
 /** The only scope the board grants: use the board's tools. */
@@ -66,7 +66,7 @@ export async function authorize(request: Request, env: Env & { OAUTH_PROVIDER: O
     }
     if (request.method !== "POST") return new Response("Use GET or POST.", { status: 405 });
 
-    const form = await request.formData();
+    const form = await formOf(request);
     const handle = String(form.get("handle") ?? "");
     if (form.get("decision") !== "approve") {
       const denied = await oauth.denyConsent(request, handle);
