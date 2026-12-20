@@ -18,7 +18,7 @@ from board.config import Settings
 from board.context import build_context, prepare_workdir
 from board.engine import Step, finished_debating, latest, next_step, stop_reason
 from board.comments import after_turn, check_replies, must_answer
-from board.models import DISPLAY, Comment, Debate, Turn
+from board.models import Comment, Debate, Turn
 from board.notify import WEBHOOK_GIVE_UP, Notifier, queue_webhook, status_text
 from board.sleep import WAKE_GRACE, Sleep, SleepWatch
 from board.store import Store
@@ -102,6 +102,7 @@ class Runner:
 
     def tick(self) -> list[StepOutcome]:
         out = [self.step(i) for i in self.store.due_debates(self.clock())]
+        out += [self.headless_step(i, key) for i, key in self.headless_due()]
         self.flush_outbox()
         self.housekeeping()
         return out
@@ -127,7 +128,7 @@ class Runner:
         announced = 0.0
         while True:
             d = self.store.get_debate(debate_id)
-            if d.status in ("done", "stopped", "failed", "paused", "waiting_approval"):
+            if d.status in ("done", "stopped", "failed", "paused", "waiting_approval", "flagged"):
                 return d
             wait = d.next_run_at - self.clock()
             if wait > 0:
@@ -152,6 +153,17 @@ class Runner:
         finally:
             self.store.release_lease(debate_id, owner)
             self.flush_outbox()
+
+    def headless_due(self) -> list[tuple[str, str]]:
+        """Open steps held by seats the board runs on its own (task sessions on the Docker board)."""
+        from board import headless
+
+        return headless.due(self.store, self.s, self.agents, self.clock())
+
+    def headless_step(self, debate_id: str, key: str) -> StepOutcome:
+        from board import headless
+
+        return headless.run(self, debate_id, key)
 
     def on_start(self) -> None:
         """When the board starts: notifications still queued from before (a crash, an outage) go out now."""
@@ -210,7 +222,9 @@ class Runner:
 
     def _run_with_retry(self, d: Debate, st: Step, turns: list[Turn],
                         comments: list[Comment] | None = None) -> tuple[AgentResult, Parsed | None]:
-        agent = self.agents[st.author]
+        seat = self.store.seats(d.id).get(st.author)
+        app = st.author if st.author in self.agents else (seat.app if seat else st.author)
+        agent = self.agents[app]
         comments = self.store.comments(d.id) if comments is None else comments
         required = must_answer(d, st.author, comments)
         documents = self.store.documents(d.id)
@@ -221,7 +235,7 @@ class Runner:
         problems: list[str] = []
         result = AgentResult(status="failed", error="not run")
         for attempt in (1, 2):
-            context = build_context(d, st, turns, comments, documents, tools_note)
+            context = build_context(d, st, turns, comments, documents, tools_note, seat)
             if problems:
                 context += ("\n## Your previous answer was rejected\n\nIt did not follow the required format:\n"
                             + "\n".join(f"- {p}" for p in problems)
@@ -231,7 +245,7 @@ class Runner:
             stamp = datetime.fromtimestamp(self.clock()).strftime("%Y%m%d-%H%M%S")
             log = self.debate_dir(d.id) / "logs" / f"r{st.round}-{st.author}-{st.kind}-{stamp}-{attempt}.jsonl"
             mcp: McpSpec | None = self.relay.open(d, st) if (self.relay and d.client) else None
-            effort = d.settings.claude_effort if st.author == "claude" else d.settings.codex_effort
+            effort = d.settings.claude_effort if app == "claude" else d.settings.codex_effort
             try:
                 result = agent.run(workdir.resolve(), PROMPT, d.settings.turn_timeout, log, effort, mcp)
             finally:
@@ -258,7 +272,7 @@ class Runner:
                        given: list[Comment] | None = None) -> StepOutcome:
         """Store a finished turn and move the debate on, in one transaction that first re-reads the status: the
         user may have paused or stopped the debate while the model was writing."""
-        name = DISPLAY[st.author]
+        name = d.name(st.author)
         common = dict(failures=0, limit_waits=0, last_error="", wait_reason="")
         with self.store.tx() as c:
             status = self.store.status_of(d.id, c)
@@ -303,7 +317,7 @@ class Runner:
         waits = d.limit_waits + 1
         at = (result.reset_at + LIMIT_MARGIN) if result.reset_at and result.reset_at > now \
             else now + limit_backoff(waits)
-        reason = f"Waiting for the {DISPLAY[st.author]} usage limit, next try at {_clock(at)}."
+        reason = f"Waiting for the {d.name(st.author)} usage limit, next try at {_clock(at)}."
         try:
             self.store.transition(d.id, "limit_hit", next_run_at=at, limit_waits=waits, wait_reason=reason)
         except TransitionRefused:  # stopped or paused while waiting for the CLI
@@ -320,7 +334,7 @@ class Runner:
         return result.slept > 0 or self.store.woke_near(started, now, WAKE_GRACE)
 
     def _store_interrupted(self, d: Debate, st: Step, result: AgentResult, now: float) -> StepOutcome:
-        name = DISPLAY[st.author]
+        name = d.name(st.author)
         reason = f"{name}'s turn was cut off while the PC was asleep. Trying it again now."
         with self.store.tx() as c:
             if self.store.status_of(d.id, c) in ("stopped", "failed", "done", "paused"):
@@ -332,7 +346,7 @@ class Runner:
 
     def _store_failure(self, d: Debate, st: Step, result: AgentResult, now: float) -> StepOutcome:
         failures = d.failures + 1
-        name = DISPLAY[st.author]
+        name = d.name(st.author)
         error = result.error or "unknown error"
         try:
             if failures >= self.s.max_failures:
@@ -438,7 +452,7 @@ def queue_done(store: Store, s: Settings, d: Debate, conclusion: Turn | None, si
 
     body = (status_text("done, both sides agreed", "The conclusion is on the board page.")
             if agreed(conclusion, signoff) else
-            status_text(f"done, {DISPLAY[signoff.author]} {'dissented' if signoff.sections.get('Verdict') != 'sign-off' else 'signed off with open points'}",
+            status_text(f"done, {d.name(signoff.author)} {'dissented' if signoff.sections.get('Verdict') != 'sign-off' else 'signed off with open points'}",
                         "The conclusion is on the board page. To let them keep going, tap Continue there or ask "
                         "your chat to extend the debate."))
     store.enqueue(d.id, f"done:{d.id}:{signoff.id}", f"Debate done: {d.title}", body,

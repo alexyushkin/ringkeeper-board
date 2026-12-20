@@ -5,6 +5,8 @@
     "running": "Debating",
     "waiting_limit": "Waiting for the usage limit",
     "waiting_approval": "Waiting for your approval",
+    "in_review": "Being checked",
+    "flagged": "Waiting for you",
     "paused": "Paused",
     "finalizing": "Writing the conclusion",
     "done": "Done",
@@ -13,80 +15,358 @@
   },
   "status_notes": {
     "stopped": "Only the user's Stop leads here. A stopped debate is never reported as failed.",
-    "failed": "Kept for real errors that can't be resumed. Nothing leads here yet: repeated errors pause the debate instead, so the user can fix the problem and resume."
+    "failed": "Kept for real errors that can't be resumed. Nothing leads here yet: repeated errors pause the debate instead, so the user can fix the problem and resume.",
+    "in_review": "Task sessions with seats that must pass results: a result waits here until every checker has passed it, or the user accepts it anyway.",
+    "flagged": "A checker flagged a result for the user, a result went back for fixes too many times, or a checker that runs on its own kept failing. Nothing moves until the user accepts it anyway, sends it back or stops."
   },
-  "modes": ["handoff", "live", "tasks"],
+  "modes": [
+    "handoff",
+    "live",
+    "tasks"
+  ],
   "outcomes": {
-    "tasks": ["accepted", "stopped", "task_limit"]
+    "tasks": [
+      "accepted",
+      "stopped",
+      "task_limit"
+    ]
   },
   "triggers": {
     "start_turn": {
-      "from": ["open", "running", "waiting_limit"], "to": ["running"], "modes": ["handoff", "live", "tasks"],
+      "from": [
+        "open",
+        "running",
+        "waiting_limit"
+      ],
+      "to": [
+        "running"
+      ],
+      "modes": [
+        "handoff",
+        "live",
+        "tasks"
+      ],
       "why": "A debate turn or task step starts (the runner, or a chat posting)."
     },
     "start_final": {
-      "from": ["open", "running", "waiting_limit", "finalizing"], "to": ["finalizing"], "modes": ["handoff", "live"],
+      "from": [
+        "open",
+        "running",
+        "waiting_limit",
+        "finalizing"
+      ],
+      "to": [
+        "finalizing"
+      ],
+      "modes": [
+        "handoff",
+        "live"
+      ],
       "why": "The conclusion or sign-off step starts."
     },
     "debate_over": {
-      "from": ["running"], "to": ["finalizing"], "modes": ["handoff", "live"],
+      "from": [
+        "running"
+      ],
+      "to": [
+        "finalizing"
+      ],
+      "modes": [
+        "handoff",
+        "live"
+      ],
       "why": "A posted turn met the stop rule, the round limit or the time limit."
     },
     "limit_hit": {
-      "from": ["open", "running", "finalizing", "waiting_limit"], "to": ["waiting_limit"], "modes": ["handoff", "live"],
+      "from": [
+        "open",
+        "running",
+        "finalizing",
+        "waiting_limit"
+      ],
+      "to": [
+        "waiting_limit"
+      ],
+      "modes": [
+        "handoff",
+        "live"
+      ],
       "why": "claude -p or codex exec reported a usage or rate limit; the runner tries again later."
     },
     "signed_off": {
-      "from": ["finalizing"], "to": ["done"], "modes": ["handoff", "live"], "guard": "conclusion_and_signoff",
+      "from": [
+        "finalizing"
+      ],
+      "to": [
+        "done"
+      ],
+      "modes": [
+        "handoff",
+        "live"
+      ],
+      "guard": "conclusion_and_signoff",
       "why": "The sign-off or dissent on the conclusion is stored."
     },
     "tasks_ended": {
-      "from": ["running"], "to": ["done"], "modes": ["tasks"], "guard": "task_outcome",
+      "from": [
+        "running"
+      ],
+      "to": [
+        "done"
+      ],
+      "modes": [
+        "tasks"
+      ],
+      "guard": "task_outcome",
       "why": "The lead accepted the last task, stopped, or reached the task limit."
     },
     "needs_approval": {
-      "from": ["running"], "to": ["waiting_approval"], "modes": ["tasks"],
+      "from": [
+        "running"
+      ],
+      "to": [
+        "waiting_approval"
+      ],
+      "modes": [
+        "tasks"
+      ],
       "why": "The lead accepted a result that lists actions needing the user's approval."
     },
     "approved": {
-      "from": ["waiting_approval"], "to": ["running"], "modes": ["tasks"],
+      "from": [
+        "waiting_approval"
+      ],
+      "to": [
+        "running"
+      ],
+      "modes": [
+        "tasks"
+      ],
       "why": "The user pressed Approve on the board page."
     },
     "declined": {
-      "from": ["waiting_approval"], "to": ["running"], "modes": ["tasks"],
+      "from": [
+        "waiting_approval"
+      ],
+      "to": [
+        "running"
+      ],
+      "modes": [
+        "tasks"
+      ],
       "why": "The user pressed Decline on the board page."
     },
+    "to_review": {
+      "from": [
+        "running"
+      ],
+      "to": [
+        "in_review"
+      ],
+      "modes": [
+        "tasks"
+      ],
+      "why": "The worker posted a result and some seats must pass results before the lead sees it."
+    },
+    "checks_passed": {
+      "from": [
+        "in_review"
+      ],
+      "to": [
+        "running"
+      ],
+      "modes": [
+        "tasks"
+      ],
+      "why": "Every checker passed the result; the lead reviews it next."
+    },
+    "checks_fix": {
+      "from": [
+        "in_review"
+      ],
+      "to": [
+        "running"
+      ],
+      "modes": [
+        "tasks"
+      ],
+      "why": "A checker asked for fixes; the result goes back to the worker with all the checkers' notes."
+    },
+    "checks_flag": {
+      "from": [
+        "in_review"
+      ],
+      "to": [
+        "flagged"
+      ],
+      "modes": [
+        "tasks"
+      ],
+      "why": "A checker flagged the result for the user, it went back for fixes too many times, or a checker that runs on its own failed 3 times in a row."
+    },
+    "user_accept_anyway": {
+      "from": [
+        "in_review",
+        "flagged"
+      ],
+      "to": [
+        "running"
+      ],
+      "modes": [
+        "tasks"
+      ],
+      "why": "The user pressed Accept anyway: the lead gets the result, and the override is logged."
+    },
+    "user_send_back": {
+      "from": [
+        "flagged"
+      ],
+      "to": [
+        "running"
+      ],
+      "modes": [
+        "tasks"
+      ],
+      "why": "The user sent a flagged result back to the worker."
+    },
     "failures": {
-      "from": ["open", "running", "finalizing", "waiting_limit"], "to": ["paused"], "modes": ["handoff", "live"],
-      "why": "Three real failures in a row."
+      "from": [
+        "open",
+        "running",
+        "finalizing",
+        "waiting_limit",
+        "in_review"
+      ],
+      "to": [
+        "paused"
+      ],
+      "modes": [
+        "handoff",
+        "live",
+        "tasks"
+      ],
+      "why": "Three real failures in a row (in a task session: of a seat the board runs on its own that does the work)."
     },
     "user_pause": {
-      "from": ["open", "running", "finalizing", "waiting_limit"], "to": ["paused"], "modes": ["handoff", "live", "tasks"],
+      "from": [
+        "open",
+        "running",
+        "finalizing",
+        "waiting_limit",
+        "in_review",
+        "flagged"
+      ],
+      "to": [
+        "paused"
+      ],
+      "modes": [
+        "handoff",
+        "live",
+        "tasks"
+      ],
       "why": "The user pressed Pause."
     },
     "user_resume": {
-      "from": ["paused"], "to": ["open", "running", "finalizing"], "modes": ["handoff", "live", "tasks"],
+      "from": [
+        "paused"
+      ],
+      "to": [
+        "open",
+        "running",
+        "in_review",
+        "flagged",
+        "finalizing"
+      ],
+      "modes": [
+        "handoff",
+        "live",
+        "tasks"
+      ],
       "why": "The user pressed Resume."
     },
     "user_stop": {
-      "from": ["open", "running", "waiting_limit", "waiting_approval", "paused", "finalizing"], "to": ["stopped"], "modes": ["handoff", "live", "tasks"],
+      "from": [
+        "open",
+        "running",
+        "waiting_limit",
+        "waiting_approval",
+        "paused",
+        "finalizing",
+        "in_review",
+        "flagged"
+      ],
+      "to": [
+        "stopped"
+      ],
+      "modes": [
+        "handoff",
+        "live",
+        "tasks"
+      ],
       "why": "The user pressed Stop."
     },
     "user_finalize": {
-      "from": ["open", "running", "paused", "waiting_limit"], "to": ["finalizing"], "modes": ["handoff", "live"],
+      "from": [
+        "open",
+        "running",
+        "paused",
+        "waiting_limit"
+      ],
+      "to": [
+        "finalizing"
+      ],
+      "modes": [
+        "handoff",
+        "live"
+      ],
       "why": "The user pressed Finalize now."
     },
     "user_extend": {
-      "from": ["done", "finalizing"], "to": ["running"], "modes": ["handoff", "live"],
-      "effects": ["supersede_conclusion"],
+      "from": [
+        "done",
+        "finalizing"
+      ],
+      "to": [
+        "running"
+      ],
+      "modes": [
+        "handoff",
+        "live"
+      ],
+      "effects": [
+        "supersede_conclusion"
+      ],
       "why": "The user gave a finished or finishing debate more rounds. The earlier conclusion and sign-off are marked superseded: get_conclusion says the debate was extended and is still running until a new sign-off lands, and the new conclusion is a new result, delivered and notified once on its own."
     }
   },
   "never": [
-    ["paused", "done"],
-    ["waiting_limit", "done"],
-    ["waiting_approval", "done"],
-    ["stopped", "*"],
-    ["failed", "*"]
+    [
+      "paused",
+      "done"
+    ],
+    [
+      "waiting_limit",
+      "done"
+    ],
+    [
+      "waiting_approval",
+      "done"
+    ],
+    [
+      "stopped",
+      "*"
+    ],
+    [
+      "failed",
+      "*"
+    ],
+    [
+      "in_review",
+      "done"
+    ],
+    [
+      "flagged",
+      "done"
+    ]
   ]
 }

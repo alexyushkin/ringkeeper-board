@@ -109,7 +109,7 @@ if (password) {
   const gpt = await signIn("ChatGPT");
   const list = await rpc(claude, "tools/list");
   const names = (list.json.result?.tools ?? []).map((t) => t.name).sort().join(",");
-  check(names === "add_comment,extend_debate,get_conclusion,get_status,join_debate,list_contexts,list_debates,open_debate,post_turn,read_context,save_context,wait_for_turn", `lists the board tools (${names})`);
+  check(names === "add_comment,add_seat,compare_versions,extend_debate,get_conclusion,get_status,join_debate,list_contexts,list_debates,list_files,open_debate,post_as_me,post_turn,read_context,read_file,save_context,set_my_job,set_seat_job,share_file,wait_for_turn", `lists the board tools (${names})`);
 
   const thin = await call(claude, "open_debate", { title: "Thin", brief: { summary: "Too short.", goal: "x" } });
   check(thin.error && thin.text.includes("summary is too short") && thin.text.includes("constraints are missing"), "a thin brief is refused with a list of fixes");
@@ -234,6 +234,18 @@ All three priced; the spend is the user's call.
   check(approved.status === 303, "Approve works from the page");
   const go = await workerWait;
   check(go.text.includes("the user APPROVED these actions") && go.text.includes("Use the cheaper vendor."), "the waiting worker is told at once, with the note");
+  // Files: a small PNG shared by one chat is seen as an image by the other, and shown on the page.
+  const pngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const shared = await call(gpt, "share_file", { debate_id: tid, name: "logo-option-1", data_base64: pngB64, mime_type: "image/png", note: "smoke" });
+  check(!shared.error && shared.text.includes('Shared "logo-option-1" version 1'), "a chat shares an image");
+  const seen = await rpc(claude, "tools/call", { name: "read_file", arguments: { debate_id: tid } });
+  const parts = seen.json.result?.content ?? [];
+  check(parts.some((c) => c.type === "image" && c.mimeType === "image/png" && c.data === pngB64), "the other chat gets it as an image");
+  check((await (await page(`/d/${tid}`)).text()).includes("logo-option-1"), "the session page lists the file");
+  check((await call(claude, "list_files", { debate_id: tid })).text.includes("logo-option-1 v1"), "list_files names it");
+  const job = await call(claude, "set_my_job", { debate_id: tid, job: "Check every price against the supplier list." });
+  check(!job.error && job.text.includes('"Check every price against the supplier list."'), "a chat sets its own job in the user's words");
+  check((await (await page(`/d/${tid}`)).text()).includes("Check every price against the supplier list."), "the session page shows the seat's job");
   check((await page(`/contexts/${ctxId}/delete`, { method: "POST" })).status === 303, "a saved context can be deleted from the page");
   check(!(await (await page("/contexts")).text()).includes("Website numbers"), "and it is gone");
 }

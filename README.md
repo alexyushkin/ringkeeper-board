@@ -28,6 +28,18 @@ Say "have Claude do this and check the result" (or the other way round). Your ch
 
 Anything that would spend money, contact anyone outside, or change production systems is listed under "Needs approval". The lead reviews the result first; only if it accepts does the session wait for you: your phone gets an alert and the board page shows Approve and Decline, with the lead's assessment. Approved: the worker does those actions and reports back. Declined: the lead decides what's next. Only you can approve; the lead chat can't. In task mode no fresh copy ever stands in, since a copy can't do your real work; a quiet chat just gets you a reminder.
 
+### Give each chat a job
+
+A task session can have more than two seats (four by default, `MAX_SEATS`), and each seat's job is whatever you tell it, in your own words. No list of roles: "review every result against the spec", "fact-check every claim with real sources", "edit for plain English" or "translate to Russian" all work, and so does a job nobody thought of.
+
+Example: this Claude chat leads, Claude Code does the work, a ChatGPT chat fact-checks and another Claude chat reviews.
+
+1. In your Claude chat: "Have Claude Code build the spring menu page with me reviewing through the board. Bring in a ChatGPT fact-checker: fact-check every claim with real sources, and it must pass every result. And a Claude reviewer: review every result against the spec." The lead opens a task session and adds the two seats.
+2. In Claude Code, your ChatGPT chat and the second Claude chat, say "join the board debate d1234abcd" (add "as Fact-checker" or "as Reviewer" for the checkers).
+3. Claude Code posts each result. It goes to the fact-checker and the reviewer at once. If either asks for fixes, it goes back to Claude Code with both sets of notes, and only the seat that asked checks the new version. The lead sees the result only once both have passed it.
+
+A chat's job is set by talking to it ("your job here is to fact-check every claim"): it saves your exact words. Only the seat that gives out work can change another seat's job, quoting you, and the session page logs it with an Undo. The board acts only on four switches per seat: gives out work, must pass results, must see every version, and runs on its own (the Docker board runs that seat with `claude -p` or `codex exec`; the cloud board and desktop app show it as unavailable). If a checker flags a result for you, or it goes back for fixes three times, the session waits for you: accept it anyway, send it back, or stop. A job never approves anything or changes a connection: approvals stay on the board page.
+
 ### Share a chat with the other app
 
 The board can't read your chat history, so a chat saves itself when you ask:
@@ -37,6 +49,18 @@ The board can't read your chat history, so a chat saves itself when you ask:
 3. Both debaters start from what you already worked out. Saved contexts are listed on the board page, where you can delete them.
 
 Chats also save themselves on their own: whenever a chat opens a debate, it saves its context first.
+
+### Share files and images
+
+Chats can hand each other files through the board: images, specs, drafts, or a Google file's link.
+
+For example, ask ChatGPT to make 3 logo options and share them with the board. It calls `share_file` for each one, passing the image itself. Then, in a Claude chat in the same session, say "look at the logos on the board and pick one". Claude calls `read_file`, sees all 3 pictures (not just their names) and says which works best and why.
+
+- Sharing the same name again adds a new version and keeps the old ones; `compare_versions` shows what changed.
+- The session page has a **Files** panel with thumbnails and downloads. Drop, paste or pick a file there to add one yourself.
+- A Google Docs, Sheets, Slides or Drive file is kept as its link only: the board never copies it.
+- Limits: 5 MB per image and 1 GB for all files together, 1 MB per text file. Change the first two with `BOARD_MAX_IMAGE_MB` and `BOARD_MAX_FILES_MB` in `.env` (on the cloud board, the `MAX_IMAGE_MB` and `MAX_FILES_MB` settings).
+- Files kept with a saved context come along when a debate starts from it. Deleting a session or saved context deletes its files.
 
 ### Obsidian
 

@@ -15,13 +15,14 @@ from typing import TYPE_CHECKING
 
 from board import transitions
 from board.grants import Check, Grant
-from board.models import Comment, Debate, DebateSettings, Decision, Document, SavedContext, Seat, ToolCall, Turn
+from board.models import (Comment, Debate, DebateSettings, Decision, Document, SavedContext, Seat, SharedFile,
+                          ToolCall, Turn)
 from board.transitions import TransitionRefused
 
 if TYPE_CHECKING:
     from board.sleep import Sleep
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 8
 
 # Every row belongs to one user. A self-hosted board has a single user, the owner, with id 1; rows from
 # before accounts existed belong to the owner too.
@@ -292,6 +293,83 @@ CREATE TABLE IF NOT EXISTS sleep_debates (
     debate_id TEXT NOT NULL REFERENCES debates(id) ON DELETE CASCADE,
     PRIMARY KEY (sleep_id, debate_id)
 );
+-- Shared files (version 7): each version is a row; its bytes are a blob kept in 1 MB pieces, shared by copies.
+CREATE TABLE IF NOT EXISTS file_blobs (
+    id INTEGER PRIMARY KEY,
+    size INTEGER NOT NULL,
+    chunks INTEGER NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS file_chunks (
+    blob_id INTEGER NOT NULL,
+    n INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    PRIMARY KEY (blob_id, n)
+);
+CREATE TABLE IF NOT EXISTS files (
+    id INTEGER PRIMARY KEY,
+    owner_kind TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    key TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    blob_id INTEGER,
+    url TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    from_context TEXT NOT NULL DEFAULT '',
+    UNIQUE (owner_kind, owner_id, key, version)
+);
+CREATE INDEX IF NOT EXISTS files_owner ON files (owner_kind, owner_id, key, version);
+-- Multi-seat (version 8): any number of seats per session (up to MAX_SEATS), each with its own id, found by handle.
+CREATE TABLE IF NOT EXISTS session_seats (
+    id INTEGER PRIMARY KEY,
+    debate_id TEXT NOT NULL REFERENCES debates(id) ON DELETE CASCADE,
+    key TEXT NOT NULL,
+    app TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'chat',
+    label TEXT NOT NULL DEFAULT '',
+    job TEXT NOT NULL DEFAULT '',
+    job_by TEXT NOT NULL DEFAULT '',
+    job_at REAL,
+    job_undo TEXT,
+    gives_work INTEGER NOT NULL DEFAULT 0,
+    must_pass INTEGER NOT NULL DEFAULT 0,
+    runs_headless INTEGER NOT NULL DEFAULT 0,
+    sees_every_version INTEGER NOT NULL DEFAULT 0,
+    user_id INTEGER,
+    joined_at REAL,
+    last_seen REAL,
+    project TEXT NOT NULL DEFAULT '',
+    chat TEXT NOT NULL DEFAULT '',
+    link TEXT NOT NULL DEFAULT '',
+    stand_in INTEGER NOT NULL DEFAULT 0,
+    nudged_for INTEGER NOT NULL DEFAULT -1,
+    handle TEXT,
+    openai_session TEXT NOT NULL DEFAULT '',
+    session_mismatches INTEGER NOT NULL DEFAULT 0,
+    failures INTEGER NOT NULL DEFAULT 0,
+    limit_waits INTEGER NOT NULL DEFAULT 0,
+    next_try_at REAL NOT NULL DEFAULT 0,
+    wait_reason TEXT NOT NULL DEFAULT '',
+    lease_owner TEXT,
+    lease_until REAL NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL DEFAULT 0,
+    UNIQUE (debate_id, key)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS session_seats_handle ON session_seats (handle) WHERE handle IS NOT NULL;
+-- Which seat read, or was shown, which comment.
+CREATE TABLE IF NOT EXISTS comment_reads (
+    comment_id INTEGER NOT NULL REFERENCES comments(id) ON DELETE CASCADE,
+    seat_key TEXT NOT NULL,
+    read_turn INTEGER,
+    shown_at REAL,
+    PRIMARY KEY (comment_id, seat_key)
+);
 """
 
 DELIVERY_NOTIFY = "notify"  # the delivery target for the phone notification
@@ -452,6 +530,44 @@ def _add_v6(conn: sqlite3.Connection, now: float, upgrading: bool) -> None:
                     WHERE used_in_turn IS NOT NULL AND read_by_claude_turn IS NULL AND read_by_gpt_turn IS NULL""")
 
 
+_V8_COLUMNS = {
+    "debates": [("partner", "TEXT NOT NULL DEFAULT ''")],
+    "turns": [("seat_id", "INTEGER")],
+    "comments": [("via", "TEXT NOT NULL DEFAULT ''"), ("via_seat", "TEXT NOT NULL DEFAULT ''")],
+}
+
+
+def _add_v8(conn: sqlite3.Connection, now: float, upgrading: bool) -> dict | None:
+    """Files from schema version 7 and older: multi-seat. Each (session, app) seat becomes a seat with its own id
+    (the opener of a task session gives out work), turns point at their seat's id, and who read or was shown each
+    comment moves to comment_reads. Returns what moved, for the migration note."""
+    for table, cols in _V8_COLUMNS.items():
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for name, kind in cols:
+            if name not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+    if not upgrading:
+        return None
+    count = lambda q: conn.execute(q).fetchone()[0]  # noqa: E731
+    before = {"live_seats": count("SELECT COUNT(*) FROM live_seats"), "turns": count("SELECT COUNT(*) FROM turns")}
+    conn.execute("""INSERT OR IGNORE INTO session_seats (debate_id, key, app, kind, label, gives_work, joined_at, last_seen,
+                    project, chat, link, stand_in, nudged_for, handle, openai_session, session_mismatches, created_at)
+                    SELECT s.debate_id, s.author, s.author, 'chat', CASE s.author WHEN 'claude' THEN 'Claude' ELSE 'ChatGPT' END,
+                    CASE WHEN d.mode = 'tasks' AND d.origin = s.author THEN 1 ELSE 0 END, s.joined_at, s.last_seen,
+                    s.project, s.chat, s.link, s.stand_in, s.nudged_for, s.handle, s.openai_session, s.session_mismatches, ?
+                    FROM live_seats s JOIN debates d ON d.id = s.debate_id ORDER BY s.rowid""", (now,))
+    conn.execute("""UPDATE turns SET seat_id = (SELECT x.id FROM session_seats x WHERE x.debate_id = turns.debate_id
+                    AND x.key = turns.author) WHERE seat_id IS NULL""")
+    for side in ("claude", "gpt"):
+        conn.execute(f"""INSERT OR IGNORE INTO comment_reads (comment_id, seat_key, read_turn, shown_at)
+                         SELECT id, ?, read_by_{side}_turn, shown_{side}_at FROM comments
+                         WHERE read_by_{side}_turn IS NOT NULL OR shown_{side}_at IS NOT NULL""", (side,))
+    after = {"seats": count("SELECT COUNT(*) FROM session_seats"),
+             "turns_with_seat": count("SELECT COUNT(*) FROM turns WHERE seat_id IS NOT NULL"),
+             "comment_reads": count("SELECT COUNT(*) FROM comment_reads")}
+    return {"before": before, "after": after}
+
+
 def stored_version(path: Path) -> int | None:
     """The schema version a board file was written with: None for a new or empty file, 0 for one older than
     the version marker."""
@@ -521,6 +637,11 @@ class Store:
             if version is not None and version < 5:
                 _add_v5(conn)
             _add_v6(conn, clock(), version is not None and version < 6)
+            moved = _add_v8(conn, clock(), version is not None and version < 8)
+            if moved is not None:
+                note = {"from": version, "to": SCHEMA_VERSION, "at": clock(),
+                        "backup": str(self.backup) if self.backup else "", **moved}
+                conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (f"migration_v{SCHEMA_VERSION}", json.dumps(note)))
             conn.execute("INSERT OR IGNORE INTO users (id, email, name, created_at) VALUES (?, NULL, 'Owner', ?)",
                          (OWNER_ID, clock()))
             conn.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
@@ -600,6 +721,11 @@ class Store:
         return dict(row) if row else None
 
     # --- team rooms: people, clients, memberships, one-time links -------------------------------
+
+    def owner_name(self, c: sqlite3.Connection | None = None) -> str:
+        """The Owner as texts name them: their name, or "the Owner" while they haven't given one."""
+        name = self.display_name(OWNER_ID, c=c)
+        return "the Owner" if name == "Owner" else name
 
     def display_name(self, user_id: int | None, c: sqlite3.Connection | None = None) -> str:
         if user_id is None:
@@ -777,12 +903,12 @@ class Store:
                 debate.client_id = self.client_for_name(debate.client, c=c)
             c.execute(
                 """INSERT INTO debates (id, title, status, origin, mode, brief_json, focus, client,
-                   settings_json, next_run_at, created_at, updated_at, user_id, client_id)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   settings_json, next_run_at, created_at, updated_at, user_id, client_id, partner)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (debate.id, debate.title, debate.status, debate.origin, debate.mode,
                  json.dumps(debate.brief), debate.focus, debate.client,
                  json.dumps(debate.settings.to_dict()),
-                 debate.next_run_at, now, now, self.owner_id, debate.client_id),
+                 debate.next_run_at, now, now, self.owner_id, debate.client_id, debate.partner),
             )
             for doc in documents or []:
                 c.execute("INSERT INTO documents (debate_id, name, content, kind) VALUES (?,?,?,?)",
@@ -798,12 +924,22 @@ class Store:
             next_run_at=row["next_run_at"],
             wait_reason=row["wait_reason"], failures=row["failures"], limit_waits=row["limit_waits"],
             last_error=row["last_error"], created_at=row["created_at"], updated_at=row["updated_at"],
-            outcome=row["outcome"], client_id=row["client_id"],
+            outcome=row["outcome"], client_id=row["client_id"], partner=row["partner"] or "",
         )
 
     def _with_decision(self, c: sqlite3.Connection, d: Debate) -> Debate:
+        from board.models import USER_KEY, partner_of
+
+        seats = c.execute("SELECT key, label, must_pass, sees_every_version FROM session_seats WHERE debate_id = ? "
+                          "ORDER BY id", (d.id,)).fetchall()
+        d.labels = {r["key"]: r["label"] for r in seats if r["label"]}
+        d.labels[USER_KEY] = self.owner_name(c=c)
         if d.mode == "tasks":
             d.decision = self.decision(d.id, c)
+            # The seats that must pass results, besides the lead (who reviews anyway) and the worker (who can't
+            # pass its own).
+            d.checkers = [(r["key"], bool(r["sees_every_version"])) for r in seats if r["must_pass"]
+                          and r["key"] not in (d.origin, partner_of(d))]
         d.asleep = self.asleep_between(d.settings.restarted_at or d.created_at, float("inf"), c=c)
         return d
 
@@ -974,7 +1110,7 @@ class Store:
             sleep_id = c.execute("""INSERT INTO sleeps (kind, started_at, ended_at, woke_at, detected_at)
                                     VALUES (?,?,?,?,?)""", (kind, started, ended, woke, now)).lastrowid
             ids = [r[0] for r in c.execute("""SELECT id FROM debates
-                                              WHERE status IN ('open','running','finalizing','waiting_limit')
+                                              WHERE status IN ('open','running','finalizing','waiting_limit','in_review')
                                               ORDER BY created_at""")]
             c.executemany("INSERT INTO sleep_debates (sleep_id, debate_id) VALUES (?, ?)",
                           [(sleep_id, i) for i in ids])
@@ -1040,20 +1176,26 @@ class Store:
             self._guard(c, turn.debate_id)
             cur = c.execute(
                 """INSERT INTO turns (debate_id, round, author, role, kind, content, agree,
-                   open_issues_json, sections_json, tool_log_json, log_path, started_at, finished_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   open_issues_json, sections_json, tool_log_json, log_path, started_at, finished_at, seat_id)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,
+                   COALESCE(?, (SELECT id FROM session_seats WHERE debate_id = ? AND key = ?)))""",
                 (turn.debate_id, turn.round, turn.author, turn.role, turn.kind, turn.content,
                  None if turn.agree is None else int(turn.agree), json.dumps(turn.open_issues),
                  json.dumps(turn.sections), json.dumps(turn.tool_log), turn.log_path,
-                 turn.started_at, turn.finished_at),
+                 turn.started_at, turn.finished_at, turn.seat_id, turn.debate_id, turn.author),
             )
             turn.id = cur.lastrowid
         return turn
 
-    def turns(self, debate_id: str) -> list[Turn]:
-        with self._conn() as c:
+    def turns(self, debate_id: str, c: sqlite3.Connection | None = None) -> list[Turn]:
+        from board.models import USER_KEY
+
+        with self._use(c) as c:
             self._guard(c, debate_id)
-            rows = c.execute("SELECT * FROM turns WHERE debate_id = ? ORDER BY id", (debate_id,)).fetchall()
+            rows = c.execute("""SELECT t.*, s.label AS seat_label FROM turns t LEFT JOIN session_seats s
+                                ON s.debate_id = t.debate_id AND s.key = t.author
+                                WHERE t.debate_id = ? ORDER BY t.id""", (debate_id,)).fetchall()
+            owner = self.owner_name(c=c)
         return [
             Turn(debate_id=r["debate_id"], round=r["round"], author=r["author"], role=r["role"],
                  kind=r["kind"], content=r["content"],
@@ -1061,23 +1203,27 @@ class Store:
                  open_issues=json.loads(r["open_issues_json"]), sections=json.loads(r["sections_json"]),
                  tool_log=json.loads(r["tool_log_json"]), log_path=r["log_path"],
                  started_at=r["started_at"], finished_at=r["finished_at"], id=r["id"],
-                 superseded=bool(r["superseded"]))
+                 superseded=bool(r["superseded"]), seat_id=r["seat_id"],
+                 name=owner if r["author"] == USER_KEY else (r["seat_label"] or ""))
             for r in rows
         ]
 
     def add_comment(self, debate_id: str, text: str, c: sqlite3.Connection | None = None, *,
                     author_id: int | None = None, author_role: str = "", addressed_to: str = "both",
-                    mentions: list[int] | tuple = ()) -> Comment:
-        """A comment, or (with no author) a note the board adds itself."""
+                    mentions: list[int] | tuple = (), via: str = "", via_seat: str = "",
+                    answered_turn: int | None = None) -> Comment:
+        """A comment, or (with no author) a note the board adds itself. `via`: a chat posted the user's words
+        (post_as_me); answered_turn 0: words kept on record that need no answer."""
         comment = Comment(debate_id=debate_id, text=text, created_at=self.clock(), author_id=author_id,
-                          author_role=author_role, addressed_to=addressed_to, mentions=list(mentions))
+                          author_role=author_role, addressed_to=addressed_to, mentions=list(mentions), via=via,
+                          via_seat=via_seat, answered_turn=answered_turn)
         with self._use(c) as c:
             self._guard(c, debate_id)
             comment.id = c.execute(
                 """INSERT INTO comments (debate_id, text, created_at, author_id, author_role, addressed_to,
-                   mentions_json) VALUES (?,?,?,?,?,?,?)""",
+                   mentions_json, via, via_seat, answered_turn) VALUES (?,?,?,?,?,?,?,?,?,?)""",
                 (debate_id, text, comment.created_at, author_id, author_role, addressed_to,
-                 json.dumps(list(mentions)))).lastrowid
+                 json.dumps(list(mentions)), via, via_seat, answered_turn)).lastrowid
         return comment
 
     def comments(self, debate_id: str, c: sqlite3.Connection | None = None) -> list[Comment]:
@@ -1085,14 +1231,19 @@ class Store:
             self._guard(c, debate_id)
             rows = c.execute("""SELECT m.*, u.name AS author_name FROM comments m LEFT JOIN users u ON u.id = m.author_id
                                 WHERE m.debate_id = ? ORDER BY m.id""", (debate_id,)).fetchall()
+            read: dict[int, dict] = {}
+            shown: dict[int, dict] = {}
+            for r in c.execute("""SELECT x.* FROM comment_reads x JOIN comments m ON m.id = x.comment_id
+                                  WHERE m.debate_id = ?""", (debate_id,)).fetchall():
+                read.setdefault(r["comment_id"], {})[r["seat_key"]] = r["read_turn"]
+                shown.setdefault(r["comment_id"], {})[r["seat_key"]] = r["shown_at"]
         return [Comment(debate_id=r["debate_id"], text=r["text"], created_at=r["created_at"],
                         used_in_turn=r["used_in_turn"], id=r["id"], author_id=r["author_id"],
                         author=(r["author_name"] or "") if r["author_id"] is not None else "",
                         author_role=r["author_role"], addressed_to=r["addressed_to"],
                         mentions=json.loads(r["mentions_json"] or "[]"),
-                        read_by={"claude": r["read_by_claude_turn"], "gpt": r["read_by_gpt_turn"]},
-                        answered_turn=r["answered_turn"],
-                        shown={"claude": r["shown_claude_at"], "gpt": r["shown_gpt_at"]}) for r in rows]
+                        read_by=read.get(r["id"], {}), answered_turn=r["answered_turn"],
+                        shown=shown.get(r["id"], {}), via=r["via"] or "", via_seat=r["via_seat"] or "") for r in rows]
 
     def comment_count_since(self, debate_id: str, since: float) -> int:
         with self._conn() as c:
@@ -1100,25 +1251,34 @@ class Store:
                              (debate_id, since)).fetchone()[0]
 
     def mark_shown(self, debate_id: str, side: str, ids: list[int], c: sqlite3.Connection | None = None) -> None:
-        """These comments were put in front of this side (a live chat's turn text or wait result)."""
-        if side not in ("claude", "gpt") or not ids:
+        """These comments were put in front of this seat (a live chat's turn text or wait result)."""
+        if not side or not ids:
             return
         with self._use(c) as c:
             self._guard(c, debate_id)
-            c.executemany(f"UPDATE comments SET shown_{side}_at = COALESCE(shown_{side}_at, ?) "
-                          "WHERE id = ? AND debate_id = ?", [(self.clock(), i, debate_id) for i in ids])
+            now = self.clock()
+            for i in ids:
+                if c.execute("SELECT 1 FROM comments WHERE id = ? AND debate_id = ?", (i, debate_id)).fetchone():
+                    c.execute("""INSERT INTO comment_reads (comment_id, seat_key, shown_at) VALUES (?,?,?)
+                                 ON CONFLICT (comment_id, seat_key) DO UPDATE
+                                 SET shown_at = COALESCE(comment_reads.shown_at, excluded.shown_at)""", (i, side, now))
 
     def mark_comments_read(self, debate_id: str, side: str, turn_id: int, read: list[int], answered: list[int],
                            c: sqlite3.Connection | None = None) -> None:
-        """A turn by this side was stored: the comments it was given are read by this side, and those it answered
+        """A turn by this seat was stored: the comments it was given are read by this seat, and those it answered
         under "Replies to comments" are answered."""
-        if side not in ("claude", "gpt"):
+        if not side:
             return
         with self._use(c) as c:
             self._guard(c, debate_id)
-            c.executemany(f"""UPDATE comments SET read_by_{side}_turn = COALESCE(read_by_{side}_turn, ?),
-                              used_in_turn = COALESCE(used_in_turn, ?) WHERE id = ? AND debate_id = ?""",
-                          [(turn_id, turn_id, i, debate_id) for i in read])
+            for i in read:
+                if not c.execute("SELECT 1 FROM comments WHERE id = ? AND debate_id = ?", (i, debate_id)).fetchone():
+                    continue
+                c.execute("""INSERT INTO comment_reads (comment_id, seat_key, read_turn) VALUES (?,?,?)
+                             ON CONFLICT (comment_id, seat_key) DO UPDATE
+                             SET read_turn = COALESCE(comment_reads.read_turn, excluded.read_turn)""", (i, side, turn_id))
+                c.execute("UPDATE comments SET used_in_turn = COALESCE(used_in_turn, ?) WHERE id = ? AND debate_id = ?",
+                          (turn_id, i, debate_id))
             c.executemany("UPDATE comments SET answered_turn = ? WHERE id = ? AND debate_id = ? AND answered_turn IS NULL",
                           [(turn_id, i, debate_id) for i in answered])
 
@@ -1355,61 +1515,199 @@ class Store:
         return self._context(row) if row else None
 
     def delete_context(self, context_id: int) -> bool:
+        """Deletes a saved context with its files (and the stored bytes no other file uses)."""
         where, args = self._mine()
         with self._conn() as c:
-            return c.execute("DELETE FROM saved_contexts WHERE id = ?" + where, (context_id, *args)).rowcount == 1
+            gone = c.execute("DELETE FROM saved_contexts WHERE id = ?" + where, (context_id, *args)).rowcount == 1
+            if gone:
+                self.delete_files_of("context", str(context_id), c=c)
+            return gone
+
+    # --- shared files and images (files.py has the checks) -------------------------------------
+
+    CHUNK = 1024 * 1024  # bytes per stored piece
+
+    @staticmethod
+    def _file(r: sqlite3.Row) -> SharedFile:
+        return SharedFile(id=r["id"], owner_kind=r["owner_kind"], owner_id=r["owner_id"], name=r["name"],
+                          version=r["version"], kind=r["kind"], mime=r["mime"], size=r["size"], url=r["url"],
+                          created_by=r["created_by"], created_at=r["created_at"], note=r["note"],
+                          from_context=r["from_context"])
+
+    def files_of(self, kind: str, owner_id: str) -> list[SharedFile]:
+        """Every version of the files of one session or saved context, newest version of each name first. The
+        caller has already checked that this user may see that session or context."""
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM files WHERE owner_kind = ? AND owner_id = ? ORDER BY key, version DESC",
+                             (kind, str(owner_id))).fetchall()
+        return [self._file(r) for r in rows]
+
+    def file_named(self, kind: str, owner_id: str, key: str, version: int | None = None) -> SharedFile | None:
+        with self._conn() as c:
+            if version:
+                row = c.execute("SELECT * FROM files WHERE owner_kind = ? AND owner_id = ? AND key = ? AND version = ?",
+                                (kind, str(owner_id), key, version)).fetchone()
+            else:
+                row = c.execute("""SELECT * FROM files WHERE owner_kind = ? AND owner_id = ? AND key = ?
+                                   ORDER BY version DESC LIMIT 1""", (kind, str(owner_id), key)).fetchone()
+        return self._file(row) if row else None
+
+    def file_by_id(self, file_id: int) -> SharedFile | None:
+        """One file by its id, for the board page (which checks access on its session or saved context)."""
+        with self._conn() as c:
+            row = c.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
+        return self._file(row) if row else None
+
+    def file_data(self, file_id: int) -> bytes:
+        with self._conn() as c:
+            row = c.execute("SELECT blob_id FROM files WHERE id = ?", (file_id,)).fetchone()
+            if not row or row["blob_id"] is None:
+                return b""
+            parts = c.execute("SELECT data FROM file_chunks WHERE blob_id = ? ORDER BY n", (row["blob_id"],)).fetchall()
+        return b"".join(bytes(p["data"]) for p in parts)
+
+    def files_bytes(self) -> int:
+        """Bytes all the board's files take together (copies share their bytes, so they count once)."""
+        with self._conn() as c:
+            return int(c.execute("SELECT COALESCE(SUM(size), 0) FROM file_blobs").fetchone()[0])
+
+    def add_file(self, kind: str, owner_id: str, name: str, key: str, file_kind: str, mime: str, data: bytes | None,
+                 url: str, by: str, note: str) -> int:
+        """Stores a file as the next version of its name, in one transaction. Returns the version."""
+        now = self.clock()
+        with self._conn() as c:
+            version = c.execute("SELECT COALESCE(MAX(version), 0) FROM files WHERE owner_kind = ? AND owner_id = ? "
+                                "AND key = ?", (kind, str(owner_id), key)).fetchone()[0] + 1
+            blob = None
+            if data is not None:
+                n = max(1, -(-len(data) // self.CHUNK))
+                blob = c.execute("INSERT INTO file_blobs (size, chunks, created_at) VALUES (?,?,?)",
+                                 (len(data), n, now)).lastrowid
+                c.executemany("INSERT INTO file_chunks (blob_id, n, data) VALUES (?,?,?)",
+                              [(blob, i, data[i * self.CHUNK:(i + 1) * self.CHUNK]) for i in range(n)])
+            c.execute("""INSERT INTO files (owner_kind, owner_id, name, key, version, kind, mime, size, blob_id, url,
+                         created_by, created_at, note) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                      (kind, str(owner_id), name, key, version, file_kind, mime, len(data) if data is not None else 0,
+                       blob, url, by[:200], now, note))
+        return version
+
+    def copy_context_files(self, debate_id: str, context_id: int, context_name: str) -> int:
+        """Gives a session copies of a saved context's files. The copies share the stored bytes."""
+        with self._conn() as c:
+            return c.execute("""INSERT OR IGNORE INTO files (owner_kind, owner_id, name, key, version, kind, mime, size,
+                                blob_id, url, created_by, created_at, note, from_context)
+                                SELECT 'debate', ?, name, key, version, kind, mime, size, blob_id, url, created_by,
+                                created_at, note, ? FROM files WHERE owner_kind = 'context' AND owner_id = ?""",
+                             (debate_id, context_name, str(context_id))).rowcount
+
+    def delete_files_of(self, kind: str, owner_id: str, c: sqlite3.Connection | None = None) -> int:
+        """Deletes every file of a session or saved context, and the stored bytes no file uses any more."""
+        with self._use(c) as c:
+            n = c.execute("DELETE FROM files WHERE owner_kind = ? AND owner_id = ?", (kind, str(owner_id))).rowcount
+            c.execute("DELETE FROM file_chunks WHERE blob_id NOT IN (SELECT blob_id FROM files WHERE blob_id IS NOT NULL)")
+            c.execute("DELETE FROM file_blobs WHERE id NOT IN (SELECT blob_id FROM files WHERE blob_id IS NOT NULL)")
+        return n
+
+    def delete_debate(self, debate_id: str) -> bool:
+        """Deletes a session: its turns, seats, comments, documents, notifications and files go (the tables that
+        point at it go with it). Approvals and write checks stay on record."""
+        with self._conn() as c:
+            self._guard(c, debate_id)
+            self.delete_files_of("debate", debate_id, c=c)
+            return c.execute("DELETE FROM debates WHERE id = ?", (debate_id,)).rowcount == 1
 
     # --- live debates: which chat holds each side ----------------------------------------
 
-    def seats(self, debate_id: str) -> dict[str, Seat]:
-        with self._conn() as c:
+    def seats(self, debate_id: str, c: sqlite3.Connection | None = None) -> dict[str, Seat]:
+        """A session's seats by key, in the order they were made."""
+        with self._use(c) as c:
             self._guard(c, debate_id)
-            rows = c.execute("SELECT * FROM live_seats WHERE debate_id = ?", (debate_id,)).fetchall()
-        return {r["author"]: self._seat(r) for r in rows}
+            rows = c.execute("SELECT * FROM session_seats WHERE debate_id = ? ORDER BY id", (debate_id,)).fetchall()
+        return {r["key"]: self._seat(r) for r in rows}
 
     @staticmethod
     def _seat(r: sqlite3.Row) -> Seat:
-        return Seat(debate_id=r["debate_id"], author=r["author"], joined_at=r["joined_at"], last_seen=r["last_seen"],
+        return Seat(debate_id=r["debate_id"], key=r["key"], id=r["id"], app=r["app"], kind=r["kind"], label=r["label"],
+                    job=r["job"], job_by=r["job_by"], job_at=r["job_at"], job_undo=r["job_undo"],
+                    gives_work=bool(r["gives_work"]), must_pass=bool(r["must_pass"]),
+                    runs_headless=bool(r["runs_headless"]), sees_every_version=bool(r["sees_every_version"]),
+                    user_id=r["user_id"], joined_at=r["joined_at"], last_seen=r["last_seen"],
                     project=r["project"], chat=r["chat"], link=r["link"], stand_in=bool(r["stand_in"]),
                     nudged_for=r["nudged_for"], handle=r["handle"] or "", openai_session=r["openai_session"],
-                    session_mismatches=r["session_mismatches"])
+                    session_mismatches=r["session_mismatches"], failures=r["failures"], limit_waits=r["limit_waits"],
+                    next_try_at=r["next_try_at"], wait_reason=r["wait_reason"], created_at=r["created_at"])
 
     def seat_by_handle(self, handle: str) -> Seat | None:
         """The seat a chat's handle belongs to, in any of this user's debates."""
         with self._conn() as c:
-            row = c.execute("SELECT * FROM live_seats WHERE handle = ?", ((handle or "").strip(),)).fetchone()
+            row = c.execute("SELECT * FROM session_seats WHERE handle = ?", ((handle or "").strip(),)).fetchone()
             if row is None:
                 return None
             self._guard(c, row["debate_id"])
         return self._seat(row)
 
-    def issue_handle(self, debate_id: str, author: str, c: sqlite3.Connection | None = None) -> str:
-        """A new handle for this side: whoever takes the side now holds the debate's results for it."""
+    def issue_handle(self, debate_id: str, key: str, c: sqlite3.Connection | None = None) -> str:
+        """A new handle for this seat: whoever takes the seat now holds the debate's results for it."""
         handle = new_handle()
-        self.set_seat(debate_id, author, c=c, handle=handle)
+        self.set_seat(debate_id, key, c=c, handle=handle)
         return handle
 
-    _SEAT_FIELDS = {"joined_at", "last_seen", "project", "chat", "link", "stand_in", "nudged_for", "handle",
-                    "openai_session", "session_mismatches"}
+    _SEAT_FIELDS = {"app", "kind", "label", "job", "job_by", "job_at", "job_undo", "gives_work", "must_pass",
+                    "runs_headless", "sees_every_version", "user_id", "joined_at", "last_seen", "project", "chat",
+                    "link", "stand_in", "nudged_for", "handle", "openai_session", "session_mismatches", "failures",
+                    "limit_waits", "next_try_at", "wait_reason"}
 
-    def set_seat(self, debate_id: str, author: str, c: sqlite3.Connection | None = None, **fields) -> None:
+    def set_seat(self, debate_id: str, key: str, c: sqlite3.Connection | None = None, **fields) -> None:
+        """Make a seat (if there isn't one with this key) and change its fields."""
+        from board.models import AUTHORS, key_name
+
         bad = set(fields) - self._SEAT_FIELDS
         if bad:
             raise ValueError(f"cannot set {bad}")
         with self._use(c) as c:
             self._guard(c, debate_id)
-            c.execute("INSERT OR IGNORE INTO live_seats (debate_id, author) VALUES (?, ?)", (debate_id, author))
+            app = fields.get("app") or (key if key in AUTHORS else "claude")
+            c.execute("""INSERT OR IGNORE INTO session_seats (debate_id, key, app, label, created_at)
+                         VALUES (?, ?, ?, ?, ?)""", (debate_id, key, app, key_name(key), self.clock()))
             if fields:
                 cols = ", ".join(f"{k} = ?" for k in fields)
                 vals = [int(v) if isinstance(v, bool) else v for v in fields.values()]
-                c.execute(f"UPDATE live_seats SET {cols} WHERE debate_id = ? AND author = ?",
-                          (*vals, debate_id, author))
+                c.execute(f"UPDATE session_seats SET {cols} WHERE debate_id = ? AND key = ?",
+                          (*vals, debate_id, key))
+
+    def acquire_seat_lease(self, debate_id: str, key: str, owner: str, seconds: float) -> bool:
+        """A seat the board runs on its own holds its own lease while its CLI runs, so the session's other seats (a
+        chat checking the same result) are never held up by it, and two runner threads never run it at once."""
+        now = self.clock()
+        with self._conn() as c:
+            cur = c.execute("""UPDATE session_seats SET lease_owner = ?, lease_until = ? WHERE debate_id = ? AND key = ?
+                               AND (lease_owner IS NULL OR lease_owner = ? OR lease_until < ?)""",
+                            (owner, now + seconds, debate_id, key, owner, now))
+            return cur.rowcount == 1
+
+    def release_seat_lease(self, debate_id: str, key: str, owner: str) -> None:
+        with self._conn() as c:
+            c.execute("""UPDATE session_seats SET lease_owner = NULL, lease_until = 0 WHERE debate_id = ? AND key = ?
+                         AND lease_owner = ?""", (debate_id, key, owner))
+
+    def headless_debates(self) -> list[str]:
+        """Task sessions and live debates still going that have a seat the board runs on its own."""
+        with self._conn() as c:
+            rows = c.execute("""SELECT DISTINCT d.id FROM debates d JOIN session_seats s ON s.debate_id = d.id
+                                WHERE d.mode IN ('live', 'tasks') AND d.status IN ('open','running','in_review','finalizing')
+                                AND s.runs_headless = 1 AND s.kind = 'headless' ORDER BY d.created_at""").fetchall()
+        return [r["id"] for r in rows]
+
+    def migration_note(self) -> dict | None:
+        raw = self.meta_value(f"migration_v{SCHEMA_VERSION}")
+        return json.loads(raw) if raw else None
 
     def live_debates(self) -> list[str]:
         with self._conn() as c:
             where, args = self._mine()
             rows = c.execute("""SELECT id FROM debates WHERE mode IN ('live', 'tasks')
-                                AND status IN ('open','running','finalizing','waiting_limit')""" + where, args).fetchall()
+                                AND status IN ('open','running','finalizing','waiting_limit','in_review')""" + where,
+                             args).fetchall()
         return [r["id"] for r in rows]
 
     # --- deliveries: each result reaches each target once ---------------------------------------

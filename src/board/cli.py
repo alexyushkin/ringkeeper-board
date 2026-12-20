@@ -14,7 +14,7 @@ from board.agents import ClaudeAgent, CodexAgent
 from board.brief import Brief, BriefError
 from board.config import Settings
 from board.engine import next_step
-from board.models import DISPLAY, Document
+from board.models import Document
 from board import notify
 from board.notify import LogNotifier
 from board.relay import Relay
@@ -95,12 +95,12 @@ def cmd_status(args, s: Settings) -> int:
     done = [t for t in turns if t.kind == "turn"]
     if done:
         last = done[-1]
-        print(f"Latest: round {last.round}, {DISPLAY[last.author]} ({last.role}), agree: "
+        print(f"Latest: round {last.round}, {last.who} ({last.role}), agree: "
               f"{'yes' if last.agree else 'no'}")
         if last.open_issues:
             print("Open issues:\n" + "\n".join(f"- {i}" for i in last.open_issues))
     if st:
-        print(f"Next: {DISPLAY[st.author]} writes the {st.kind if st.kind != 'turn' else st.role + ' turn'}"
+        print(f"Next: {d.name(st.author)} writes the {st.kind if st.kind != 'turn' else st.role + ' turn'}"
               f" (round {st.round}).")
     return 0
 

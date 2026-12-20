@@ -12,6 +12,16 @@ def _int(name: str, default: int) -> int:
     return int(raw) if raw else default
 
 
+def _mb(name: str, default: float) -> float:
+    """A size in MB from BOARD_<name> or <name> (the cloud board's name); anything not above 0 means the default."""
+    raw = (os.environ.get(f"BOARD_{name}") or os.environ.get(name) or "").strip()
+    try:
+        value = float(raw) if raw else 0
+    except ValueError:
+        raise SystemExit(f"{name} must be a number of MB, for example 5.") from None
+    return value if value > 0 else default
+
+
 def _list(name: str) -> list[str]:
     return [x.strip() for x in os.environ.get(name, "").split(",") if x.strip()]
 
@@ -38,6 +48,15 @@ def _json_object(name: str) -> dict:
     if not isinstance(value, dict):
         raise SystemExit(f"{name} must be a JSON object, for example {{\"channel\": \"telegram\", \"to\": \"12345\"}}.")
     return value
+
+
+def _seats() -> int:
+    raw = (os.environ.get("BOARD_MAX_SEATS") or os.environ.get("MAX_SEATS") or "").strip()
+    try:
+        n = int(raw) if raw else 4
+    except ValueError:
+        n = 4
+    return min(max(n, 2), 12)
 
 
 @dataclass
@@ -121,6 +140,14 @@ class Settings:
     webhook_token: str | None = None  # sent as "Authorization: Bearer ..."; never logged
     webhook_fields: dict = field(default_factory=dict)  # extra JSON fields, e.g. {"channel": "telegram", "to": "..."}
 
+    # Shared files and images (share_file, the session page's Files panel): each image at most this many MB, and all
+    # files on the board together at most this many. Text files are at most 1 MB each.
+    max_image_mb: float = 5
+    max_files_mb: float = 1024
+
+    # Seats a session may have (the lead, the worker, checkers...), from BOARD_MAX_SEATS or MAX_SEATS. At least 2.
+    max_seats: int = 4
+
     @property
     def db_path(self) -> Path:
         return self.data_dir / "board.db"
@@ -186,4 +213,7 @@ class Settings:
             webhook_url=os.environ.get("BOARD_WEBHOOK_URL", "").strip() or None,
             webhook_token=os.environ.get("BOARD_WEBHOOK_TOKEN", "").strip() or None,
             webhook_fields=_json_object("BOARD_WEBHOOK_FIELDS"),
+            max_image_mb=_mb("MAX_IMAGE_MB", 5),
+            max_files_mb=_mb("MAX_FILES_MB", 1024),
+            max_seats=_seats(),
         )

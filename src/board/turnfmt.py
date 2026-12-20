@@ -189,6 +189,33 @@ def parse_review(text: str) -> Parsed:
     return Parsed(sections=sections, verdict=verdict)
 
 
+# --- the review flow: a seat that must pass results checks each result before the lead sees it ---------------
+
+CHECK_SECTIONS = ["Verdict", "Notes", "Changes"]
+CHECK_VERDICTS = ("pass", "fix", "flag")
+
+
+def parse_check(text: str) -> Parsed:
+    """A checker's verdict: pass (it may go on), fix (exact changes), or flag (the user should look at it)."""
+    sections = split_sections(text, CHECK_SECTIONS)
+    problems = _missing(sections, ["Verdict", "Notes"])
+    verdict = ""
+    if "Verdict" in sections:
+        v = sections["Verdict"].strip().strip("*`").lower()
+        verdict = "flag" if v.startswith("flag") else (v.split() or [""])[0].strip(".:")
+        if verdict not in CHECK_VERDICTS:
+            problems.append("'Verdict' must be pass, fix or flag")
+    if len(sections.get("Notes", "").strip()) < 10:
+        problems.append("'Notes' must say what you checked and found")
+    changes = bullets(sections.get("Changes", ""))
+    if verdict == "fix" and not changes:
+        problems.append("a 'fix' verdict needs 'Changes' with at least one exact change, one per line")
+    if problems:
+        raise FormatError(problems)
+    return Parsed(sections={**sections, "Verdict": verdict}, verdict=verdict,
+                  open_issues=changes if verdict == "fix" else [])
+
+
 def text_of(sections: dict[str, str], names: list[str]) -> str:
     return "\n\n".join(f"## {n}\n{sections[n]}" for n in names if sections.get(n))
 

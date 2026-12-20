@@ -5,9 +5,14 @@ export type App = "claude" | "gpt";
 export const APPS: App[] = ["claude", "gpt"];
 export const DISPLAY: Record<App, string> = { claude: "Claude", gpt: "ChatGPT" };
 export const other = (a: App): App => (a === "claude" ? "gpt" : "claude");
+/** A seat in a session. Sessions from before multi-seat use the app as the key ("claude", "gpt"); a session's first
+ * seat of each app still does, and further seats are "s3", "s4" and so on. */
+export type SeatKey = string;
+/** A seat's name for texts when no label is known: the app for "claude" and "gpt", otherwise the key. */
+export const keyName = (k: SeatKey) => (DISPLAY as Record<string, string>)[k] ?? k;
 
-export type Status = "open" | "running" | "waiting_limit" | "waiting_approval" | "paused" | "finalizing" | "done" | "stopped" | "failed";
-export type Kind = "turn" | "conclusion" | "signoff" | "task" | "result" | "review";
+export type Status = "open" | "running" | "waiting_limit" | "waiting_approval" | "in_review" | "flagged" | "paused" | "finalizing" | "done" | "stopped" | "failed";
+export type Kind = "turn" | "conclusion" | "signoff" | "task" | "result" | "review" | "check";
 export type Mode = "live" | "tasks";
 
 // The words for each status live in transitions.json (transitions.ts), shared with the Python board.
@@ -187,31 +192,34 @@ export function repliesIn(text: string): Set<number> {
   return out;
 }
 
-export type Side = App | "both";
+/** Who a comment is for: both (every seat), an app's seat, or one seat by its key. */
+export type Side = SeatKey | "both";
 export type TeamComment = {
   id: number; text: string; createdAt: number; authorId: number | null; author: string; authorRole: string;
-  addressedTo: Side; readBy: Record<App, number | null>; answeredTurn: number | null; shown: Record<App, number | null>;
+  addressedTo: Side; readBy: Record<SeatKey, number | null>; answeredTurn: number | null; shown: Record<SeatKey, number | null>;
+  /** The seat a chat posted it from with post_as_me, quoting the user ("via the lead chat"), and that seat's key. */
+  via?: string; viaSeat?: SeatKey;
 };
 
-export const forSide = (c: TeamComment, side: App) => c.addressedTo === "both" || c.addressedTo === side;
+export const forSide = (c: TeamComment, side: SeatKey) => c.addressedTo === "both" || c.addressedTo === side;
 /** A person's comment addressed to this side (or to both) that no turn has answered yet. */
-export const needsReplyFrom = (c: TeamComment, side: App) => c.authorId != null && c.answeredTurn == null && forSide(c, side);
+export const needsReplyFrom = (c: TeamComment, side: SeatKey) => c.authorId != null && c.answeredTurn == null && forSide(c, side) && c.viaSeat !== side;
 
-/** The comments this side is shown. In a task session the worker sees only those addressed to it. */
-export function visibleTo(d: { mode?: Mode; origin: App }, side: App, comments: TeamComment[]): TeamComment[] {
+/** The comments this side is shown. In a task session every seat but the lead sees only those addressed to it. */
+export function visibleTo(d: { mode?: Mode; origin: SeatKey }, side: SeatKey, comments: TeamComment[]): TeamComment[] {
   return d.mode === "tasks" && side !== d.origin ? comments.filter((c) => forSide(c, side)) : comments;
 }
-export const mustAnswer = (d: { mode?: Mode; origin: App }, side: App, cs: TeamComment[]) => visibleTo(d, side, cs).filter((c) => needsReplyFrom(c, side));
-export const unread = (d: { mode?: Mode; origin: App }, side: App, cs: TeamComment[]) => visibleTo(d, side, cs).filter((c) => c.readBy[side] == null);
+export const mustAnswer = (d: { mode?: Mode; origin: SeatKey }, side: SeatKey, cs: TeamComment[]) => visibleTo(d, side, cs).filter((c) => needsReplyFrom(c, side));
+export const unread = (d: { mode?: Mode; origin: SeatKey }, side: SeatKey, cs: TeamComment[]) => visibleTo(d, side, cs).filter((c) => c.readBy[side] == null);
 
-const SIDE_WORD: Record<Side, string> = { claude: "Claude", gpt: "GPT", both: "both" };
+const SIDE_WORD: Record<string, string> = { claude: "Claude", gpt: "GPT", both: "both" };
 const hhmm = (ms: number) => new Date(ms).toISOString().slice(11, 16);
 
 /** [c12] Dana (Commenter, 14:05, to GPT): the line the models and the page show for a comment. */
 export function commentLabel(c: TeamComment): string {
   if (c.authorId == null) return `[c${c.id}] Note from the board (${hhmm(c.createdAt)})`;
-  const to = c.addressedTo === "both" ? "to both" : `to ${SIDE_WORD[c.addressedTo]}`;
-  return `[c${c.id}] ${c.author || "Someone"} (${c.authorRole || "Owner"}, ${hhmm(c.createdAt)}, ${to})`;
+  const to = c.addressedTo === "both" ? "to both" : `to ${SIDE_WORD[c.addressedTo] ?? c.addressedTo}`;
+  return `[c${c.id}] ${c.author || "Someone"} (${c.authorRole || "Owner"}${c.via ? `, via ${c.via}` : ""}, ${hhmm(c.createdAt)}, ${to})`;
 }
 
 const line = (c: TeamComment, status = "") => `- ${commentLabel(c)}${status ? ` (${status})` : ""}: ${c.text.split(/\s+/).join(" ").trim()}`;
@@ -227,7 +235,7 @@ export const replyFormat = (required: TeamComment[]) =>
   required.length ? `\n## ${REPLIES}\n` + required.map((c) => `- c${c.id}: (your answer to ${c.author || "the Owner"})\n`).join("") : "";
 
 /** For a live chat's turn text: the comments it hasn't read yet, then what it must answer. */
-export function liveBlock(d: { mode?: Mode; origin: App }, side: App, comments: TeamComment[], required: TeamComment[]): string {
+export function liveBlock(d: { mode?: Mode; origin: SeatKey }, side: SeatKey, comments: TeamComment[], required: TeamComment[]): string {
   const fresh = unread(d, side, comments);
   if (!fresh.length && !required.length) return "";
   const parts: string[] = [];
@@ -243,7 +251,7 @@ export function liveBlock(d: { mode?: Mode; origin: App }, side: App, comments: 
 }
 
 /** For a wait that ends before this side's turn: comments this side hasn't been shown yet. */
-export function waitingBlock(d: { mode?: Mode; origin: App }, side: App, comments: TeamComment[]): { text: string; ids: number[] } {
+export function waitingBlock(d: { mode?: Mode; origin: SeatKey }, side: SeatKey, comments: TeamComment[]): { text: string; ids: number[] } {
   const fresh = visibleTo(d, side, comments).filter((c) => c.shown[side] == null && c.readBy[side] == null);
   if (!fresh.length) return { text: "", ids: [] };
   return {
@@ -263,7 +271,7 @@ export function checkReplies(text: string, required: TeamComment[]): string[] {
 }
 
 /** Which comments a stored turn read, and which it answered (only those addressed to its side). */
-export function afterTurnComments(d: { mode?: Mode; origin: App }, side: App, comments: TeamComment[], text: string): { read: number[]; answered: number[] } {
+export function afterTurnComments(d: { mode?: Mode; origin: SeatKey }, side: SeatKey, comments: TeamComment[], text: string): { read: number[]; answered: number[] } {
   const seen = visibleTo(d, side, comments);
   const replied = repliesIn(text);
   return { read: seen.map((c) => c.id), answered: seen.filter((c) => replied.has(c.id) && needsReplyFrom(c, side)).map((c) => c.id) };
@@ -403,12 +411,27 @@ export type Decision = { resultTurnId: number; state: "approved" | "declined"; d
 
 // asleep: ms the board was asleep since the debate (re)started. Always 0 on the cloud board (it never sleeps);
 // the Python board fills it in, and the time limit counts awake time only.
-export type DebateInfo = { status: Status; mode?: Mode; origin: App; createdAt: number; settings: Settings; decision?: Decision | null; asleep?: number };
+/** origin: the seat that opened it (the lead in a task session). partner: the other debater, or the worker; sessions
+ * from before multi-seat have none stored, and it is the other app. */
+export type DebateInfo = {
+  status: Status; mode?: Mode; origin: SeatKey; partner?: SeatKey; createdAt: number; settings: Settings; decision?: Decision | null; asleep?: number;
+  /** Seats with "Must pass results" on (task sessions): a result reaches the lead only once each has passed it. */
+  checkers?: Checker[];
+};
+/** A seat that must pass results; everyVersion: it checks every new version, not only those after its own fixes. */
+export type Checker = { key: SeatKey; everyVersion: boolean };
+/** The author of the user's own pass or send-back from the board page. */
+export const USER_KEY = "user";
+
+export const partnerOf = (d: { origin: SeatKey; partner?: SeatKey }): SeatKey =>
+  d.partner || (d.origin === "claude" ? "gpt" : d.origin === "gpt" ? "claude" : "");
+/** The other debater. */
+export const opposite = (d: { origin: SeatKey; partner?: SeatKey }, k: SeatKey): SeatKey => (k === d.origin ? partnerOf(d) : d.origin);
 
 export type Turn = {
   id: number;
   round: number;
-  author: App;
+  author: SeatKey;
   role: string;
   kind: Kind;
   content: string;
@@ -421,10 +444,10 @@ export type Turn = {
   superseded?: boolean;
 };
 
-export type Step = { kind: Kind; author: App; round: number; role: "proposer" | "critic" | "writer" | "reviewer" | "lead" | "worker" };
+export type Step = { kind: Kind; author: SeatKey; round: number; role: "proposer" | "critic" | "writer" | "reviewer" | "lead" | "worker" | "checker" };
 
-/** The origin app proposes in round 1; roles swap every round. */
-export const proposerFor = (round: number, origin: App): App => (round % 2 === 1 ? origin : other(origin));
+/** The opening seat proposes in round 1; roles swap every round. */
+export const proposerFor = (round: number, d: { origin: SeatKey; partner?: SeatKey }): SeatKey => (round % 2 === 1 ? d.origin : partnerOf(d));
 export const debateTurns = (turns: Turn[]) => turns.filter((t) => t.kind === "turn");
 export const current = (d: DebateInfo, turns: Turn[]) => turns.slice(d.settings.restartAtTurn);
 export const latest = (turns: Turn[], kind: Kind) => [...turns].reverse().find((t) => t.kind === kind);
@@ -458,24 +481,24 @@ export function stopReason(d: DebateInfo, turns: Turn[], now: number): string {
 }
 
 export function nextStep(d: DebateInfo, turns: Turn[], now: number): Step | null {
-  if (["done", "stopped", "failed", "paused", "waiting_approval"].includes(d.status)) return null;
+  if (["done", "stopped", "failed", "paused", "waiting_approval", "flagged"].includes(d.status)) return null;
   if (d.mode === "tasks") return taskStep(d, turns);
   const ts = debateTurns(turns);
   const conclusion = latest(current(d, turns), "conclusion");
   const signoff = latest(current(d, turns), "signoff");
   if (conclusion && signoff) return null;
-  if (conclusion) return { kind: "signoff", author: other(conclusion.author), round: conclusion.round, role: "reviewer" };
+  if (conclusion) return { kind: "signoff", author: opposite(d, conclusion.author), round: conclusion.round, role: "reviewer" };
   if (d.status === "finalizing" || finishedDebating(d, turns, now)) {
     // The app whose turn would be next writes the conclusion.
     const last = ts[ts.length - 1];
-    return { kind: "conclusion", author: last ? other(last.author) : d.origin, round: last ? last.round : 1, role: "writer" };
+    return { kind: "conclusion", author: last ? opposite(d, last.author) : d.origin, round: last ? last.round : 1, role: "writer" };
   }
   const n = ts.length;
   const round = Math.floor(n / 2) + 1;
-  const proposer = proposerFor(round, d.origin);
+  const proposer = proposerFor(round, d);
   return n % 2 === 0
     ? { kind: "turn", author: proposer, round, role: "proposer" }
-    : { kind: "turn", author: other(proposer), round, role: "critic" };
+    : { kind: "turn", author: opposite(d, proposer), round, role: "critic" };
 }
 
 // --- outcome -----------------------------------------------------------------------------------
@@ -488,20 +511,20 @@ export function agreed(conclusion?: Turn, signoff?: Turn): boolean {
 }
 
 /** One plain sentence on whether they agreed, so a chat can't mistake a dissent for agreement. */
-export function outcomeLine(turns: Turn[]): string {
+export function outcomeLine(turns: Turn[], name: (k: SeatKey) => string = keyName): string {
   const conclusion = latest(turns, "conclusion");
   const signoff = latest(turns, "signoff");
   if (!conclusion || !signoff) return "";
-  const who = DISPLAY[signoff.author];
+  const who = name(signoff.author);
   const notes = (signoff.sections.Notes ?? "").split(/\s+/).join(" ").trim();
   if (signoff.sections.Verdict !== "sign-off") {
-    return `OUTCOME: NOT FULLY AGREED. ${who} DISSENTED from ${DISPLAY[conclusion.author]}'s conclusion: ${notes.slice(0, 600)}`;
+    return `OUTCOME: NOT FULLY AGREED. ${who} DISSENTED from ${name(conclusion.author)}'s conclusion: ${notes.slice(0, 600)}`;
   }
   if (!agreed(conclusion, signoff)) {
     const left = (conclusion.sections["Unresolved disagreements"] ?? "").split(/\s+/).join(" ").trim();
     return `OUTCOME: ${who} signed off, but the conclusion lists unresolved points: ${left.slice(0, 600)}`;
   }
-  return `OUTCOME: AGREED. ${who} signed off on ${DISPLAY[conclusion.author]}'s conclusion.`;
+  return `OUTCOME: AGREED. ${who} signed off on ${name(conclusion.author)}'s conclusion.`;
 }
 
 export const LIVE_RULES = `How a live debate works:
@@ -685,13 +708,23 @@ export function waitingForApproval(d: DebateInfo, turns: Turn[]): Turn | null {
 
 export function taskStep(d: DebateInfo, turns: Turn[]): Step | null {
   const lead = d.origin;
-  const worker = other(d.origin);
+  const worker = partnerOf(d);
   const fresh = current(d, turns);
   const n = taskCount(turns, d) - taskCount(turns.slice(0, d.settings.restartAtTurn), d);
   if (!fresh.length) return { kind: "task", author: lead, round: 1, role: "lead" };
   const last = turns[turns.length - 1];
   if (last.kind === "task") return { kind: "result", author: worker, round: n, role: "worker" };
-  if (last.kind === "result") return { kind: "review", author: lead, round: n, role: "lead" }; // the lead always reviews first
+  if (last.kind === "result" || last.kind === "check") {
+    // Seats that must pass results check it first; the lead reviews once they all have (or the user accepted it anyway).
+    const state = reviewState(d, turns);
+    if (state === "pending") {
+      const k = pendingCheckers(d, turns)[0];
+      return { kind: "check", author: k, round: n, role: "checker" };
+    }
+    if (state === "flag") return null;
+    if (state === "fix") return { kind: "result", author: worker, round: n, role: "worker" };
+    return { kind: "review", author: lead, round: n, role: "lead" };
+  }
   if (last.kind === "review") {
     const verdict = last.sections.Verdict;
     if (verdict === "revise") return { kind: "result", author: worker, round: n, role: "worker" };
@@ -721,4 +754,122 @@ export function taskSummary(turns: Turn[], d?: DebateInfo): string {
   const end = ({ accept: "the lead accepted the last result", stop: "the lead stopped", revise: "it was sent back" } as Record<string, string>)[last?.sections.Verdict ?? ""] ?? "it ended";
   const notes = (last?.sections.Notes ?? "").split(/\s+/).join(" ").trim().slice(0, 600);
   return `${n} task(s) assigned, ${accepted} accepted; ${end}. ${notes}`.trim();
+}
+
+// --- the review flow: seats with "Must pass results" check each result before the lead sees it -----------------
+//
+// result -> check (every required checker, at once) -> all pass: the lead reviews; one fix: back to the worker with
+// every checker's notes; one flag: the user decides. After a fix, only the checkers that asked for it (and those that
+// see every version) check the new version. A result goes back for fixes at most MAX_FIX_ROUNDS times.
+
+export const MAX_FIX_ROUNDS = 3;
+export const CHECK_SECTIONS = ["Verdict", "Notes", "Changes"];
+const CHECK_VERDICTS = ["pass", "fix", "flag"];
+
+export const CHECK_FORMAT = `## Verdict
+pass, fix or flag
+
+## Notes
+(what you checked and what you found; for flag: what the user should look at and why)
+
+## Changes
+- (only for fix: each exact change the worker must make, one per line)
+`;
+
+export function parseCheck(text: string): Parsed {
+  const sections = splitSections(text, CHECK_SECTIONS);
+  const problems = missing(sections, ["Verdict", "Notes"]);
+  let verdict = "";
+  if ("Verdict" in sections) {
+    const v = sections.Verdict.trim().replace(/^[*`]+|[*`]+$/g, "").toLowerCase();
+    verdict = /^flag/.test(v) ? "flag" : (v.split(/\s+/)[0] ?? "").replace(/^[.:]+|[.:]+$/g, "");
+    if (!CHECK_VERDICTS.includes(verdict)) problems.push("'Verdict' must be pass, fix or flag");
+  }
+  if ((sections.Notes ?? "").trim().length < 10) problems.push("'Notes' must say what you checked and found");
+  if (verdict === "fix" && !bullets(sections.Changes ?? "").length) problems.push("a 'fix' verdict needs 'Changes' with at least one exact change, one per line");
+  if (problems.length) throw new FormatError(problems);
+  return { sections: { ...sections, Verdict: verdict }, openIssues: verdict === "fix" ? bullets(sections.Changes ?? "") : [] };
+}
+
+/** Index of the latest result in the current task, or -1. */
+function latestResult(turns: Turn[]): number {
+  for (let i = turns.length - 1; i >= 0; i--) {
+    if (turns[i].kind === "result") return i;
+    if (turns[i].kind === "task" || turns[i].kind === "review") return -1;
+  }
+  return -1;
+}
+
+/** Which checkers must check the result at index r: all of them for a first version or one after the lead's
+ * revise; after checkers' fixes, only those that asked (or flagged) and those that see every version. */
+export function requiredCheckers(d: DebateInfo, turns: Turn[], r = latestResult(turns)): SeatKey[] {
+  const all = d.checkers ?? [];
+  if (!all.length || r < 0) return [];
+  let prev = -1;
+  for (let i = r - 1; i >= 0; i--) {
+    if (turns[i].kind === "result") { prev = i; break; }
+    if (turns[i].kind === "task" || turns[i].kind === "review") break;
+  }
+  if (prev < 0) return all.map((c) => c.key);
+  const askers = new Set(turns.slice(prev + 1, r).filter((t) => t.kind === "check" && ["fix", "flag"].includes(t.sections.Verdict)).map((t) => t.author));
+  if (askers.has(USER_KEY)) return all.map((c) => c.key);
+  return all.filter((c) => askers.has(c.key) || c.everyVersion).map((c) => c.key);
+}
+
+export type ReviewState = "none" | "pending" | "passed" | "fix" | "flag" | "override";
+
+/** Where the checks of the latest result stand. */
+export function reviewState(d: DebateInfo, turns: Turn[]): ReviewState {
+  const r = latestResult(turns);
+  if (r < 0) return "none";
+  const checks = turns.slice(r + 1).filter((t) => t.kind === "check");
+  const byUser = [...checks].reverse().find((t) => t.author === USER_KEY);
+  if (byUser) return byUser.sections.Verdict === "pass" ? "override" : "fix";
+  const required = requiredCheckers(d, turns, r);
+  if (!required.length) return "none";
+  const latestBy = new Map<SeatKey, string>();
+  for (const t of checks) latestBy.set(t.author, t.sections.Verdict);
+  if ([...latestBy.values()].includes("flag")) return "flag";
+  if (required.some((k) => !latestBy.has(k))) return "pending";
+  return [...latestBy.values()].includes("fix") ? "fix" : "passed";
+}
+
+/** The checkers still to answer on the latest result. */
+export function pendingCheckers(d: DebateInfo, turns: Turn[]): SeatKey[] {
+  const r = latestResult(turns);
+  if (r < 0) return [];
+  const done = new Set(turns.slice(r + 1).filter((t) => t.kind === "check").map((t) => t.author));
+  return requiredCheckers(d, turns, r).filter((k) => !done.has(k));
+}
+
+/** How many times the current task's result went back to the worker because of checkers. */
+export function fixRounds(turns: Turn[]): number {
+  let n = 0;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const t = turns[i];
+    if (t.kind === "task" || (t.kind === "review" && t.sections.Verdict === "accept")) break;
+    if (t.kind === "result" && i > 0) {
+      const before = turns.slice(0, i);
+      let j = before.length - 1;
+      while (j >= 0 && before[j].kind === "check") j--;
+      if (j < i - 1 && before.slice(j + 1).some((c) => ["fix", "flag"].includes(c.sections.Verdict))) n++;
+    }
+  }
+  return n;
+}
+
+/** The checks on the latest result (for the worker's fix text and the lead's review text). */
+export function latestChecks(turns: Turn[]): Turn[] {
+  const r = latestResult(turns);
+  return r < 0 ? [] : turns.slice(r + 1).filter((t) => t.kind === "check");
+}
+
+/** Every step open right now: several checkers can work on one result at once. */
+export function openSteps(d: DebateInfo, turns: Turn[], now: number): Step[] {
+  if (d.mode === "tasks" && d.status === "in_review") {
+    const n = taskCount(turns, d);
+    return pendingCheckers(d, turns).map((key) => ({ kind: "check" as Kind, author: key, round: n, role: "checker" as const }));
+  }
+  const st = nextStep(d, turns, now);
+  return st ? [st] : [];
 }

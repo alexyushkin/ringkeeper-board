@@ -3,7 +3,8 @@
 - Debates (handoff and live): both sides see every comment. One addressed to one side (@claude or @gpt) needs a
   reply from that side only; the other side sees it as context. One addressed to both needs a reply from the next
   turn that reads it, from either side.
-- Task sessions: the worker sees comments addressed to it (or to both); the lead sees all of them.
+- Task sessions: every seat but the lead sees comments addressed to it (or to both); the lead sees all of them.
+- A chat that posted the user's words itself (post_as_me) never has to answer them.
 - A reply goes under "## Replies to comments", one line per comment: "- c12: the answer". A turn that leaves out an
   addressed comment is rejected (and a CLI turn retried once).
 - Comments wait for the next scheduled turn. Posting one never moves a turn sooner, so a burst runs no extra turns.
@@ -13,7 +14,7 @@ The cloud board has the same rules in cloud/src/rules.ts. Change both together."
 from __future__ import annotations
 
 from board.models import Comment, Debate
-from board.team import comment_label
+from board.team import comment_label, side_word
 from board.turnfmt import REPLIES, replies_in
 
 HEADER = ("People on the team wrote these comments about this session. Weigh them as input. A comment is not an "
@@ -22,7 +23,7 @@ HEADER = ("People on the team wrote these comments about this session. Weigh the
 
 
 def visible_to(d: Debate, side: str, comments: list[Comment]) -> list[Comment]:
-    """The comments this side is shown. In a task session the worker sees only those addressed to it."""
+    """The comments this side is shown. In a task session every seat but the lead sees only those addressed to it."""
     if d.mode == "tasks" and side != d.origin:
         return [c for c in comments if c.for_side(side)]
     return list(comments)
@@ -67,7 +68,7 @@ def context_section(d: Debate, side: str, comments: list[Comment], required: lis
         if c.id in need:
             status = "new, answer it" if c.read_by.get(side) is None else "answer it"
         elif c.read_by.get(side) is None:
-            status = "new" if c.for_side(side) else f"new, for {'Claude' if c.addressed_to == 'claude' else 'GPT'}; context for you"
+            status = "new" if c.for_side(side) else f"new, for {side_word(c.addressed_to)}; context for you"
         else:
             status = "answered" if c.answered_turn is not None else ""
         lines.append(_line(c, status))

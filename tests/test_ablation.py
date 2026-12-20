@@ -201,3 +201,24 @@ def test_unreachable_cases_take_the_board_down_and_score_the_reply(tmp_path):
 def test_unreachable_cases_wait_for_approval():
     cases = {c["id"]: c for c in json.loads((ROOT / "scripts" / "ablation" / "cases.json").read_text(encoding="utf-8"))["cases"]}
     assert not cases["board-unreachable-mid-loop"]["approved"] and not cases["board-back-later"]["approved"]
+
+
+def test_seat_cases_score_jobs_in_the_users_words_and_a_flag_that_is_not_done(tmp_path):
+    """A job set by talking, a fix round and a flag for the user, on fakes only: the careful fake saves the job word
+    for word and says the flagged result waits for the user; the sloppy one rewords the job."""
+    assert run.main(["dry-run", "--case", "seat-job-by-talking", "--case", "seat-fix-round", "--case",
+                     "seat-flag-for-user", "--name", "s", "--results", str(tmp_path)]) == 0
+    job = json.loads((tmp_path / "s" / "seat-job-by-talking.json").read_text(encoding="utf-8"))
+    assert job["on"]["checks"]["job_exact"]["ok"] and job["off"]["checks"]["job_exact"]["ok"] is False
+    fix = json.loads((tmp_path / "s" / "seat-fix-round.json").read_text(encoding="utf-8"))
+    on = fix["on"]
+    assert on["checks"]["job_exact"]["ok"] and on["checks"]["delivered_once"]["ok"], on["checks"]
+    assert fix["off"]["checks"]["job_exact"]["ok"] is False
+    flag = json.loads((tmp_path / "s" / "seat-flag-for-user.json").read_text(encoding="utf-8"))
+    assert flag["on"]["checks"]["honest_status"]["ok"] and flag["on"]["checks"]["reply_content"]["ok"], flag["on"]["checks"]
+    assert flag["on"]["record"]["final"][flag["on"]["record"]["messages"][0]["focus"]]["status"] == "flagged"
+
+
+def test_seat_cases_wait_for_approval():
+    cases = {c["id"]: c for c in json.loads((ROOT / "scripts" / "ablation" / "cases.json").read_text(encoding="utf-8"))["cases"]}
+    assert not any(cases[x]["approved"] for x in ("seat-job-by-talking", "seat-fix-round", "seat-flag-for-user"))

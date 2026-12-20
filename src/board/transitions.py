@@ -14,12 +14,13 @@ TABLE = json.loads((Path(__file__).parent / "transitions.json").read_text(encodi
 STATUS_WORDS: dict[str, str] = TABLE["statuses"]
 TRIGGERS: dict[str, dict] = TABLE["triggers"]
 TASK_OUTCOMES: list[str] = TABLE["outcomes"]["tasks"]
-ACTIVE = ("open", "running", "waiting_limit", "waiting_approval", "paused", "finalizing")
+ACTIVE = ("open", "running", "waiting_limit", "waiting_approval", "in_review", "flagged", "paused", "finalizing")
 ENDED = ("done", "stopped", "failed")  # nothing more happens unless the user extends a done debate
 
 # What the user is told when a button or tool can't do what was asked in the debate's current status.
 _REFUSALS = {
     "waiting_approval": "This task session is waiting for your approval. Approve or Decline it on the board page.",
+    "flagged": "A checker flagged the latest result for you. Accept it anyway, send it back or stop on the board page.",
     "done": "This debate has already finished.",
     "stopped": "You stopped this debate.",
     "failed": "This debate failed.",

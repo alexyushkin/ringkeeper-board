@@ -28,10 +28,22 @@ textarea{width:100%;min-height:4.5rem}.row{display:flex;gap:.5rem;flex-wrap:wrap
 .what{display:grid;grid-template-columns:max-content 1fr;gap:.2rem 1rem;margin:.5rem 0}.what dt{color:var(--muted)}.what dd{margin:0}
 button[disabled]{opacity:.45;cursor:not-allowed}.error{color:#f87171}
 .thread h2{border-top:1px solid var(--line);padding-top:1rem;margin-top:1.5rem}details{margin:.5rem 0}
+.files{display:grid;grid-template-columns:repeat(auto-fill,minmax(11rem,1fr));gap:.75rem;margin:.5rem 0}
+.file{border:1px solid var(--line);border-radius:10px;padding:.5rem}
+.file img{display:block;width:100%;height:9rem;object-fit:contain;background:#fff;border-radius:6px}
+.drop{border:2px dashed var(--line);border-radius:10px;padding:.75rem;margin:.5rem 0}.drop.over{border-color:var(--accent)}
 """
 
+# The session page's Content-Security-Policy: pictures only from the board itself (the Files panel's thumbnails), no
+# frames. The page's own small scripts are inline, so they are allowed; nothing else runs.
+PAGE_CSP = ("default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; "
+            "img-src 'self'; form-action 'self'; frame-ancestors 'none'")
+# A shared file opened on its own: nothing in it can run or load anything.
+FILE_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"
 
-def page(title: str, body: str, *, signed_in: bool = True, refresh_url: str | None = None, owner: bool = True) -> str:
+
+def page(title: str, body: str, *, signed_in: bool = True, refresh_url: str | None = None, owner: bool = True,
+         scripts: tuple[str, ...] = ()) -> str:
     team = '<a href="/team">Team</a>' if owner else ""
     nav = ('<a href="/">Debates</a><a href="/approvals">Approvals</a><a href="/contexts">Saved contexts</a>'
            f'{team}<a href="/me">Settings</a><a class="muted" href="/logout">Sign out</a>') if signed_in else ""
@@ -41,6 +53,7 @@ def page(title: str, body: str, *, signed_in: bool = True, refresh_url: str | No
 setInterval(async()=>{{try{{const r=await fetch("{refresh_url}",{{credentials:"same-origin"}});
 if(r.ok){{const el=document.getElementById("live");const t=await r.text();if(el.innerHTML!==t)el.innerHTML=t;}}}}catch(e){{}}}},15000);
 </script>"""
+    script += "".join(f'<script src="{html.escape(src)}" defer></script>' for src in scripts)
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>{html.escape(title)} · Ringkeeper Board</title>
 <link rel="icon" href="/static/favicon.svg"><link rel="icon" type="image/png" sizes="192x192" href="/static/icon-192.png">
@@ -133,7 +146,7 @@ def review_note(turns) -> str:
     last = turns[-1] if turns else None
     if last is None or last.kind != "review":
         return ""
-    who = {"claude": "Claude", "gpt": "ChatGPT"}.get(last.author, last.author)
+    who = last.who
     notes = html.escape(" ".join(last.sections.get("Notes", "").split()))
     return f'<p class="muted">Your {who} chat reviewed the result and accepted it: {notes}</p>'
 
@@ -281,8 +294,49 @@ def key_card(key: str) -> str:
 <form method="post" action="/approvals/key"><button class="secondary">Make a new key</button></form></div>"""
 
 
+def files_panel(debate_id: str, files, can_add: bool, image_mb: float = 5) -> str:
+    """The session's Files panel: the latest version of each file, its older versions, and a place to drop or paste a
+    new one."""
+    from board.files import size_text, type_word
+
+    e = html.escape
+    by_name: dict[str, list] = {}
+    for f in files:
+        by_name.setdefault(f.name.lower(), []).append(f)
+    cards = []
+    for vs in by_name.values():
+        f = vs[0]
+        if f.kind == "image":
+            show = f'<a href="/files/{f.id}"><img src="/files/{f.id}" alt="{e(f.name)}" loading="lazy"></a>'
+        elif f.kind == "link":
+            show = f'<p><a href="{e(f.url)}" rel="noreferrer noopener" target="_blank">Open the link</a></p>'
+        else:
+            show = ""
+        older = " ".join(f'<a href="/files/{o.id}">v{o.version}</a>' for o in vs[1:])
+        size = "" if f.kind == "link" else f", {e(size_text(f.size))}"
+        src = f' · from "{e(f.from_context)}"' if f.from_context else ""
+        links = ("" if f.kind == "link" else f'<a href="/files/{f.id}?download=1">Download</a>') + (
+            f'<a href="/files/{f.id}">Open</a>' if f.kind == "text" else "") + (
+            f'<span class="muted">Older: {older}</span>' if older else "")
+        cards.append(f"""<div class="file">{show}<strong>{e(f.name)}</strong> <span class="pill">v{f.version}</span>
+<div class="muted" style="font-size:.85rem">{e(type_word(f.kind, f.mime))}{size} · {e(f.created_by or "someone")} · {stamp(f.created_at)}{src}</div>
+{f'<div style="font-size:.9rem">{e(f.note)}</div>' if f.note else ""}
+<div class="row" style="font-size:.85rem">{links}</div></div>""")
+    add = ""
+    if can_add:
+        add = f"""<form method="post" action="/d/{e(debate_id)}/files" enctype="multipart/form-data"><div class="drop" id="drop">
+<p class="muted" style="margin:0 0 .4rem">Drop a file here, paste an image, or pick one. Images up to {image_mb:g} MB, text
+files up to 1 MB. Every chat in the session can read it.</p>
+<p class="row" style="margin:0"><input type="file" name="file" required><input name="name" placeholder="Name (optional)"
+maxlength="120"><input name="note" placeholder="Note (optional)" maxlength="500"><button>Add file</button></p></div></form>"""
+    shown = (f'<div class="files">{"".join(cards)}</div>' if files else
+             '<p class="muted">No files yet. A chat shares one with share_file, or add one here.</p>')
+    return f'<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Files</h2>{shown}{add}</div>'
+
+
 def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4, turns=None, requests=(),
-                grants=(), role: str = "Owner") -> str:
+                grants=(), role: str = "Owner", files=(), image_mb: float = 5, error: str = "", seats=(),
+                pending_checks=(), viewer_id: int | None = None, headless_reason: str = "") -> str:
     from board.engine import waiting_for_approval
     from board.team import CAN, COMMENT_HINT
 
@@ -291,6 +345,8 @@ def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4, tu
     owner = role == "Owner"
     can_approve, can_control, can_comment = role in CAN["approve"], role in CAN["control"], role in CAN["comment"]
     controls = "".join(request_card(g, back, can_approve) for g in requests)
+    if d.mode == "tasks" and d.status in ("in_review", "flagged"):
+        controls += review_card(d, list(seats), list(pending_checks), viewer_id, can_approve)
     pending = waiting_for_approval(d, turns or []) if d.mode == "tasks" and d.status == "waiting_approval" else None
     if pending is not None and not can_approve:
         items = "".join(f"<li>{html.escape(x)}</li>" for x in pending.open_issues)
@@ -299,7 +355,7 @@ def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4, tu
     elif pending is not None:
         items = "".join(f"<li>{html.escape(x)}</li>" for x in pending.open_issues)
         controls += f"""<div class="card"><strong>Your approval is needed</strong>
-<p>Your {html.escape({'claude': 'Claude', 'gpt': 'ChatGPT'}.get(pending.author, pending.author))} chat wants to:</p>
+<p>Your {html.escape(pending.who)} chat wants to:</p>
 <ul>{items}</ul>{review_note(turns)}{full_report(pending.content)}<form method="post" action="/d/{d.id}/approve"><label>Note (optional)
 <textarea name="text"></textarea></label><div class="row"><button>Approve</button>
 <button class="secondary" formaction="/d/{d.id}/decline">Decline</button></div></form>
@@ -335,8 +391,89 @@ conclusion.</p><form method="post" action="/d/{d.id}/extend"><div class="row">
                        for a, label, c in buttons)
         controls += f"""<div class="card"><div class="row">{btns}</div>{comment_form(d.id, COMMENT_HINT)}</div>"""
     live = thread_fragment(transcript_md, status_line)
-    return page(d.title, f'{controls}<div id="live">{live}</div>',
-                refresh_url=None if ended else f"/d/{d.id}/live", owner=owner)
+    err = f'<p class="error">{html.escape(error)}</p>' if error else ""
+    panel = files_panel(d.id, list(files), can_comment, image_mb)
+    if seats:
+        panel = seats_panel(d, list(seats), owner, headless_reason) + panel
+    delete = (f'<form method="post" action="/d/{d.id}/delete" onsubmit="return confirm(\'Delete this session for good, '
+              f'with its files? Approvals stay on record.\')"><p><button class="secondary">Delete this session</button> '
+              f'<span class="muted">Deletes its turns, comments, documents and files. Approvals stay on record.</span>'
+              f'</p></form>') if ended and owner else ""
+    return page(d.title, f'{err}{controls}<div id="live">{live}</div>{panel}{delete}',
+                refresh_url=None if ended else f"/d/{d.id}/live", owner=owner, scripts=("/static/files.js",))
+
+
+SWITCH_LABELS = [("gives_work", "gives_out_work", "Gives out work"), ("must_pass", "must_pass", "Must pass results"),
+                 ("sees_every_version", "every_version", "Must see every version"),
+                 ("runs_headless", "runs_on_its_own", "Runs on its own")]
+
+
+def review_card(d, seats, pending: list[str], viewer_id: int | None, can_approve: bool) -> str:
+    """A result being checked, or flagged for the user: Accept anyway, Send back, and a person seat's own check."""
+    e = html.escape
+    flagged = d.status == "flagged"
+    mine = next((x for x in seats if x.kind == "person" and x.user_id == viewer_id and x.key in pending), None)
+    names = " and ".join(d.name(k) for k in pending) or "the checkers"
+    head = (f"Waiting for you: {e((d.wait_reason or 'a checker wants you to look at the latest result').rstrip('.'))}"
+            if flagged else f"Being checked by {e(names)}")
+    buttons = ""
+    if can_approve:
+        back = (f' <button class="secondary" formaction="/d/{d.id}/send-back">Send back</button>' if flagged else "")
+        buttons = (f'<form method="post" action="/d/{d.id}/accept-anyway"><label>Optional note<textarea name="note" '
+                   f'maxlength="1000"></textarea></label><p class="row"><button>Accept anyway</button>{back}</p></form>'
+                   '<p class="muted" style="font-size:.85rem">Accept anyway gives the result to the lead now and is '
+                   'logged. Send back returns it to the worker with your note. Stop is below.</p>')
+    check = ""
+    if mine is not None:
+        check = (f'<form method="post" action="/d/{d.id}/check"><h3 style="font-size:1rem">Your check, as '
+                 f'{e(mine.label)}</h3><p class="row"><label><input type="radio" name="verdict" value="pass" required> '
+                 'Pass</label><label><input type="radio" name="verdict" value="fix"> Fix</label><label><input '
+                 'type="radio" name="verdict" value="flag"> Flag for me later</label></p><label>Notes<textarea '
+                 'name="notes" required maxlength="4000"></textarea></label><label>Changes (for fix, one per line)'
+                 '<textarea name="changes" maxlength="4000"></textarea></label><p><button>Post my check</button></p>'
+                 '</form>')
+    return (f'<div class="card" style="border-color:var(--accent)"><strong>{head}</strong>{buttons}{check}</div>')
+
+
+def seats_panel(d, seats, owner: bool, headless_reason: str = "") -> str:
+    """Each seat with its job and switches; the Owner can change them, and undo a change another seat made."""
+    from board.models import partner_of
+
+    e = html.escape
+    ended = d.status in ("done", "stopped", "failed")
+    rows = []
+    for x in seats:
+        kind = ("person on the board page" if x.kind == "person" else "runs on its own" if x.kind == "headless"
+                else "Claude Code" if x.kind == "code" else f"{'ChatGPT' if x.app == 'gpt' else 'Claude'} chat")
+        role = ("lead" if d.mode == "tasks" else "opened it") if x.key == d.origin else (
+            ("does the work" if d.mode == "tasks" else "other side") if x.key == partner_of(d) else "")
+        on = ", ".join(label for k, _, label in SWITCH_LABELS if getattr(x, k))
+        when = f", {datetime.fromtimestamp(x.job_at):%b %d %H:%M}" if x.job_at else ""
+        view = (f'<strong>{e(x.label)}</strong> <span class="muted">({e(kind)}{", " + role if role else ""})</span>'
+                f'<div>{f"Job: &ldquo;{e(x.job)}&rdquo;" if x.job else "<span class=muted>No job set.</span>"}'
+                f'{f" <span class=muted>· set by {e(x.job_by)}{when}</span>" if x.job_by else ""}</div>'
+                + (f'<div class="muted" style="font-size:.9rem">{e(on)}</div>' if on else "")
+                + (f'<div class="muted" style="font-size:.9rem">{e(x.wait_reason)}</div>' if x.wait_reason else ""))
+        if not owner or ended:
+            rows.append(f"<li>{view}</li>")
+            continue
+        off = ' disabled title="Runs on its own needs the Docker board"'
+        boxes = "".join(
+            f'<label style="margin-right:.75rem"><input type="checkbox" name="{name}" value="1"'
+            + (" checked" if getattr(x, k) else "")
+            + (off if name == "runs_on_its_own" and headless_reason and not x.runs_headless else "")
+            + f'> {label}</label>' for k, name, label in SWITCH_LABELS)
+        undo = (f'<form method="post" action="/d/{d.id}/seat/{e(x.key)}/undo" style="margin:.25rem 0"><button '
+                f'class="secondary">Undo the last change</button></form>' if x.job_undo is not None else "")
+        why = f'<p class="muted" style="font-size:.85rem">{e(headless_reason)}</p>' if headless_reason else ""
+        rows.append(f'<li>{view}<details><summary>Change</summary><form method="post" action="/d/{d.id}/seat/{e(x.key)}">'
+                    f'<label>Job, in your words<textarea name="job" maxlength="2000">{e(x.job)}</textarea></label>'
+                    f'<p class="row" style="font-size:.9rem">{boxes}</p>{why}<p><button>Save</button></p></form>{undo}'
+                    '</details></li>')
+    return ('<div class="card"><strong>Seats</strong><ul>' + "".join(rows) + '</ul><p class="muted" '
+            'style="font-size:.85rem;margin-bottom:0">Tell a chat its job in your words ("your job here is to '
+            'fact-check every claim"), or ask the lead to bring in another seat. A job never approves anything or '
+            'changes access.</p></div>')
 
 
 def comment_form(debate_id: str, hint: str) -> str:

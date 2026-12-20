@@ -1,6 +1,8 @@
 import { DISPLAY } from "./rules";
 import { ENDED, STATUS_WORDS, offered } from "./transitions";
 import type { DebateView, SavedContext } from "./board";
+import type { SharedFile } from "./core";
+import { sizeText, typeWord } from "./files";
 import { envChanged, envLabel, envMismatch, person, scopeLabel, scopeMeans } from "./grants";
 import { CAN, COMMENT_HINT, ROLES } from "./team";
 import type { Role } from "./team";
@@ -23,12 +25,14 @@ button{background:var(--accent);border:0;color:#fff;cursor:pointer}button.second
 textarea{width:100%;min-height:4.5rem}.row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}
 .what{display:grid;grid-template-columns:max-content 1fr;gap:.2rem 1rem;margin:.5rem 0}.what dt{color:var(--muted)}.what dd{margin:0}
 button[disabled]{opacity:.45;cursor:not-allowed}
-.turn{white-space:pre-wrap;overflow-wrap:anywhere}ul.list{list-style:none;padding:0;margin:0}ul.list li{padding:.6rem 0;border-bottom:1px solid var(--line)}`;
+.turn{white-space:pre-wrap;overflow-wrap:anywhere}
+.files{display:grid;grid-template-columns:repeat(auto-fill,minmax(11rem,1fr));gap:.75rem;margin:.5rem 0}.file{border:1px solid var(--line);border-radius:10px;padding:.5rem}
+.file img{display:block;width:100%;height:9rem;object-fit:contain;background:#fff;border-radius:6px}.drop{border:2px dashed var(--line);border-radius:10px;padding:.75rem;margin:.5rem 0}.drop.over{border-color:var(--accent)}ul.list{list-style:none;padding:0;margin:0}ul.list li{padding:.6rem 0;border-bottom:1px solid var(--line)}`;
 
 export function html(title: string, body: string, opts: { signedIn?: boolean; status?: number; headers?: Headers; owner?: boolean } = {}): Response {
   const headers = opts.headers ?? new Headers();
   headers.set("Content-Type", "text/html; charset=utf-8");
-  headers.set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'");
+  headers.set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'");
   headers.set("X-Frame-Options", "DENY");
   headers.set("Referrer-Policy", "same-origin");
   headers.set("Cache-Control", "no-store");
@@ -43,7 +47,13 @@ export function html(title: string, body: string, opts: { signedIn?: boolean; st
 }
 
 /** Shows times in the reader's own time zone, and keeps a debate page up to date. */
-export const APP_JS = `document.querySelectorAll("time[datetime]").forEach(function(t){t.textContent=new Date(t.getAttribute("datetime")).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"});});
+export const APP_JS = `var drop=document.getElementById("drop");
+if(drop){var inp=drop.querySelector("input[type=file]"),frm=drop.closest("form");var put=function(files){if(!files||!files.length)return;var dt=new DataTransfer();dt.items.add(files[0]);inp.files=dt.files;frm.submit();};
+["dragenter","dragover"].forEach(function(e){drop.addEventListener(e,function(ev){ev.preventDefault();drop.classList.add("over");});});
+["dragleave","drop"].forEach(function(e){drop.addEventListener(e,function(ev){ev.preventDefault();drop.classList.remove("over");});});
+drop.addEventListener("drop",function(ev){put(ev.dataTransfer&&ev.dataTransfer.files);});
+document.addEventListener("paste",function(ev){var t=ev.target;if(t&&(t.tagName==="TEXTAREA"||t.tagName==="INPUT"))return;var f=ev.clipboardData&&ev.clipboardData.files;if(f&&f.length){ev.preventDefault();put(f);}});}
+document.querySelectorAll("time[datetime]").forEach(function(t){t.textContent=new Date(t.getAttribute("datetime")).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"});});
 var live=document.getElementById("live");
 if(live&&live.dataset.src){setInterval(function(){if(live.contains(document.activeElement))return;fetch(live.dataset.src,{credentials:"same-origin"}).then(function(r){return r.ok?r.text():null}).then(function(t){if(t!==null&&t!==live.innerHTML){live.innerHTML=t;live.querySelectorAll("time[datetime]").forEach(function(x){x.textContent=new Date(x.getAttribute("datetime")).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"});});}}).catch(function(){});},10000);}`;
 
@@ -117,8 +127,8 @@ ${owner ? `<form method="post" action="/contexts/${c.id}/delete"><p style="margi
 <p class="muted">What your chats saved about themselves, so the other app can read it and debates can use it as background. Debates keep their own copy, so deleting here doesn't change them.</p>${list}`, { signedIn: true, owner });
 }
 
-function heading(t: { kind: string; round: number; author: "claude" | "gpt"; role: string; agree: boolean | null; sections: Record<string, string> }): string {
-  const who = DISPLAY[t.author];
+function heading(t: { kind: string; round: number; author: string; role: string; agree: boolean | null; sections: Record<string, string> }, name: (k: string) => string): string {
+  const who = name(t.author);
   switch (t.kind) {
     case "turn": return `Round ${t.round}: ${who} (${t.role})${t.agree ? " · agrees" : ""}`;
     case "conclusion": return `Conclusion, written by ${who}`;
@@ -189,11 +199,29 @@ function checkEvent(c: Check): { at: number; html: string } {
   return { at: c.createdAt, html: `<div class="card"><strong>${escape(head)}</strong>${ran} <span class="muted">· ${time(c.createdAt)} · ${escape(c.id)}</span><div class="turn muted">${escape(c.message)}</div></div>` };
 }
 
+/** A result being checked, or flagged for the user: Accept anyway, Send back, and a person seat's own check. */
+function reviewCard(v: DebateView, name: (k: string) => string, canApprove: boolean): string {
+  const d = v.debate;
+  const id = escape(d.id);
+  const flagged = d.status === "flagged";
+  const mine = v.seats.find((s) => s.kind === "person" && s.userId === v.viewerId && v.pendingChecks.includes(s.key));
+  const head = flagged ? `Waiting for you: ${escape(d.waitReason || "a checker wants you to look at the latest result")}` : `Being checked by ${escape(v.pendingChecks.map(name).join(" and ") || "the checkers")}`;
+  const buttons = canApprove ? `<form method="post" action="/d/${id}/accept-anyway"><label>Optional note<textarea name="note" maxlength="1000"></textarea></label>
+<p class="row"><button>Accept anyway</button>${flagged ? ` <button class="secondary" formaction="/d/${id}/send-back">Send back</button>` : ""}</p></form>
+<p class="muted" style="font-size:.85rem">Accept anyway gives the result to the lead now and is logged. Send back returns it to the worker with your note. Stop is below.</p>` : "";
+  const check = mine ? `<form method="post" action="/d/${id}/check"><h3 style="font-size:1rem">Your check, as ${escape(mine.label)}</h3>
+<p class="row"><label><input type="radio" name="verdict" value="pass" required> Pass</label><label><input type="radio" name="verdict" value="fix"> Fix</label><label><input type="radio" name="verdict" value="flag"> Flag for me later</label></p>
+<label>Notes<textarea name="notes" required maxlength="4000"></textarea></label><label>Changes (for fix, one per line)<textarea name="changes" maxlength="4000"></textarea></label><p><button>Post my check</button></p></form>` : "";
+  return `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">${head}</h2>${buttons}${check}</div>`;
+}
+
 /** The part of a debate page that refreshes itself. */
 export function thread(v: DebateView): string {
   const d = v.debate;
+  const byKey = new Map(v.seats.map((s) => [s.key, s.label]));
+  const name = (k: string) => byKey.get(k) || (DISPLAY as Record<string, string>)[k] || k;
   const turns = v.turns.map((t) => {
-    const head = heading(t) + (t.superseded ? " (superseded: the debate was extended after it)" : "");
+    const head = heading(t, name) + (t.superseded ? " (superseded: the debate was extended after it)" : "");
     return { at: t.finishedAt, html: `<div class="card"><h2 style="font-size:1.05rem;margin-top:0">${escape(head)} <span class="muted" style="font-weight:normal">· ${time(t.finishedAt)}</span></h2><div class="turn">${body(t.content)}</div></div>` };
   });
   const notes = v.comments.map((c) => ({
@@ -205,26 +233,27 @@ export function thread(v: DebateView): string {
   const seats = v.seats.map((s) => {
     const where = [s.project && `project ${s.project}`, s.chat && `chat "${s.chat}"`].filter(Boolean).join(", ");
     const state = s.joinedAt == null ? "not joined yet" : s.lastSeen ? `last checked ${time(s.lastSeen)}` : "joined";
-    return `<li>${escape(DISPLAY[s.app])}${where ? ` (${escape(where)})` : ""}: ${state}</li>`;
+    return `<li>${escape(s.label || name(s.key))}${where ? ` (${escape(where)})` : ""}: ${state}</li>`;
   }).join("");
   const ended = ENDED.includes(d.status);
   const reason = d.status === "failed" ? d.waitReason : ended ? "" : v.now;
   const approval = v.approval
     ? `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">${canApprove ? "Your approval is needed" : "Waiting for approval"}</h2>
-<p>Your ${escape(DISPLAY[v.approval.by])} chat wants to:</p><ul>${v.approval.asks.map((x) => `<li>${escape(x)}</li>`).join("")}</ul>
-${v.approval.leadNotes ? `<p class="muted">Your ${escape(DISPLAY[d.origin])} chat reviewed the result and accepted it: ${escape(v.approval.leadNotes)}</p>` : ""}
+<p>Your ${escape(name(v.approval.by))} chat wants to:</p><ul>${v.approval.asks.map((x) => `<li>${escape(x)}</li>`).join("")}</ul>
+${v.approval.leadNotes ? `<p class="muted">Your ${escape(name(d.origin))} chat reviewed the result and accepted it: ${escape(v.approval.leadNotes)}</p>` : ""}
 <details open><summary><strong>What it did and what it will change</strong> <span class="muted">(its full report)</span></summary><div class="turn" style="border-left:3px solid var(--line);padding-left:.75rem">${body(v.approval.result)}</div></details>
 ${canApprove ? `<form method="post" action="/d/${escape(d.id)}/approve"><label>Optional note for the chats<textarea name="note" maxlength="1000"></textarea></label>
 <p class="row"><button>Approve</button> <button class="secondary" formaction="/d/${escape(d.id)}/decline">Decline</button></p></form>
 <p class="muted">Only the Owner or this client's Approver can approve these. The chats cannot, and a comment saying "approved" doesn't count.</p>` : WAIT_FOR_APPROVER}</div>`
     : "";
+  const review = (d.status === "in_review" || d.status === "flagged") ? reviewCard(v, name, canApprove) : "";
   const word = d.mode === "tasks" && d.status === "running" ? "Working" : STATUS_WORDS[d.status];
   const back = `/d/${d.id}`;
   const requests = v.requests.map((g) => requestCard(g, back, canApprove)).join("");
   const grants = v.grants.length ? `<div class="card"><h2 style="font-size:1.05rem;margin-top:0">Approved writes in this session</h2><ul class="list">${v.grants.map((g) => grantRow(g, back, "", canApprove)).join("")}</ul></div>` : "";
-  return `${requests}${approval}${grants}<div class="card"><p style="margin-top:0"><span class="pill">${escape(word)}</span> ${escape(reason)}</p>
+  return `${requests}${review}${approval}${grants}<div class="card"><p style="margin-top:0"><span class="pill">${escape(word)}</span> ${escape(reason)}</p>
 ${v.outcome && d.status === "done" ? `<p><strong>${escape(v.outcome)}</strong></p>` : ""}
-<ul>${seats}</ul><p class="muted">${d.mode === "tasks" ? `Task session, up to ${d.settings.maxRounds} task(s)` : `Up to ${d.settings.maxRounds} round(s)`}. Started ${time(d.createdAt)} from ${escape(DISPLAY[d.origin])}.</p>
+<ul>${seats}</ul><p class="muted">${d.mode === "tasks" ? `Task session, up to ${d.settings.maxRounds} task(s)` : `Up to ${d.settings.maxRounds} round(s)`}. Started ${time(d.createdAt)} from ${escape(name(d.origin))}.</p>
 ${ended ? "" : `<p class="muted">If a chat stopped (its reply ended or you closed it), open it and say "continue the board debate ${escape(d.id)}".</p>`}</div>
 ${events || `<p class="muted">No turns yet.</p>`}`;
 }
@@ -256,6 +285,61 @@ ${waiting.map((g) => requestCard(g, "/approvals", may(g))).join("")}
 ${owner ? `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Ringkeeper Connect's check key</h2>${key}<form method="post" action="/approvals/key"><button class="secondary">Make a new key</button></form></div>` : ""}`, { signedIn: true, owner });
 }
 
+/** The session's Files panel: the latest version of each file, its older versions, and a place to drop or paste a new one. */
+export function filesPanel(id: string, files: SharedFile[], canAdd: boolean): string {
+  const byName = new Map<string, SharedFile[]>();
+  for (const f of files) {
+    const k = f.name.toLowerCase();
+    byName.set(k, [...(byName.get(k) ?? []), f]);
+  }
+  const cards = [...byName.values()].map((vs) => {
+    const f = vs[0];
+    const show = f.kind === "image" ? `<a href="/files/${f.id}"><img src="/files/${f.id}" alt="${escape(f.name)}" loading="lazy"></a>`
+      : f.kind === "link" ? `<p><a href="${escape(f.url)}" rel="noreferrer noopener" target="_blank">Open the link</a></p>` : "";
+    const older = vs.slice(1).map((o) => `<a href="/files/${o.id}">v${o.version}</a>`).join(" ");
+    return `<div class="file">${show}<strong>${escape(f.name)}</strong> <span class="pill">v${f.version}</span>
+<div class="muted" style="font-size:.85rem">${escape(typeWord(f.kind, f.mime))}${f.kind === "link" ? "" : `, ${escape(sizeText(f.size))}`} · ${escape(f.createdBy || "someone")} · ${time(f.createdAt)}${f.fromContext ? ` · from "${escape(f.fromContext)}"` : ""}</div>
+${f.note ? `<div style="font-size:.9rem">${escape(f.note)}</div>` : ""}
+<div class="row" style="font-size:.85rem">${f.kind === "link" ? "" : `<a href="/files/${f.id}?download=1">Download</a>`}${f.kind === "text" ? `<a href="/files/${f.id}">Open</a>` : ""}${older ? `<span class="muted">Older: ${older}</span>` : ""}</div></div>`;
+  }).join("");
+  const add = canAdd ? `<form method="post" action="/d/${escape(id)}/files" enctype="multipart/form-data"><div class="drop" id="drop">
+<p class="muted" style="margin:0 0 .4rem">Drop a file here, paste an image, or pick one. Images up to the board's limit (5 MB unless changed), text files up to 1 MB. Every chat in the session can read it.</p>
+<p class="row" style="margin:0"><input type="file" name="file" required><input name="name" placeholder="Name (optional)" maxlength="120"><input name="note" placeholder="Note (optional)" maxlength="500"><button>Add file</button></p></div></form>` : "";
+  return `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Files</h2>${files.length ? `<div class="files">${cards}</div>` : `<p class="muted">No files yet. A chat shares one with share_file, or add one here.</p>`}${add}</div>`;
+}
+
+const SWITCH_LABELS: [keyof Pick<DebateView["seats"][number], "givesWork" | "mustPass" | "seesEveryVersion" | "runsHeadless">, string, string][] = [
+  ["givesWork", "gives_out_work", "Gives out work"], ["mustPass", "must_pass", "Must pass results"],
+  ["seesEveryVersion", "every_version", "Must see every version"], ["runsHeadless", "runs_on_its_own", "Runs on its own"],
+];
+
+/** Each seat with its job and switches; the Owner can change them, and undo a change another seat made. */
+export function seatsPanel(v: DebateView): string {
+  const d = v.debate;
+  const owner = v.role === "Owner";
+  const ended = ENDED.includes(d.status);
+  const rows = v.seats.map((s) => {
+    const kind = s.kind === "person" ? "person on the board page" : s.kind === "headless" ? "runs on its own" : s.kind === "code" ? "Claude Code" : `${s.app === "gpt" ? "ChatGPT" : "Claude"} chat`;
+    const role = s.key === d.origin ? (d.mode === "tasks" ? "lead" : "opened it") : s.key === d.partner ? (d.mode === "tasks" ? "does the work" : "other side") : "";
+    const on = SWITCH_LABELS.filter(([k]) => s[k]).map(([, , label]) => label).join(", ");
+    const view = `<strong>${escape(s.label)}</strong> <span class="muted">(${escape(kind)}${role ? `, ${role}` : ""})</span>
+<div>${s.job ? `Job: “${escape(s.job)}”` : `<span class="muted">No job set.</span>`}${s.jobBy ? ` <span class="muted">· set by ${escape(s.jobBy)}${s.jobAt ? `, ${time(s.jobAt)}` : ""}</span>` : ""}</div>
+${on ? `<div class="muted" style="font-size:.9rem">${escape(on)}</div>` : ""}`;
+    if (!owner || ended) return `<li>${view}</li>`;
+    const boxes = SWITCH_LABELS.map(([k, name, label]) => {
+      const off = name === "runs_on_its_own" && !v.headless;
+      return `<label style="margin-right:.75rem"><input type="checkbox" name="${name}" value="1"${s[k] ? " checked" : ""}${off ? ` disabled title="Runs on its own needs the Docker board"` : ""}> ${label}</label>`;
+    }).join("");
+    const undo = s.jobUndo != null ? `<form method="post" action="/d/${escape(d.id)}/seat/${escape(s.key)}/undo" style="margin:.25rem 0"><button class="secondary">Undo the last change</button></form>` : "";
+    return `<li>${view}<details><summary>Change</summary><form method="post" action="/d/${escape(d.id)}/seat/${escape(s.key)}">
+<label>Job, in your words<textarea name="job" maxlength="2000">${escape(s.job)}</textarea></label><p class="row" style="font-size:.9rem">${boxes}</p>
+${v.headless ? "" : `<p class="muted" style="font-size:.85rem">Runs on its own needs the Docker board, which runs Claude and ChatGPT in the background. This board only works while your chats are open.</p>`}
+<p><button>Save</button></p></form>${undo}</details></li>`;
+  }).join("");
+  return `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Seats</h2><ul class="list">${rows}</ul>
+<p class="muted" style="font-size:.85rem;margin-bottom:0">Tell a chat its job in your words ("your job here is to fact-check every claim"), or ask the lead to bring in another seat. A job never approves anything or changes access.</p></div>`;
+}
+
 export function debatePage(v: DebateView, error = ""): Response {
   const d = v.debate;
   const b = d.brief;
@@ -274,10 +358,13 @@ ${CAN.control.includes(v.role) ? buttons(d) : ""}</div>`;
 ${error ? `<p class="error">${escape(error)}</p>` : ""}
 <div id="live" data-src="/d/${escape(d.id)}/live">${thread(v)}</div>
 ${controls}
+${seatsPanel(v)}
+${filesPanel(d.id, v.files ?? [], CAN.comment.includes(v.role))}
 <div class="card"><details><summary>Brief</summary><h3 style="font-size:1rem">Summary</h3><div class="turn">${escape(b.summary)}</div>
 <h3 style="font-size:1rem">Goal</h3><div class="turn">${escape(b.goal)}</div><h3 style="font-size:1rem">Decisions so far</h3>${list(b.decisions_so_far)}
 <h3 style="font-size:1rem">Open questions</h3>${list(b.open_questions)}<h3 style="font-size:1rem">Constraints</h3>${list(b.constraints)}
-${d.focus ? `<h3 style="font-size:1rem">Focus</h3><div class="turn">${escape(d.focus)}</div>` : ""}</details>${docs}</div>`, { signedIn: true, owner: v.role === "Owner" });
+${d.focus ? `<h3 style="font-size:1rem">Focus</h3><div class="turn">${escape(d.focus)}</div>` : ""}</details>${docs}</div>
+${ended && v.role === "Owner" ? `<form method="post" action="/d/${escape(d.id)}/delete"><p><button class="secondary">Delete this session</button> <span class="muted">Deletes its turns, comments, documents and files. Approvals stay on record.</span></p></form>` : ""}`, { signedIn: true, owner: v.role === "Owner" });
 }
 
 const ROLE_HELP: Record<string, string> = {

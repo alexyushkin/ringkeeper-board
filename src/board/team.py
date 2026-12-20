@@ -423,7 +423,7 @@ def add_comment(store: Store, a: Access, debate_id: str, text: str) -> Comment:
 
 
 def side_word(side: str) -> str:
-    return {"claude": "Claude", "gpt": "GPT", "both": "both"}[side]
+    return {"claude": "Claude", "gpt": "GPT", "both": "both"}.get(side, side)
 
 
 def comment_label(c: Comment) -> str:
@@ -434,16 +434,18 @@ def comment_label(c: Comment) -> str:
     if c.author_id is None:
         return f"[{c.ref}] Note from the board ({when})"
     to = "to both" if c.addressed_to == "both" else f"to {side_word(c.addressed_to)}"
-    return f"[{c.ref}] {c.author or 'Someone'} ({c.author_role or 'Owner'}, {when}, {to})"
+    via = f", via {c.via}" if c.via else ""
+    return f"[{c.ref}] {c.author or 'Someone'} ({c.author_role or 'Owner'}{via}, {when}, {to})"
 
 
-def comment_status(c: Comment, turns_by_id: dict[int, object]) -> str:
+def comment_status(c: Comment, turns_by_id: dict[int, object], name=None) -> str:
     """"waiting", "read by Claude", "answered by GPT": what happened to a comment, for the page."""
-    from board.models import DISPLAY
+    from board.models import key_name
 
+    name = name or key_name
     if c.answered_turn is not None and c.answered_turn in turns_by_id:
-        return f"answered by {DISPLAY[turns_by_id[c.answered_turn].author]}"
-    readers = [DISPLAY[s] for s in ("claude", "gpt") if c.read_by.get(s) is not None]
+        return f"answered by {name(turns_by_id[c.answered_turn].author)}"
+    readers = [name(k) for k, v in c.read_by.items() if v is not None]
     if readers:
         return "read by " + " and ".join(readers)
     return "waiting"

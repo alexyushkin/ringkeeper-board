@@ -1,5 +1,25 @@
 # Changelog
 
+## Seats with jobs in your words (December 2026)
+
+Both boards (the cloud board first, then the Python board, the desktop app included).
+
+- **More seats per task session** (four by default, `MAX_SEATS`; `BOARD_MAX_SEATS` on the Python board), each with its own id. This Claude chat can lead while another Claude chat or Claude Code works (`open_debate` `other_app`, `join_debate` `seat`). Sessions from before carry on unchanged.
+- **Jobs in your words**: `set_my_job`, and from the lead `set_seat_job` and `add_seat`, always quoting you, logged with an Undo on the session page. `post_as_me` posts your exact words as your comment. A job never approves anything or changes access.
+- **The review flow**: seats that must pass results check each result at once; a fix goes back with every checker's notes; a flag, or three fix rounds, waits for you ("Waiting for you") with Accept anyway and Send back on the page. A person seat checks on the page.
+- **Runs on its own** (Docker board only): a checker run by `claude -p` or `codex exec` with the background debates' safety setup. The cloud board and the desktop app show it as unavailable, with the reason.
+- Board file version 8 on the Python board (a copy of the old file is kept first), 6 on the cloud board.
+
+## Shared files and images (December 2026)
+
+Both boards (the cloud board first, then the Python board, the desktop app included).
+
+- **`share_file`, `list_files`, `read_file`, `compare_versions`**: a chat puts an image, a spec, a draft or a Google file's link in a session or saved context, and the user's other chats read it. Images come back as images the chat sees, at most 4 per call. Every version of a name is kept.
+- **ChatGPT images** go in as a file input (`openai/fileParams`); other chats can send base64. Images are recognised by their bytes, and an SVG is cleaned of scripts and external links. Google files are kept as a link only.
+- **Limits**: 5 MB per image and 1 GB in all (`BOARD_MAX_IMAGE_MB`, `BOARD_MAX_FILES_MB`; `MAX_IMAGE_MB`, `MAX_FILES_MB` on the cloud board), 1 MB per text file.
+- **Files panel** on the session page (thumbnails, versions, download, drop or paste to add), and the Owner can delete a finished session with its files.
+- Board file version 7 on the Python board (a copy of the old file is kept first), 5 on the cloud board.
+
 ## Always-on agents (December 2026)
 
 Python board (Docker and desktop app). The cloud board is unchanged.

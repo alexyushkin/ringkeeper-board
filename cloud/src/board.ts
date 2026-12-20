@@ -1,6 +1,10 @@
 import { DurableObject } from "cloudflare:workers";
+import { createMcpHandler } from "agents/mcp/server";
 import { BoardCore } from "./core";
-import type { ContextArgs, Message, OpenArgs, OutboxItem, Value } from "./core";
+import type { ContextArgs, FileLimits, Message, OpenArgs, OutboxItem, ShareArgs, Switches, Value } from "./core";
+import { DEFAULT_IMAGE_MB, DEFAULT_TOTAL_MB, MB } from "./files";
+import { createServer } from "./tools";
+import { requestInfo } from "./request";
 import { asResult, asResultAsync } from "./result";
 export type { PageResult } from "./result";
 import type { CheckRequest } from "./grants";
@@ -10,6 +14,10 @@ export { DEFAULT_ROUNDS, ROUNDS_CAP } from "./core";
 export type { CheckAnswer, DebateView, SavedContext } from "./core";
 
 const NTFY = "https://ntfy.sh";
+/** The chat tools take at most 4 MB per call (the MCP library's limit for today's apps). A bigger call gets a plain answer. */
+const MCP_BODY_LIMIT = 4 * 1024 * 1024;
+const TOO_BIG = "That call is more than 4 MB, so the board couldn't take it. An image sent as data_base64 can be up to about 3 MB. " +
+  "For a bigger one: in ChatGPT pass the image itself as file, or ask the user to drop it into the Files panel on the session page (up to the board's image limit).";
 const CHECK_EVERY = 60_000;
 
 /** Pushes a message to the board's private ntfy topic. Returns false when it didn't go through. */
@@ -59,8 +67,38 @@ export class Board extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    const sql = (q: string, ...args: Value[]) => ctx.storage.sql.exec(q, ...(args as SqlStorageValue[])).toArray() as Record<string, Value>[];
+    // Bytes go to SQLite as an ArrayBuffer of their own length.
+    const sql = (q: string, ...args: Value[]) => ctx.storage.sql.exec(q, ...(args.map((a) => (a instanceof Uint8Array ? a.slice().buffer : a)) as SqlStorageValue[])).toArray() as Record<string, Value>[];
     this.core = new BoardCore(sql, Date.now, (fn) => ctx.storage.transactionSync(fn));
+    const most = Number((env as unknown as Record<string, string | undefined>).MAX_SEATS);
+    if (most >= 2) this.core.maxSeats = Math.min(most, 12);
+  }
+
+  private mcp?: { origin: string; handle: (request: Request, env: Env, ctx: ExecutionContext) => Promise<Response> };
+
+  /** The chat tools, run here rather than in the Worker: showing images takes more computing time than the free plan
+   * gives a Worker request (10 ms), and a Durable Object request may use much more. The Worker has already checked the
+   * app's sign-in and passes what it said about itself in x-board-props; only the Worker can reach this. */
+  async fetch(request: Request): Promise<Response> {
+    let props: Record<string, unknown> = {};
+    try { props = JSON.parse(request.headers.get("x-board-props") || "{}"); } catch { /* none */ }
+    const origin = request.headers.get("x-board-origin") || new URL(request.url).origin;
+    if (!this.mcp || this.mcp.origin !== origin) this.mcp = { origin, handle: createMcpHandler(() => createServer(origin, () => this)) };
+    const ctx = { waitUntil: (p: Promise<unknown>) => this.ctx.waitUntil(p), passThroughOnException() {}, props } as unknown as ExecutionContext;
+    const session = (request.headers.get("x-openai-session") ?? "").slice(0, 200);
+    if (request.method === "POST" && Number(request.headers.get("content-length") ?? 0) > MCP_BODY_LIMIT) {
+      let id: unknown = null;
+      try { id = ((await request.json()) as { id?: unknown }).id ?? null; } catch { /* not JSON */ }
+      return Response.json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: TOO_BIG }], isError: true } });
+    }
+    return requestInfo.run({ openaiSession: session }, () => this.mcp!.handle(request, this.env, ctx));
+  }
+
+  /** The file size limits: MAX_IMAGE_MB per image (default 5) and MAX_FILES_MB for all files together (default 1024). */
+  limits(): FileLimits {
+    const e = this.env as unknown as Record<string, string | undefined>;
+    const n = (v: string | undefined, d: number) => (Number(v) > 0 ? Number(v) : d);
+    return { imageBytes: n(e.MAX_IMAGE_MB, DEFAULT_IMAGE_MB) * MB, totalBytes: n(e.MAX_FILES_MB, DEFAULT_TOTAL_MB) * MB };
   }
 
   /** Sends what's waiting in the outbox (a failed one stays and is tried again later), and keeps the timer
@@ -124,7 +162,7 @@ export class Board extends DurableObject<Env> {
 
   // --- chat tools ---
   openDebate(caller: App, a: OpenArgs, base: string) { return this.run(base, () => this.core.openDebate(caller, a)); }
-  join(caller: App, id: string, project: string, chat: string, session: string, base: string) { return this.run(base, () => this.core.join(caller, id, project, chat, session)); }
+  join(caller: App, id: string, project: string, chat: string, session: string, base: string, seat = "") { return this.run(base, () => this.core.join(caller, id, project, chat, session, seat)); }
   waitForTurn(caller: App, id: string, handle: string, session: string, base: string) { return this.run(base, () => this.core.waitForTurn(caller, id, undefined, handle, session)); }
   postTurn(caller: App, id: string, content: string, handle: string, session: string, base: string) { return this.run(base, () => this.core.postTurn(caller, id, content, handle, session)); }
   getStatus(id: string, base: string) { return this.run(base, () => this.core.getStatus(id)); }
@@ -135,6 +173,20 @@ export class Board extends DurableObject<Env> {
   saveContext(app: App | null, a: ContextArgs, base: string) { return this.run(base, () => this.core.saveContext(app, a)); }
   listContexts(search: string, app: App | undefined, base: string) { return this.run(base, () => this.core.listContexts(search, app)); }
   readContext(name: string, app: App | undefined, base: string) { return this.run(base, () => this.core.readContext(name, app)); }
+  setMyJob(app: App, id: string, handle: string, job: string, base: string) { return this.run(base, () => this.core.setMyJob(app, id, handle, job)); }
+  setSeatJob(app: App, id: string, handle: string, seat: string, job: string | undefined, sw: Switches, words: string, base: string) {
+    return this.run(base, () => this.core.setSeatJob(app, id, handle, seat, job, sw, words));
+  }
+  addSeat(app: App, id: string, handle: string, a: Parameters<BoardCore["addSeat"]>[3], base: string) { return this.run(base, () => this.core.addSeat(app, id, handle, a)); }
+  postAsMe(app: App, id: string, handle: string, words: string, to: string, base: string) { return this.run(base, () => this.core.postAsMe(app, id, handle, words, to)); }
+  shareFile(app: App | null, a: ShareArgs, base: string) { return this.run(base, () => this.core.shareFile(app, a, this.limits())); }
+  listFiles(debateId: string | undefined, context: string | undefined, base: string) { return this.run(base, () => this.core.listFiles(debateId, context)); }
+  readFile(debateId: string | undefined, context: string | undefined, name: string, version: number, offset: number, part: number, base: string) {
+    return this.run(base, () => this.core.readFile(debateId, context, name, version, offset, part));
+  }
+  compareVersions(debateId: string | undefined, context: string | undefined, name: string, from: number, to: number, base: string) {
+    return this.run(base, () => this.core.compareVersions(debateId, context, name, from, to));
+  }
 
   // --- board page, as a person (the Owner is user 1) ---
   listView(userId: number) { return this.core.listView(userId); }
@@ -147,6 +199,25 @@ export class Board extends DurableObject<Env> {
   decideWriteAs(userId: number, id: number, approve: boolean, scope: string, note: string, base: string) { return this.run(base, () => asResult(() => this.core.pageDecideWrite(userId, id, approve, scope, note))); }
   revokeAs(userId: number, id: number, base: string) { return this.run(base, () => asResult(() => this.core.pageRevoke(userId, id))); }
   deleteContextAs(userId: number, id: number) { return asResult(() => this.core.pageDeleteContext(userId, id)); }
+  fileForPage(userId: number, fileId: number) { return asResult(() => this.core.fileForPage(userId, fileId)); }
+  /** A file dropped on the session page: the form is read here, not in the Worker (a few MB of form takes more than its 10 ms). */
+  async shareFileFromForm(userId: number, id: string, request: Request, base: string) {
+    let form: FormData;
+    try { form = await request.formData(); } catch { return { ok: false as const, kind: "invalid" as const, message: "Pick a file to add." }; }
+    const file = form.get("file");
+    if (!file || typeof file === "string") return { ok: false as const, kind: "invalid" as const, message: "Pick a file to add." };
+    const name = String(form.get("name") ?? "").trim() || (file as File).name || "file";
+    return this.shareFileAs(userId, id, name, new Uint8Array(await (file as File).arrayBuffer()), String(form.get("note") ?? ""), base);
+  }
+  shareFileAs(userId: number, id: string, name: string, bytes: Uint8Array, note: string, base: string) {
+    return this.run(base, () => asResult(() => this.core.pageShareFile(userId, id, name, bytes, note, this.limits())));
+  }
+  deleteDebateAs(userId: number, id: string) { return asResult(() => this.core.pageDeleteDebate(userId, id)); }
+  setSeatAs(userId: number, id: string, key: string, job: string, sw: Switches, base: string) { return this.run(base, () => asResult(() => this.core.pageSetSeat(userId, id, key, job, sw))); }
+  undoJobAs(userId: number, id: string, key: string, base: string) { return this.run(base, () => asResult(() => this.core.pageUndoJob(userId, id, key))); }
+  acceptAnywayAs(userId: number, id: string, note: string, base: string) { return this.run(base, () => asResult(() => this.core.pageAcceptAnyway(userId, id, note))); }
+  sendBackAs(userId: number, id: string, note: string, base: string) { return this.run(base, () => asResult(() => this.core.pageSendBack(userId, id, note))); }
+  checkAs(userId: number, id: string, verdict: string, notes: string, changes: string, base: string) { return this.run(base, () => asResult(() => this.core.pageCheckAs(userId, id, verdict, notes, changes))); }
   grantsViewAs(userId: number) { return this.core.grantsView(userId); }
 
   // --- team rooms ---
