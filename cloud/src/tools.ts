@@ -83,6 +83,7 @@ const DOCUMENTS = (description: string) => ({
 type OpenIn = {
   title: string; brief: Record<string, unknown>; mode?: "live" | "tasks"; documents?: { name: string; content: string }[]; focus?: string;
   max_rounds?: number; other_chat?: string; other_chat_link?: string; saved_contexts?: string[]; project?: string; chat?: string; client?: string;
+  other_app?: "claude" | "chatgpt"; other_label?: string;
 };
 const OPEN = obj<OpenIn>({
   title: str("A short title for the debate.", { minLength: 1, maxLength: 200 }),
@@ -106,9 +107,12 @@ const OPEN = obj<OpenIn>({
   chat: str("This chat's title, if it has one."),
   saved_contexts: { type: "array", items: { type: "string" }, maxItems: CONTEXTS_PER_DEBATE, description: `Optional: names of saved contexts (from list_contexts) both sides read as background. At most ${CONTEXTS_PER_DEBATE}.` },
   client: str("Optional: the client this session is for, by name. That client's team on the board page can then follow it.", { maxLength: 120 }),
+  other_app: { type: "string", enum: ["claude", "chatgpt"], description: "Optional: the app of the other chat (default: the other app). Use claude when the user wants another Claude chat or Claude Code to do the work or take the other side." },
+  other_label: str("Optional: a short name for the other seat, e.g. \"Claude Code\" or \"Reviewer\".", { maxLength: 60 }),
 }, ["title", "brief"]);
-const JOIN = obj<{ debate_id?: string; project?: string; chat?: string }>({
+const JOIN = obj<{ debate_id?: string; project?: string; chat?: string; seat?: string }>({
   debate_id: str("The debate id the user gave. Leave empty to join the debate waiting for this app."),
+  seat: str("Optional: which seat to take, by its name, when the user named one (e.g. \"Fact-checker\")."),
   project: str("This chat's project, if any."),
   chat: str("This chat's title, if it has one."),
 });
@@ -235,12 +239,13 @@ export function createServer(base: string, board: () => Board) {
       title: a.title, brief: a.brief ?? {}, mode: a.mode, documents: a.documents, focus: a.focus, maxRounds: a.max_rounds,
       otherChat: a.other_chat, otherChatLink: a.other_chat_link, savedContexts: a.saved_contexts,
       project: a.project, chat: a.chat, session: openaiSession(), client: a.client,
+      otherApp: a.other_app === "claude" ? "claude" : a.other_app === "chatgpt" ? "gpt" : undefined, otherLabel: a.other_label,
     }, base)));
 
   server.registerTool("join_debate", {
     description: 'Join a debate or task session as this app\'s side, when the user says "join the board debate". This chat then works from its own context: call wait_for_turn next and keep the loop going. Keep the handle it gives and pass it on every call.',
     inputSchema: JOIN, annotations: WRITE,
-  }, async (a: { debate_id?: string; project?: string; chat?: string }) => run(() => board().join(caller(), a.debate_id ?? "", a.project ?? "", a.chat ?? "", openaiSession(), base)));
+  }, async (a: { debate_id?: string; project?: string; chat?: string; seat?: string }) => run(() => board().join(caller(), a.debate_id ?? "", a.project ?? "", a.chat ?? "", openaiSession(), base, a.seat ?? "")));
 
   server.registerTool("wait_for_turn", {
     description: "In a debate or task session this chat has joined: waits up to about 50 seconds. When it is this chat's turn it returns the other side's new post and what to write; otherwise it says to call again. Keep calling it without asking the user until the board says it is over.",

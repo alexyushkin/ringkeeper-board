@@ -127,8 +127,8 @@ ${owner ? `<form method="post" action="/contexts/${c.id}/delete"><p style="margi
 <p class="muted">What your chats saved about themselves, so the other app can read it and debates can use it as background. Debates keep their own copy, so deleting here doesn't change them.</p>${list}`, { signedIn: true, owner });
 }
 
-function heading(t: { kind: string; round: number; author: "claude" | "gpt"; role: string; agree: boolean | null; sections: Record<string, string> }): string {
-  const who = DISPLAY[t.author];
+function heading(t: { kind: string; round: number; author: string; role: string; agree: boolean | null; sections: Record<string, string> }, name: (k: string) => string): string {
+  const who = name(t.author);
   switch (t.kind) {
     case "turn": return `Round ${t.round}: ${who} (${t.role})${t.agree ? " · agrees" : ""}`;
     case "conclusion": return `Conclusion, written by ${who}`;
@@ -202,8 +202,10 @@ function checkEvent(c: Check): { at: number; html: string } {
 /** The part of a debate page that refreshes itself. */
 export function thread(v: DebateView): string {
   const d = v.debate;
+  const byKey = new Map(v.seats.map((s) => [s.key, s.label]));
+  const name = (k: string) => byKey.get(k) || (DISPLAY as Record<string, string>)[k] || k;
   const turns = v.turns.map((t) => {
-    const head = heading(t) + (t.superseded ? " (superseded: the debate was extended after it)" : "");
+    const head = heading(t, name) + (t.superseded ? " (superseded: the debate was extended after it)" : "");
     return { at: t.finishedAt, html: `<div class="card"><h2 style="font-size:1.05rem;margin-top:0">${escape(head)} <span class="muted" style="font-weight:normal">· ${time(t.finishedAt)}</span></h2><div class="turn">${body(t.content)}</div></div>` };
   });
   const notes = v.comments.map((c) => ({
@@ -215,14 +217,14 @@ export function thread(v: DebateView): string {
   const seats = v.seats.map((s) => {
     const where = [s.project && `project ${s.project}`, s.chat && `chat "${s.chat}"`].filter(Boolean).join(", ");
     const state = s.joinedAt == null ? "not joined yet" : s.lastSeen ? `last checked ${time(s.lastSeen)}` : "joined";
-    return `<li>${escape(DISPLAY[s.app])}${where ? ` (${escape(where)})` : ""}: ${state}</li>`;
+    return `<li>${escape(s.label || name(s.key))}${where ? ` (${escape(where)})` : ""}: ${state}</li>`;
   }).join("");
   const ended = ENDED.includes(d.status);
   const reason = d.status === "failed" ? d.waitReason : ended ? "" : v.now;
   const approval = v.approval
     ? `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">${canApprove ? "Your approval is needed" : "Waiting for approval"}</h2>
-<p>Your ${escape(DISPLAY[v.approval.by])} chat wants to:</p><ul>${v.approval.asks.map((x) => `<li>${escape(x)}</li>`).join("")}</ul>
-${v.approval.leadNotes ? `<p class="muted">Your ${escape(DISPLAY[d.origin])} chat reviewed the result and accepted it: ${escape(v.approval.leadNotes)}</p>` : ""}
+<p>Your ${escape(name(v.approval.by))} chat wants to:</p><ul>${v.approval.asks.map((x) => `<li>${escape(x)}</li>`).join("")}</ul>
+${v.approval.leadNotes ? `<p class="muted">Your ${escape(name(d.origin))} chat reviewed the result and accepted it: ${escape(v.approval.leadNotes)}</p>` : ""}
 <details open><summary><strong>What it did and what it will change</strong> <span class="muted">(its full report)</span></summary><div class="turn" style="border-left:3px solid var(--line);padding-left:.75rem">${body(v.approval.result)}</div></details>
 ${canApprove ? `<form method="post" action="/d/${escape(d.id)}/approve"><label>Optional note for the chats<textarea name="note" maxlength="1000"></textarea></label>
 <p class="row"><button>Approve</button> <button class="secondary" formaction="/d/${escape(d.id)}/decline">Decline</button></p></form>
@@ -234,7 +236,7 @@ ${canApprove ? `<form method="post" action="/d/${escape(d.id)}/approve"><label>O
   const grants = v.grants.length ? `<div class="card"><h2 style="font-size:1.05rem;margin-top:0">Approved writes in this session</h2><ul class="list">${v.grants.map((g) => grantRow(g, back, "", canApprove)).join("")}</ul></div>` : "";
   return `${requests}${approval}${grants}<div class="card"><p style="margin-top:0"><span class="pill">${escape(word)}</span> ${escape(reason)}</p>
 ${v.outcome && d.status === "done" ? `<p><strong>${escape(v.outcome)}</strong></p>` : ""}
-<ul>${seats}</ul><p class="muted">${d.mode === "tasks" ? `Task session, up to ${d.settings.maxRounds} task(s)` : `Up to ${d.settings.maxRounds} round(s)`}. Started ${time(d.createdAt)} from ${escape(DISPLAY[d.origin])}.</p>
+<ul>${seats}</ul><p class="muted">${d.mode === "tasks" ? `Task session, up to ${d.settings.maxRounds} task(s)` : `Up to ${d.settings.maxRounds} round(s)`}. Started ${time(d.createdAt)} from ${escape(name(d.origin))}.</p>
 ${ended ? "" : `<p class="muted">If a chat stopped (its reply ended or you closed it), open it and say "continue the board debate ${escape(d.id)}".</p>`}</div>
 ${events || `<p class="muted">No turns yet.</p>`}`;
 }

@@ -151,7 +151,7 @@ export class Board extends DurableObject<Env> {
 
   // --- chat tools ---
   openDebate(caller: App, a: OpenArgs, base: string) { return this.run(base, () => this.core.openDebate(caller, a)); }
-  join(caller: App, id: string, project: string, chat: string, session: string, base: string) { return this.run(base, () => this.core.join(caller, id, project, chat, session)); }
+  join(caller: App, id: string, project: string, chat: string, session: string, base: string, seat = "") { return this.run(base, () => this.core.join(caller, id, project, chat, session, seat)); }
   waitForTurn(caller: App, id: string, handle: string, session: string, base: string) { return this.run(base, () => this.core.waitForTurn(caller, id, undefined, handle, session)); }
   postTurn(caller: App, id: string, content: string, handle: string, session: string, base: string) { return this.run(base, () => this.core.postTurn(caller, id, content, handle, session)); }
   getStatus(id: string, base: string) { return this.run(base, () => this.core.getStatus(id)); }
