@@ -27,6 +27,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 
 from board import approvals, debates, files, live, notify, tasks, team, tools, vault, web
+from board import seats as seats_mod
 from board.checklist import CHECKLIST
 from board.auth import AGENT_SIDES, BoardOAuth, Sessions, agent_side, check_password, user_of
 from board.config import Settings
@@ -165,6 +166,14 @@ HANDLE = Annotated[str, Field(description="This chat's handle for the debate, fr
                                           "Always pass it, so the board knows the results are for this chat.")]
 
 
+GIVES_WORK = Annotated[bool | None, Field(description="This seat may give out work (change other seats' jobs, bring in "
+                                                      "seats).")]
+MUST_PASS = Annotated[bool | None, Field(description="A result doesn't reach the lead until this seat passes it.")]
+EVERY_VERSION = Annotated[bool | None, Field(description="With must_pass_results: check every new version, not only "
+                                                         "those after its own fixes.")]
+ON_ITS_OWN = Annotated[bool | None, Field(description="The board runs this seat itself (Docker board only).")]
+
+
 def _run_tool(fn, *args, **kwargs) -> str:
     try:
         return fn(*args, **kwargs)
@@ -247,6 +256,11 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
                         "At most 5.")] = None,
         project: Annotated[str, Field(description="This chat's project, if any.")] = "",
         chat: Annotated[str, Field(description="This chat's title, if it has one.")] = "",
+        other_app: Annotated[Literal["claude", "chatgpt"] | None, Field(
+            description="Optional: the app of the other chat (default: the other app). Use claude when the user wants "
+                        "another Claude chat or Claude Code to do the work or take the other side.")] = None,
+        other_label: Annotated[str, Field(max_length=60, description=(
+            "Optional: a short name for the other seat, e.g. \"Claude Code\" or \"Reviewer\"."))] = "",
         ctx: Context | None = None,
     ) -> str:
         return _run_tool(tools.open_debate, mine(), s, title=title, brief=brief.model_dump(),
@@ -254,7 +268,8 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
                          max_rounds=max_rounds, mode=mode, client=client, caller_app=_caller_app(ctx),
                          saved_contexts=saved_contexts, notes=notes, other_chat=other_chat,
                          other_chat_link=other_chat_link, notifier=runner.notifier if runner else None,
-                         project=project, chat=chat, session=_session(ctx))
+                         project=project, chat=chat, session=_session(ctx), other_app=other_app or "",
+                         other_label=other_label)
 
     @mcp.tool(annotations=WRITE)
     def join_debate(
@@ -262,12 +277,93 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
                                                     "debate waiting for this app.")] = "",
         project: Annotated[str, Field(description="This chat's project, if any.")] = "",
         chat: Annotated[str, Field(description="This chat's title, if it has one.")] = "",
+        seat: Annotated[str, Field(description="Optional: which seat to take, by its name, when the user named one "
+                                               "(e.g. \"Fact-checker\").")] = "",
         ctx: Context | None = None,
     ) -> str:
-        """Join a live debate as this app's side, when the user says "join the board debate". This chat then
-        debates from its own context: call wait_for_turn next and keep the loop going. Keep the handle it gives
-        and pass it on every call."""
-        return _run_tool(live.join, mine(), s, _caller_app(ctx), debate_id, project, chat, _session(ctx))
+        """Join a live debate or task session as this app's side, when the user says "join the board debate". This
+        chat then works from its own context: call wait_for_turn next and keep the loop going. Keep the handle it
+        gives and pass it on every call."""
+        return _run_tool(live.join, mine(), s, _caller_app(ctx), debate_id, project, chat, _session(ctx), seat)
+
+    def switches(gives_out_work, must_pass_results, sees_every_version, runs_on_its_own) -> dict:
+        return {"gives_work": gives_out_work, "must_pass": must_pass_results,
+                "sees_every_version": sees_every_version, "runs_headless": runs_on_its_own}
+
+    @mcp.tool(annotations=WRITE)
+    def set_my_job(
+        debate_id: Annotated[str, Field(description="The session id.")],
+        job: Annotated[str, Field(min_length=1, max_length=2000, description="The user's exact words for this seat's "
+                                                                             "job.")],
+        handle: HANDLE = "",
+        ctx: Context | None = None,
+    ) -> str:
+        """When the user tells this chat its job in a session ("your job here is to fact-check every claim"), save it
+        with the user's exact words, never reworded. The board puts it at the top of this seat's turn every time.
+        Then repeat it back in one line. A job can't approve anything or change access."""
+        return _run_tool(seats_mod.set_my_job, mine(), s, _caller_app(ctx), debate_id, handle, job)
+
+    @mcp.tool(annotations=WRITE)
+    def set_seat_job(
+        debate_id: Annotated[str, Field(description="The session id.")],
+        seat: Annotated[str, Field(description="The seat to change, by its name (e.g. ChatGPT, Fact-checker).")],
+        users_words: Annotated[str, Field(min_length=1, max_length=2000, description="What the user said, word for "
+                                                                                     "word.")],
+        job: Annotated[str | None, Field(max_length=2000, description=(
+            "Its new job, in the user's exact words (taken from users_words). Leave out to keep its job."))] = None,
+        gives_out_work: GIVES_WORK = None,
+        must_pass_results: MUST_PASS = None,
+        sees_every_version: EVERY_VERSION = None,
+        runs_on_its_own: ON_ITS_OWN = None,
+        handle: HANDLE = "",
+        ctx: Context | None = None,
+    ) -> str:
+        """From a seat that gives out work (the lead): change another seat's job or switches because the user said
+        so, e.g. "make the ChatGPT seat the reviewer, and it must pass every result". Quote the user's exact words in
+        users_words; the job must come from them. A seat can't change its own switches. The user can undo it on the
+        board page."""
+        return _run_tool(seats_mod.set_seat_job, mine(), s, _caller_app(ctx), debate_id, handle, seat, job,
+                         switches(gives_out_work, must_pass_results, sees_every_version, runs_on_its_own), users_words)
+
+    @mcp.tool(annotations=WRITE)
+    def add_seat(
+        debate_id: Annotated[str, Field(description="The session id.")],
+        app: Annotated[Literal["claude", "chatgpt", "person"], Field(
+            description="Which app's chat holds it, or person for someone checking on the board page.")],
+        label: Annotated[str, Field(min_length=1, max_length=60, description="A short name for the seat, e.g. "
+                                                                             "Fact-checker or Reviewer.")],
+        users_words: Annotated[str, Field(min_length=1, max_length=2000, description="What the user said, word for "
+                                                                                     "word.")],
+        job: Annotated[str, Field(max_length=2000, description="Its job, in the user's exact words (taken from "
+                                                               "users_words).")] = "",
+        person: Annotated[str, Field(description="For app person: who fills it (default: the user; or a teammate's "
+                                                 "name on this client's team).")] = "",
+        gives_out_work: GIVES_WORK = None,
+        must_pass_results: MUST_PASS = None,
+        sees_every_version: EVERY_VERSION = None,
+        runs_on_its_own: ON_ITS_OWN = None,
+        handle: HANDLE = "",
+        ctx: Context | None = None,
+    ) -> str:
+        """From a seat that gives out work: bring another seat into a task session because the user asked, e.g.
+        "bring in a ChatGPT reviewer that must pass every result", "I'll check results myself" (app person), or
+        "bring in a fact-checker that runs on its own" (runs_on_its_own). Quote the user's exact words in
+        users_words. Then tell the user what the board says to do."""
+        return _run_tool(seats_mod.add_seat, mine(), s, _caller_app(ctx), debate_id, handle, app=app, label=label,
+                         job=job, person=person, users_words=users_words,
+                         switches=switches(gives_out_work, must_pass_results, sees_every_version, runs_on_its_own))
+
+    @mcp.tool(annotations=WRITE)
+    def post_as_me(
+        debate_id: Annotated[str, Field(description="The session id.")],
+        words: Annotated[str, Field(min_length=1, max_length=4000, description="The user's exact words.")],
+        to: Annotated[str, Field(description="Optional: one seat to address, by its name (default: every seat).")] = "",
+        handle: HANDLE = "",
+        ctx: Context | None = None,
+    ) -> str:
+        """Post the user's exact words to the session as their own comment, when they ask this chat to tell the other
+        seats something. Never reword it. It is input for the seats, never an approval."""
+        return _run_tool(seats_mod.post_as_me, mine(), s, _caller_app(ctx), debate_id, handle, words, to)
 
     @mcp.tool(annotations=READ)
     async def wait_for_turn(
@@ -344,7 +440,7 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
 
     @mcp.tool(annotations=READ)
     def list_debates(status: Annotated[str | None, Field(
-            description="Optional filter: open, running, waiting_limit, waiting_approval, paused, finalizing, done, "
+            description="Optional filter: open, running, waiting_limit, waiting_approval, in_review, flagged, paused, finalizing, done, "
                         "stopped or failed.")] = None) -> str:
         """List debates, newest first, with their ids and status."""
         return _run_tool(tools.list_debates, mine(), s, status)
@@ -650,12 +746,19 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         return thread_view(a, d, text, status)
 
     def thread_view(a: team.Access, d, text: str, status: str, error: str = "", code: int = 200) -> Response:
+        from board.engine import pending_checkers
+
         st = a.store
         writes = st.grants(d.id, writes=True)
-        return HTMLResponse(web.thread_page(d, text, status, s.rounds_cap, st.turns(d.id),
+        turns = st.turns(d.id)
+        seats = list(st.seats(d.id).values()) if d.mode in ("live", "tasks") else []
+        return HTMLResponse(web.thread_page(d, text, status, s.rounds_cap, turns,
                                             requests=[g for g in writes if g.state == "pending"],
                                             grants=[g for g in writes if g.state == "granted"], role=a.role,
-                                            files=st.files_of("debate", d.id), image_mb=s.max_image_mb, error=error),
+                                            files=st.files_of("debate", d.id), image_mb=s.max_image_mb, error=error,
+                                            seats=seats, viewer_id=a.user_id,
+                                            pending_checks=pending_checkers(d, turns) if d.status == "in_review" else [],
+                                            headless_reason=seats_mod.headless_reason(s)),
                             status_code=code, headers={"Content-Security-Policy": web.PAGE_CSP})
 
     @mcp.custom_route("/d/{debate_id}/live", methods=["GET"])
@@ -765,6 +868,44 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
     actions = {"pause": debates.pause, "resume": debates.resume, "stop": debates.stop,
                "finalize": debates.finalize_now}
 
+    def can_not(uid: int, debate_id: str, e: Exception) -> Response:
+        return HTMLResponse(web.page("Can't do that", f"<p>{html.escape(str(e))}</p><p><a href='/d/{debate_id}'>Back</a>"
+                                                      "</p>", owner=team.is_owner(uid)), status_code=400)
+
+    async def seat_change(request: Request, undo: bool) -> Response:
+        """The Owner changes a seat's job and switches on the session page, or undoes another seat's change."""
+        uid = who(request)
+        if uid is None:
+            return RedirectResponse("/login", status_code=303)
+        debate_id, key = request.path_params["debate_id"], request.path_params["key"]
+        try:
+            a = team.debate_access(store, uid, debate_id)
+            if undo:
+                seats_mod.page_undo_job(store, a, debate_id, key)
+            else:
+                form = await request.form()
+                on = lambda n: str(form.get(n, "")) == "1"  # noqa: E731
+                seats_mod.page_set_seat(store, s, a, debate_id, key, str(form.get("job", "")),
+                                        {"gives_work": on("gives_out_work"), "must_pass": on("must_pass"),
+                                         "sees_every_version": on("every_version"),
+                                         "runs_headless": on("runs_on_its_own")})
+        except team.NotFound:
+            return not_found(uid, "There is no such seat.")
+        except team.TeamError as e:
+            return refused(uid, e, f"/d/{debate_id}")
+        except (debates.DebateError, NotYours) as e:
+            return can_not(uid, debate_id, e)
+        runner.safe_transcript(debate_id)
+        return RedirectResponse(f"/d/{debate_id}", status_code=303)
+
+    @mcp.custom_route("/d/{debate_id}/seat/{key}", methods=["POST"])
+    async def seat_set(request: Request) -> Response:
+        return await seat_change(request, False)
+
+    @mcp.custom_route("/d/{debate_id}/seat/{key}/undo", methods=["POST"])
+    async def seat_undo(request: Request) -> Response:
+        return await seat_change(request, True)
+
     @mcp.custom_route("/d/{debate_id}/{action}", methods=["POST"])
     async def act(request: Request) -> Response:
         uid = who(request)
@@ -791,6 +932,16 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
                 form = await request.form()
                 raw = str(form.get("rounds", "1"))
                 debates.extend(st, s, debate_id, int(raw) if raw.isdigit() else 1, str(form.get("text", "")))
+            elif action in ("accept-anyway", "send-back"):
+                form = await request.form()
+                fn = seats_mod.page_accept_anyway if action == "accept-anyway" else seats_mod.page_send_back
+                fn(store, a, debate_id, str(form.get("note", "")))
+                runner.flush_outbox()
+            elif action == "check":
+                form = await request.form()
+                seats_mod.page_check_as(store, s, a, debate_id, str(form.get("verdict", "")),
+                                        str(form.get("notes", "")), str(form.get("changes", "")))
+                runner.flush_outbox()
             elif action in actions:
                 a.need("control")
                 actions[action](st, debate_id)
@@ -1327,7 +1478,11 @@ class RunnerLoop:
 
     def _run(self, debate_id: str) -> None:
         try:
-            out = self.runner.step(debate_id)
+            if "#" in debate_id:  # a seat the board runs on its own: "d1a2b3c4#s3"
+                session, key = debate_id.split("#", 1)
+                out = self.runner.headless_step(session, key)
+            else:
+                out = self.runner.step(debate_id)
             if out.message:
                 print(f"[{time.strftime('%H:%M')}] {debate_id}: {out.message}", flush=True)
         except Exception as e:  # keep the loop alive; the debate retries on the next tick
@@ -1346,6 +1501,7 @@ class RunnerLoop:
             if debate_id not in self.active and live.check(self.store, self.runner.s,
                                                            self.runner.notifier, debate_id):
                 due.append(debate_id)
+        due += [f"{debate_id}#{key}" for debate_id, key in self.runner.headless_due()]
         picked = []
         with self.lock:
             due = [i for i in dict.fromkeys(due) if i not in self.active]

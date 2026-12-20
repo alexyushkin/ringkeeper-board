@@ -22,8 +22,8 @@ from board.agents import AgentResult
 from board.comments import check_replies, live_block, must_answer, reply_format, unread, visible_to, waiting_block
 from board.config import Settings
 from board.context import CONCLUSION_FORMAT, SIGNOFF_FORMAT, TURN_FORMAT
-from board.engine import Step, next_step
-from board.models import DISPLAY, AUTHORS, Debate, Seat, Turn, other
+from board.engine import Step, open_steps
+from board.models import DISPLAY, AUTHORS, Debate, Seat, Turn, key_name, opposite, other, partner_of
 from board.store import Store
 from board.transitions import STATUS_WORDS, TransitionRefused
 from board.turnfmt import FormatError, parse_conclusion, parse_signoff, parse_turn
@@ -51,15 +51,20 @@ def _now() -> float:
     return time.time()
 
 
-def seat_label(seat: Seat | None, author: str, mine: bool = False) -> str:
-    app = DISPLAY[author]
+def seat_label(seat: Seat | None, key: str, mine: bool = False) -> str:
+    name = seat.label if seat is not None and seat.label else key_name(key)
+    if seat is not None and seat.kind == "person":
+        return f"{name} on the board page"
+    if seat is not None and seat.headless:
+        return f"{name} (the board runs it on its own)"
     if seat is None or not seat.joined:
         where = ", ".join(x for x in (f"project {seat.project}" if seat and seat.project else "",
                                       f"chat \"{seat.chat}\"" if seat and seat.chat else "") if x)
-        return f"your {app} chat" + (f" ({where})" if where else "") + " (not joined yet)"
+        return f"your {name} chat" + (f" ({where})" if where else "") + " (not joined yet)"
     if seat.stand_in:
-        return f"a fresh {app} copy standing in for your {app} chat"
-    return "this chat" if mine else f"your {app} chat"
+        app = DISPLAY.get(seat.app, name)
+        return f"a fresh {app} copy standing in for your {name} chat"
+    return "this chat" if mine else f"your {name} chat"
 
 
 def _me(caller_app: str | None) -> str:
@@ -81,10 +86,10 @@ def _debate(store: Store, debate_id: str) -> Debate:
 
 # --- seats and handles ----------------------------------------------------------------------------
 #
-# A seat belongs to one side of one debate. The board issues each side a handle when a chat takes it, and
-# the chat passes the handle back on every call: neither app tells the board which chat is calling, so the
-# handle is what keeps results going to the right chat. ChatGPT's x-openai-session header is checked as well,
-# but only logged when it differs, since it isn't documented.
+# A seat belongs to one session. The board issues each seat a handle when a chat takes it, and the chat passes the
+# handle back on every call: neither app tells the board which chat is calling, so the handle is what keeps results
+# going to the right chat (and lets two chats of the same app hold two seats). ChatGPT's x-openai-session header is
+# checked as well, but only logged when it differs, since it isn't documented.
 
 
 def handle_line(d: Debate, seat: Seat) -> str:
@@ -92,13 +97,14 @@ def handle_line(d: Debate, seat: Seat) -> str:
             f"so the board knows the results are for this chat.")
 
 
-def take_seat(store: Store, d: Debate, app: str, project: str = "", chat: str = "", session: str = "", c=None) -> str:
-    """Give `app`'s side of debate `d` to the calling chat and return its new handle."""
+def take_seat(store: Store, d: Debate, key: str, project: str = "", chat: str = "", session: str = "", c=None) -> str:
+    """Give seat `key` of debate `d` to the calling chat and return its new handle."""
     now = store.clock()
-    store.set_seat(d.id, app, c=c, joined_at=now, last_seen=now, stand_in=False, openai_session=session or "",
+    store.set_seat(d.id, key, c=c, joined_at=now, last_seen=now, stand_in=False, openai_session=session or "",
+                   session_mismatches=0,
                    **({"project": project.strip()} if project.strip() else {}),
                    **({"chat": chat.strip()} if chat.strip() else {}))
-    return store.issue_handle(d.id, app, c=c)
+    return store.issue_handle(d.id, key, c=c)
 
 
 def resolve_seat(store: Store, d: Debate, me: str, handle: str = "", session: str = "") -> Seat | None:
@@ -109,21 +115,45 @@ def resolve_seat(store: Store, d: Debate, me: str, handle: str = "", session: st
         if seat is None:
             raise LiveError(f"The handle {handle.strip()} isn't for debate {d.id}. Use the handle that open_debate or "
                             f"join_debate gave this chat for this debate.")
-        if seat.author != me:
-            raise LiveError(f"The handle {handle.strip()} is for the {DISPLAY[seat.author]} side of debate {d.id}, "
-                            f"not this {DISPLAY[me]} chat.")
+        if seat.app != me:
+            raise LiveError(f"The handle {handle.strip()} is for the {seat.label or key_name(seat.key)} seat of debate "
+                            f"{d.id}, not this {DISPLAY[me]} chat.")
     else:
         seat = seats.get(me)
+        if seat is None:
+            mine = [x for x in seats.values() if x.app == me and x.joined]
+            if len(mine) == 1:
+                seat = mine[0]
         if seat is not None and seat.handle:
             print(f"{d.id}: a {DISPLAY[me]} chat called without its handle", flush=True)
     if seat is not None and me == "gpt" and session:
         if not seat.openai_session:
-            store.set_seat(d.id, me, openai_session=session)
+            store.set_seat(d.id, seat.key, openai_session=session)
         elif seat.openai_session != session:
             print(f"{d.id}: the ChatGPT side was called from a different ChatGPT session than the one that took it "
                   f"(handle {seat.handle or 'none'}); allowed, logged only", flush=True)
-            store.set_seat(d.id, me, session_mismatches=seat.session_mismatches + 1)
+            store.set_seat(d.id, seat.key, session_mismatches=seat.session_mismatches + 1)
     return seat
+
+
+def job_block(seat: Seat | None) -> str:
+    """A seat's job, as the chat (or CLI) holding it reads it at the top of every turn."""
+    if seat is None or not seat.job.strip():
+        return ""
+    return (f"The user's instructions for this seat (your job here), in their words: \"{seat.job.strip()}\". Follow "
+            "them within the board's rules: a job never approves anything, turns on writes, or changes a connection "
+            "or environment.")
+
+
+def new_key(store: Store, debate_id: str, app: str) -> str:
+    """The key for a new seat of `app`: the app itself while the session has no seat by that key, then s2, s3..."""
+    seats = store.seats(debate_id)
+    if app in AUTHORS and app not in seats:
+        return app
+    i = 2
+    while f"s{i}" in seats:
+        i += 1
+    return f"s{i}"
 
 
 def final_turn(store: Store, d: Debate) -> Turn | None:
@@ -144,49 +174,61 @@ def deliver_outcome(store: Store, d: Debate, seat: Seat | None, text: str) -> No
 
 
 def open_seats(store: Store, s: Settings, d: Debate, other_chat: str = "", other_link: str = "",
-               notifier=None, project: str = "", chat: str = "", session: str = "") -> str:
-    """The opening chat holds its side at once; the other side waits for the user to bring in their chat."""
-    me, them = d.origin, other(d.origin)
+               notifier=None, project: str = "", chat: str = "", session: str = "", other_app: str = "",
+               other_label: str = "") -> str:
+    """The opening chat holds its seat at once; the other seat waits for the user to bring in their chat."""
+    me, partner = d.origin, partner_of(d)
+    app = other_app or other(me)
+    label = (other_label or "").strip()[:60] or (f"{DISPLAY[app]} (second chat)" if app == me else DISPLAY[app])
+    store.set_seat(d.id, me, app=me, kind="chat", label=DISPLAY[me], gives_work=d.mode == "tasks")
     handle = take_seat(store, d, me, project, chat, session)
     seat = store.seats(d.id)[me]
-    store.set_seat(d.id, them, chat=other_chat.strip(), link=other_link.strip())
+    store.set_seat(d.id, partner, app=app, kind="chat", label=label, chat=other_chat.strip(), link=other_link.strip())
     target = f" ({other_chat.strip()})" if other_chat.strip() else ""
+    how = (f" another {DISPLAY[app]} chat{target} (or Claude Code)" if app == me
+           else f" your {DISPLAY[app]} chat{target}")
     if notifier is not None:
-        body = f"Open your {DISPLAY[them]} chat{target} and say: join the board debate {d.id}."
+        body = f"Open your {DISPLAY[app]} chat{target} and say: join the board debate {d.id}."
         if d.mode == "live" and not s.live_only:
-            body += (f" If it doesn't join within {s.live_wait // 60} minutes, a fresh {DISPLAY[them]} copy "
+            body += (f" If it doesn't join within {s.live_wait // 60} minutes, a fresh {DISPLAY[app]} copy "
                      f"takes that side.")
         try:
-            notifier.send(f"Bring in {DISPLAY[them]}: {d.title}", body, link=other_link.strip() or None)
+            notifier.send(f"Bring in {label}: {d.title}", body, link=other_link.strip() or None)
         except Exception as e:  # a reminder must never stop the debate
             print(f"Could not send the join reminder: {e!r}", flush=True)
     if d.mode == "tasks":
-        return (f"This chat leads task session {d.id}: it assigns tasks to your {DISPLAY[them]} chat and reviews "
-                f"the results.\n\nTell the user: open your {DISPLAY[them]} chat{target}, the one that should do the "
-                f"work, and say \"join the board debate {d.id}\".\n\n{tasks.TASK_RULES}\n"
+        return (f"This chat leads task session {d.id}: it assigns tasks to {label if app == me else f'your {label} chat'}"
+                f" and reviews the results.\n\nTell the user: open{how}, the one that should do the work, and say "
+                f"\"join the board debate {d.id}\".\n\n{tasks.TASK_RULES}\n"
                 f"Now call wait_for_turn with debate_id \"{d.id}\" and handle \"{handle}\", and write the first task."
                 + handle_line(d, seat))
     fallback = ("" if s.live_only else f" If it doesn't join within {s.live_wait // 60} minutes, a fresh "
-                f"{DISPLAY[them]} copy takes that side, working from the brief.")
+                f"{DISPLAY[app]} copy takes that side, working from the brief.")
     return (f"This chat holds the {DISPLAY[me]} side of live debate {d.id} and proposes first.\n\n"
-            f"Tell the user: open your {DISPLAY[them]} chat{target}, the one whose context should be used, and "
+            f"Tell the user: open{how}, the one whose context should be used, and "
             f"say \"join the board debate {d.id}\".{fallback}\n\n{LIVE_RULES}\n"
             f"Now call wait_for_turn with debate_id \"{d.id}\" and handle \"{handle}\": it is your turn first."
             + handle_line(d, seat))
 
 
+def joinable(seat: Seat) -> bool:
+    """Seats a chat can take by joining (people and seats the board runs itself are filled another way)."""
+    return seat.kind in ("chat", "code", "agent") and not seat.runs_headless
+
+
 def waiting_for(store: Store, app: str) -> list[Debate]:
-    """Live debates whose `app` side no chat has joined yet, newest first."""
+    """Live debates and task sessions with a seat for `app` that no chat has joined yet, newest first."""
     out = []
     for debate_id in store.live_debates():
-        seat = store.seats(debate_id).get(app)
-        if seat is not None and not seat.joined:
-            out.append(store.get_debate(debate_id))
+        d = store.get_debate(debate_id)
+        if any(x.app == app and not x.joined and joinable(x) and x.key != d.origin
+               for x in store.seats(debate_id).values()):
+            out.append(d)
     return sorted(out, key=lambda d: d.created_at, reverse=True)
 
 
 def join(store: Store, s: Settings, caller_app: str | None, debate_id: str = "", project: str = "",
-         chat: str = "", session: str = "") -> str:
+         chat: str = "", session: str = "", seat: str = "") -> str:
     me = _me(caller_app)
     if not debate_id:
         open_ = waiting_for(store, me)
@@ -200,28 +242,51 @@ def join(store: Store, s: Settings, caller_app: str | None, debate_id: str = "",
     d = _debate(store, debate_id)
     if d.status in ("done", "stopped", "failed"):
         raise LiveError(f"Debate {d.id} has already ended.")
-    seats = store.seats(d.id)
-    seat = seats.get(me)
-    if seat is None:
-        raise LiveError(f"Debate {d.id} has no {DISPLAY[me]} side.")
-    if d.origin == me:
-        raise LiveError(f"The {DISPLAY[me]} side of debate {d.id} is the chat that opened it. Join from "
-                        f"{DISPLAY[other(me)]} instead.")
-    take_seat(store, d, me, project, chat, session)
-    seat = store.seats(d.id)[me]
+    every = list(store.seats(d.id).values())
+    mine = [x for x in every if x.app == me and joinable(x) and x.key != d.origin]
+    wanted = (seat or "").strip().lower()
+    target: Seat | None
+    if wanted:
+        target = next((x for x in every if x.key.lower() == wanted or x.label.lower() == wanted), None)
+        if target is None:
+            raise LiveError(f"Debate {d.id} has no seat \"{seat.strip()}\". Its seats: "
+                            + ", ".join(f'"{x.label}"' for x in every) + ".")
+        if target.app != me or not joinable(target):
+            whose = ("a person on the board page" if target.kind == "person" else "the board itself"
+                     if target.kind == "headless" else f"a {key_name(target.app)} chat")
+            raise LiveError(f"The seat \"{target.label}\" is for {whose}, not this {DISPLAY[me]} chat.")
+        if target.key == d.origin:
+            raise LiveError(f"The seat \"{target.label}\" is the chat that opened debate {d.id}.")
+    else:
+        target = (next((x for x in mine if not x.joined), None)
+                  or next((x for x in mine if x.key == partner_of(d)), None) or (mine[0] if mine else None))
+    if target is None:
+        origin = next((x for x in every if x.key == d.origin), None)
+        if origin is not None and origin.app == me:
+            raise LiveError(f"The {DISPLAY[me]} side of debate {d.id} is the chat that opened it. Join from "
+                            f"{DISPLAY[other(me)]} instead.")
+        raise LiveError(f"No seat in debate {d.id} is waiting for a {DISPLAY[me]} chat. Its seats: "
+                        + ", ".join(f'"{x.label}" ({key_name(x.app)})' for x in every) + ".")
+    take_seat(store, d, target.key, project, chat, session)
+    seat_ = store.seats(d.id)[target.key]
     from board.brief import Brief
     from board.files import files_block
 
     brief = Brief.from_dict(d.brief).to_markdown()
     background = [doc.name for doc in store.documents(d.id) if doc.kind == "context"]
     bg = ("\nBackground attached to the debate: " + "; ".join(background) + ".\n") if background else ""
-    role = (f"is the worker in task session {d.id}: {d.title}. The {DISPLAY[d.origin]} chat leads"
-            if d.mode == "tasks" else f"holds the {DISPLAY[me]} side of live debate {d.id}: {d.title}")
+    lead = d.name(d.origin)
+    if d.mode == "tasks":
+        role = (f"is the worker in task session {d.id}: {d.title}. The {lead} chat leads" if seat_.key == partner_of(d)
+                else f"holds the seat \"{seat_.label}\" in task session {d.id}: {d.title}. The {lead} chat leads")
+    else:
+        role = f"holds the {seat_.label} side of live debate {d.id}: {d.title}"
     rules = tasks.TASK_RULES if d.mode == "tasks" else LIVE_RULES
-    return (f"This chat now {role}.\n\n"
-            f"The brief from the {DISPLAY[d.origin]} chat that opened it:\n\n{brief}\n{bg}{files_block(store, d.id)}\n"
+    job = job_block(seat_)
+    return (f"This chat now {role}.\n\n" + (f"{job}\n\n" if job else "")
+            + f"The brief from the {lead} chat that opened it:\n\n{brief}\n{bg}{files_block(store, d.id)}\n"
             f"{rules}\n"
-            f"Now call wait_for_turn with debate_id \"{d.id}\" and handle \"{seat.handle}\"." + handle_line(d, seat))
+            f"Now call wait_for_turn with debate_id \"{d.id}\" and handle \"{seat_.handle}\"." + handle_line(d, seat_))
 
 
 # --- the loop -------------------------------------------------------------------------------------
@@ -235,18 +300,28 @@ def _since_my_last(turns: list[Turn], me: str) -> list[Turn]:
 def _label(t: Turn) -> str:
     return {"turn": f"round {t.round}, {t.role}", "conclusion": "the conclusion", "signoff": "the sign-off",
             "task": f"task {t.round}", "result": f"result for task {t.round}",
-            "review": f"review of task {t.round}"}[t.kind]
+            "review": f"review of task {t.round}",
+            "check": f"check of task {t.round}: {t.sections.get('Verdict', '')}"}[t.kind]
 
 
 def task(store: Store, d: Debate, st: Step, turns: list[Turn], me: str) -> str:
+    """What the seat whose turn it is reads: its job first (every time), then the turn itself."""
+    job = job_block(store.seats(d.id).get(me))
     if d.mode == "tasks":
-        return tasks.task_text(store, d, st, turns, me)
-    them = DISPLAY[other(me)]
+        text = (tasks.check_text(store, d, st, turns, me) if st.kind == "check"
+                else tasks.task_text(store, d, st, turns, me))
+    else:
+        text = _live_text(store, d, st, turns, me)
+    return f"{job}\n\n{text}" if job else text
+
+
+def _live_text(store: Store, d: Debate, st: Step, turns: list[Turn], me: str) -> str:
+    them = d.name(opposite(d, me))
     parts = []
     new = _since_my_last(turns, me)
     if new:
         parts.append(f"New from the {them} side since your last turn:")
-        parts += [f"### {DISPLAY[t.author]} ({_label(t)})\n\n{t.content.strip()}" for t in new]
+        parts += [f"### {t.who} ({_label(t)})\n\n{t.content.strip()}" for t in new]
     block, required = team_comments(store, d, me)
     if block:
         parts.append(block)
@@ -263,8 +338,8 @@ def task(store: Store, d: Debate, st: Step, turns: list[Turn], me: str) -> str:
                f"not, dissent briefly.")
         fmt = SIGNOFF_FORMAT
     parts.append(f"{job}\n\nWrite it from everything you know in this chat, in exactly this format:\n\n"
-                 f"```markdown\n{fmt}{reply_format(required)}```\n\nThen call post_turn with debate_id \"{d.id}\" and the full text. "
-                 f"Do not stop to ask the user first.")
+                 f"```markdown\n{fmt}{reply_format(required)}```\n\nThen call post_turn with debate_id \"{d.id}\" and the "
+                 f"full text. Do not stop to ask the user first.")
     return "\n\n".join(parts)
 
 
@@ -307,13 +382,19 @@ def _over(store: Store, d: Debate) -> str:
     return f"Debate {d.id} is {word} ({d.wait_reason or 'no reason given'}). Stop calling wait_for_turn."
 
 
+def _awaiting(d: Debate) -> bool:
+    """A task session waiting for the user (an approval, or a flagged result): the chats keep calling."""
+    return d.mode == "tasks" and d.status in ("waiting_approval", "flagged")
+
+
 async def wait_for_turn(store: Store, s: Settings, caller_app: str | None, debate_id: str,
                         wait: float | None = None, poll: float = 2.0, handle: str = "", session: str = "") -> str:
-    me = _me(caller_app)
+    me_app = _me(caller_app)
     d = _debate(store, debate_id)
-    seat = resolve_seat(store, d, me, handle, session)
+    seat = resolve_seat(store, d, me_app, handle, session)
     if seat is None or not seat.joined:
         return (f"This chat hasn't joined debate {d.id} yet. Call join_debate with debate_id \"{d.id}\" first.")
+    me = seat.key
     tail = handle_line(d, seat) if seat.handle else ""
     from board.runner import finish_signed
 
@@ -324,26 +405,29 @@ async def wait_for_turn(store: Store, s: Settings, caller_app: str | None, debat
         now = store.clock()
         d = store.get_debate(d.id)
         turns = store.turns(d.id)
-        awaiting = d.mode == "tasks" and d.status == "waiting_approval"
+        awaiting = _awaiting(d)
         if d.status in ("done", "stopped", "failed", "paused") and not awaiting:
             text = _over(store, d)
             deliver_outcome(store, d, seat, text)
             return text + tail
         if awaiting and time.time() >= deadline:
             return tasks.approval_wait_text(d) + tail
-        st = next_step(d, turns, now=now)
+        steps = open_steps(d, turns, now=now)
+        st = next((x for x in steps if x.author == me), steps[0] if steps else None)
         if st is not None and st.author == me:
             # A stand-in copy may be writing this turn right now (it holds the lease); then keep waiting.
             if store.acquire_lease(d.id, f"live:{me}", 1):
                 store.release_lease(d.id, f"live:{me}")
                 text = task(store, d, st, turns, me)
-                if d.mode == "tasks" and st.kind == "review" and turns and turns[-1].kind == "result" and seat.handle:
-                    store.record_delivery(d.id, f"result:{turns[-1].id}", seat.handle, turns[-1].content)
+                if d.mode == "tasks" and st.kind == "review" and turns and turns[-1].kind in ("result", "check") \
+                        and seat.handle:
+                    last = next(t for t in reversed(turns) if t.kind == "result")
+                    store.record_delivery(d.id, f"result:{last.id}", seat.handle, last.content)
                 return text + tail
         if time.time() >= deadline:
             store.set_seat(d.id, me, last_seen=store.clock())
             seats = store.seats(d.id)
-            who = seat_label(seats.get(other(me)), other(me)) if st else "the board"
+            who = seat_label(seats.get(st.author), st.author) if st else "the board"
             news, ids = waiting_block(d, me, store.comments(d.id))
             store.mark_shown(d.id, me, ids)
             return (f"Still {who}'s turn in debate {d.id}. Call wait_for_turn again now with debate_id "
@@ -352,15 +436,24 @@ async def wait_for_turn(store: Store, s: Settings, caller_app: str | None, debat
         await asyncio.sleep(poll)
 
 
+def parse_for(st: Step, content: str, turns: list[Turn], d: Debate):
+    """Read a post for this step, or FormatError with the plain list of fixes."""
+    if d.mode == "tasks":
+        return tasks.parse(st, content, turns)
+    return {"turn": lambda t: parse_turn(t, st.role), "conclusion": parse_conclusion,
+            "signoff": parse_signoff}[st.kind](content)
+
+
 def post_turn(store: Store, s: Settings, runner, caller_app: str | None, debate_id: str, content: str,
               handle: str = "", session: str = "") -> str:
-    me = _me(caller_app)
+    me_app = _me(caller_app)
     d = _debate(store, debate_id)
-    seat = resolve_seat(store, d, me, handle, session)
+    seat = resolve_seat(store, d, me_app, handle, session)
     if seat is None or not seat.joined:
         raise LiveError(f"This chat hasn't joined debate {d.id}. Call join_debate first.")
+    me = seat.key
     tail = handle_line(d, seat) if seat.handle else ""
-    if d.mode == "tasks" and d.status == "waiting_approval":
+    if _awaiting(d):
         return "Nothing was posted. " + tasks.approval_wait_text(d) + tail
     if d.status in ("done", "stopped", "failed", "paused"):
         text = _over(store, d)
@@ -369,21 +462,20 @@ def post_turn(store: Store, s: Settings, runner, caller_app: str | None, debate_
     now = store.clock()
     store.set_seat(d.id, me, last_seen=now, stand_in=False)
     turns = store.turns(d.id)
-    st = next_step(d, turns, now=now)
-    if st is None or st.author != me:
+    st = next((x for x in open_steps(d, turns, now=now) if x.author == me), None)
+    if st is None:
         return (f"It isn't this chat's turn in debate {d.id}, so nothing was posted. Call wait_for_turn and "
                 f"post when it says it is your turn." + tail)
     owner = f"live:{me}:{secrets.token_hex(4)}"  # one lease per call, so a repeated call can't share it
-    if not store.acquire_lease(d.id, owner, 120):
+    # Checkers post at once, each for its own seat: the post itself re-checks that this seat still has the result to
+    # check, so a check takes no lease (a stand-in never writes one).
+    leased = st.kind != "check"
+    if leased and not store.acquire_lease(d.id, owner, 120):
         return ("A fresh copy is writing this turn for your side right now, because this chat was away. "
                 "Nothing was posted. Call wait_for_turn to pick up from the next turn." + tail)
     try:
         try:
-            if d.mode == "tasks":
-                parsed = tasks.parse(st, content, turns)
-            else:
-                parsed = {"turn": lambda t: parse_turn(t, st.role), "conclusion": parse_conclusion,
-                          "signoff": parse_signoff}[st.kind](content)
+            parsed = parse_for(st, content, turns, d)
             required, shown = required_now(store, d, me)
             missing = check_replies(content, required)
             if missing:
@@ -394,7 +486,7 @@ def post_turn(store: Store, s: Settings, runner, caller_app: str | None, debate_
                     + "\n\nFix these and call post_turn again with the whole text." + tail)
         started = seat.last_seen or now
         if d.mode == "tasks":
-            message = tasks.post(store, s, d, st, me, content, parsed, started, now, turns, shown)
+            message = tasks.post(store, s, d, st, me, content, parsed, started, now, turns, shown, seat_id=seat.id)
         else:
             try:
                 store.transition(d.id, "start_turn" if st.kind == "turn" else "start_final")
@@ -407,7 +499,8 @@ def post_turn(store: Store, s: Settings, runner, caller_app: str | None, debate_
                 message = f"Nothing was posted: {outcome.message}"
             store.update_debate(d.id, next_run_at=now)  # live turns follow each other at once
     finally:
-        store.release_lease(d.id, owner)
+        if leased:
+            store.release_lease(d.id, owner)
     runner.flush_outbox()
     runner.safe_transcript(d.id)
     d = store.get_debate(d.id)
@@ -427,20 +520,34 @@ def _turn_ready_at(d: Debate, turns: list[Turn]) -> float:
 
 
 def check(store: Store, s: Settings, notifier, debate_id: str, now: float | None = None) -> bool:
-    """Called by the runner loop. Reminds the user when a chat stopped checking, and returns True when a fresh
-    copy should take this turn because the chat has been away too long."""
+    """Called by the runner loop. Reminds the user when a chat stopped checking (once per turn, and per checker when
+    several check one result), and returns True when a fresh copy should take this turn: the chat has been away too
+    long, or (live debates) the seat runs on its own."""
     now = store.clock() if now is None else now
     from board.runner import finish_signed
 
     finish_signed(store, s, debate_id)
     d = store.get_debate(debate_id)
-    if d is None or d.mode not in ("live", "tasks") or d.status not in ("open", "running", "finalizing", "waiting_limit"):
+    if d is None or d.mode not in ("live", "tasks") or d.status not in ("open", "running", "finalizing", "waiting_limit",
+                                                                         "in_review"):
         return False
     turns = store.turns(d.id)
-    st = next_step(d, turns, now=now)
-    if st is None:
-        return False
-    seat = store.seats(d.id).get(st.author) or Seat(d.id, st.author)
+    seats = store.seats(d.id)
+    due = False
+    for st in open_steps(d, turns, now=now):
+        seat = seats.get(st.author) or Seat(d.id, st.author)
+        if seat.kind == "person":
+            continue
+        if seat.headless:
+            # Live debates: the runner takes its turns like a stand-in. Task sessions have a loop of their own.
+            due = due or (d.mode == "live" and not s.live_only)
+            continue
+        due = _check_seat(store, s, notifier, d, st, seat, turns, now) or due
+    return due
+
+
+def _check_seat(store: Store, s: Settings, notifier, d: Debate, st: Step, seat: Seat, turns: list[Turn],
+                now: float) -> bool:
     stand_ins = d.mode == "live" and not s.live_only  # never for a task worker, nor on a live-only board
     if seat.stand_in and stand_ins:
         return True
@@ -450,20 +557,20 @@ def check(store: Store, s: Settings, notifier, debate_id: str, now: float | None
     since = max(seen, ready)
     silent = now - since - store.asleep_between(since, now)
     away = now - seen - store.asleep_between(seen, now)
+    name = seat.label or key_name(st.author)
+    app = DISPLAY.get(seat.app, name)
     if silent >= s.live_wait and stand_ins:
         store.set_seat(d.id, st.author, stand_in=True)
-        app = DISPLAY[st.author]
         _notify(store, notifier, f"standin:{d.id}:{st.author}:{len(turns)}:{int(now)}",
                 f"Fresh {app} copy standing in: {d.title}",
-                f"Your {app} chat didn't answer for {s.live_wait // 60} minutes, so a fresh {app} copy is taking "
+                f"Your {name} chat didn't answer for {s.live_wait // 60} minutes, so a fresh {app} copy is taking "
                 f"its turns. To bring your chat back, open it and say: continue the board debate {d.id}.",
                 s, d.id)
         return True
     if seat.joined and seat.nudged_for != len(turns) and away >= s.live_nudge and silent >= s.live_nudge:
         store.set_seat(d.id, st.author, nudged_for=len(turns))
-        app = DISPLAY[st.author]
-        _notify(store, notifier, f"nudge:{d.id}:{st.author}:{len(turns)}", f"Your {app} chat stopped: {d.title}",
-                f"It's your {app} chat's turn, but it stopped checking the board. Open it and say: continue the "
+        _notify(store, notifier, f"nudge:{d.id}:{st.author}:{len(turns)}", f"Your {name} chat stopped: {d.title}",
+                f"It's your {name} chat's turn, but it stopped checking the board. Open it and say: continue the "
                 f"board debate {d.id}."
                 + (f" Otherwise a fresh {app} copy takes over in {max(1, int((s.live_wait - silent) // 60))} "
                    "minutes." if stand_ins else ""), s, d.id, link=seat.link or None)
@@ -482,15 +589,33 @@ def _notify(store: Store, notifier, key: str, subject: str, body: str, s: Settin
     flush_outbox(store, notifier)
 
 
+def step_job(st: Step) -> str:
+    return {"turn": f"the round {st.round} {st.role} turn", "conclusion": "the conclusion",
+            "signoff": "the sign-off", "task": f"task {st.round}", "result": f"the result for task {st.round}",
+            "review": f"the review of task {st.round}", "check": f"the check of task {st.round}'s result"}[st.kind]
+
+
 def status_line(store: Store, d: Debate, st: Step | None) -> str | None:
     """For live debates and task sessions: who holds the turn, in plain words."""
-    if d.mode not in ("live", "tasks") or st is None:
+    if d.mode not in ("live", "tasks"):
         return None
-    seat = store.seats(d.id).get(st.author)
-    job = {"turn": f"the round {st.round} {st.role} turn", "conclusion": "the conclusion",
-           "signoff": "the sign-off", "task": f"task {st.round}", "result": f"the result for task {st.round}",
-           "review": f"the review of task {st.round}"}[st.kind]
-    if seat is None or not seat.joined:
-        return (f"Waiting for {seat_label(seat, st.author)}: open it and say \"join the board debate {d.id}\".")
+    if d.status == "flagged":
+        reason = (d.wait_reason or "a checker wants you to look at the latest result").rstrip(".")
+        return f"Waiting for you: {reason}. Accept it anyway, send it back, or stop."
+    seats = store.seats(d.id)
+    if d.mode == "tasks" and d.status == "in_review":
+        from board.engine import pending_checkers
+
+        left = pending_checkers(d, store.turns(d.id))
+        waits = [seats[k].wait_reason for k in left if k in seats and seats[k].wait_reason]
+        words = f"Being checked: waiting for {' and '.join(d.name(k) for k in left)}." if left else "Being checked."
+        return words + (" " + " ".join(waits) if waits else "")
+    if st is None:
+        return None
+    seat = seats.get(st.author)
+    job = step_job(st)
+    if seat is None or (not seat.joined and joinable(seat)):
+        return f"Waiting for {seat_label(seat, st.author)}: open it and say \"join the board debate {d.id}\"."
     who = seat_label(seat, st.author)
-    return f"{who[0].upper()}{who[1:]} is writing {job}."
+    extra = f" {seat.wait_reason}" if seat.headless and seat.wait_reason else ""
+    return f"{who[0].upper()}{who[1:]} is writing {job}.{extra}"

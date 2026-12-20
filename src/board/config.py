@@ -50,6 +50,15 @@ def _json_object(name: str) -> dict:
     return value
 
 
+def _seats() -> int:
+    raw = (os.environ.get("BOARD_MAX_SEATS") or os.environ.get("MAX_SEATS") or "").strip()
+    try:
+        n = int(raw) if raw else 4
+    except ValueError:
+        n = 4
+    return min(max(n, 2), 12)
+
+
 @dataclass
 class Settings:
     data_dir: Path = field(default_factory=lambda: Path("data"))
@@ -136,6 +145,9 @@ class Settings:
     max_image_mb: float = 5
     max_files_mb: float = 1024
 
+    # Seats a session may have (the lead, the worker, checkers...), from BOARD_MAX_SEATS or MAX_SEATS. At least 2.
+    max_seats: int = 4
+
     @property
     def db_path(self) -> Path:
         return self.data_dir / "board.db"
@@ -203,4 +215,5 @@ class Settings:
             webhook_fields=_json_object("BOARD_WEBHOOK_FIELDS"),
             max_image_mb=_mb("MAX_IMAGE_MB", 5),
             max_files_mb=_mb("MAX_FILES_MB", 1024),
+            max_seats=_seats(),
         )

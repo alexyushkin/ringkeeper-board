@@ -17,7 +17,7 @@ def start_debate(store: Store, settings: Settings, *, title: str, brief: Brief |
                  mode: str = "handoff", client: str | None = None, focus: str = "",
                  documents: list[Document] | None = None, max_rounds: int | None = None,
                  turn_interval: int | None = None, turn_timeout: int | None = None,
-                 claude_effort: str | None = None, codex_effort: str | None = None) -> Debate:
+                 claude_effort: str | None = None, codex_effort: str | None = None, partner: str = "") -> Debate:
     if origin not in AUTHORS:
         raise DebateError("origin must be 'claude' or 'gpt'.")
     if mode not in ("handoff", "live", "tasks"):
@@ -40,7 +40,7 @@ def start_debate(store: Store, settings: Settings, *, title: str, brief: Brief |
             turn_interval=settings.turn_interval if turn_interval is None else turn_interval,
             turn_timeout=turn_timeout or settings.turn_timeout,
             claude_effort=claude_effort, codex_effort=codex_effort),
-        next_run_at=store.clock(),
+        next_run_at=store.clock(), partner=partner or ("gpt" if origin == "claude" else "claude"),
     )
     return store.create_debate(debate, documents)
 
@@ -73,7 +73,15 @@ def resume(store: Store, debate_id: str) -> None:
     d = _get(store, debate_id)
     turns = store.turns(debate_id)
     if d.mode == "tasks":
+        from board.engine import MAX_FIX_ROUNDS, fix_rounds, review_state
+
         target = "running" if turns else "open"
+        if turns and turns[-1].kind in ("result", "check"):
+            # A result being checked, or flagged for the user, goes back to where it was.
+            state = review_state(Debate(**{**d.__dict__, "status": "in_review"}), turns)
+            if state == "fix" and turns[-1].kind == "check" and fix_rounds(turns) >= MAX_FIX_ROUNDS:
+                state = "flag"
+            target = {"pending": "in_review", "flag": "flagged"}.get(state, target)
     elif latest(current(d, turns), "conclusion") or finished_debating(d, turns, store.clock()):
         target = "finalizing"
     else:

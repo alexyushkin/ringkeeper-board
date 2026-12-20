@@ -234,16 +234,18 @@
         "open",
         "running",
         "finalizing",
-        "waiting_limit"
+        "waiting_limit",
+        "in_review"
       ],
       "to": [
         "paused"
       ],
       "modes": [
         "handoff",
-        "live"
+        "live",
+        "tasks"
       ],
-      "why": "Three real failures in a row."
+      "why": "Three real failures in a row (in a task session: of a seat the board runs on its own that does the work)."
     },
     "user_pause": {
       "from": [

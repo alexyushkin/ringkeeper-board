@@ -5,20 +5,23 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from board.models import Author, Debate, Turn, other
+from board.models import USER_KEY, Debate, Turn, opposite, partner_of
 
 
 @dataclass(frozen=True)
 class Step:
-    kind: str  # turn | conclusion | signoff
-    author: Author
+    kind: str  # turn | conclusion | signoff | task | result | review | check
+    author: str  # the seat key
     round: int
-    role: str  # proposer | critic | writer | reviewer
+    role: str  # proposer | critic | writer | reviewer | lead | worker | checker
 
 
-def proposer_for(round_: int, origin: Author) -> Author:
-    """The origin model proposes in round 1; roles swap every round."""
-    return origin if round_ % 2 == 1 else other(origin)
+def proposer_for(round_: int, d) -> str:
+    """The opening seat proposes in round 1; roles swap every round. `d` is the debate (or, as before, the opening
+    app's key)."""
+    if isinstance(d, str):
+        return d if round_ % 2 == 1 else ("gpt" if d == "claude" else "claude")
+    return d.origin if round_ % 2 == 1 else partner_of(d)
 
 
 def debate_turns(turns: list[Turn]) -> list[Turn]:
@@ -71,7 +74,7 @@ def stop_reason(debate: Debate, turns: list[Turn], now: float | None = None) -> 
 
 def next_step(debate: Debate, turns: list[Turn], force_finalize: bool = False,
               now: float | None = None) -> Step | None:
-    if debate.status in ("done", "stopped", "failed", "paused", "waiting_approval"):
+    if debate.status in ("done", "stopped", "failed", "paused", "waiting_approval", "flagged"):
         return None
     if debate.mode == "tasks":
         return task_step(debate, turns)
@@ -82,19 +85,19 @@ def next_step(debate: Debate, turns: list[Turn], force_finalize: bool = False,
     if conclusion and signoff:
         return None
     if conclusion:
-        return Step("signoff", other(conclusion.author), conclusion.round, "reviewer")
+        return Step("signoff", opposite(debate, conclusion.author), conclusion.round, "reviewer")
     if force_finalize or debate.status == "finalizing" or finished_debating(debate, turns, now):
         # The model whose turn would be next writes the conclusion.
-        writer = other(ts[-1].author) if ts else debate.origin
+        writer = opposite(debate, ts[-1].author) if ts else debate.origin
         last_round = ts[-1].round if ts else 1
         return Step("conclusion", writer, last_round, "writer")
 
     n = len(ts)
     round_ = n // 2 + 1
-    proposer = proposer_for(round_, debate.origin)
+    proposer = proposer_for(round_, debate)
     if n % 2 == 0:
         return Step("turn", proposer, round_, "proposer")
-    return Step("turn", other(proposer), round_, "critic")
+    return Step("turn", opposite(debate, proposer), round_, "critic")
 
 
 # --- task mode: the lead chat assigns and reviews, the worker chat does the work ------------------
@@ -162,7 +165,7 @@ def waiting_for_approval(debate: Debate, turns: list[Turn]) -> Turn | None:
 
 
 def task_step(debate: Debate, turns: list[Turn]) -> Step | None:
-    lead, worker = debate.origin, other(debate.origin)
+    lead, worker = debate.origin, partner_of(debate)
     fresh = current(debate, turns)
     n = task_count(turns, debate) - task_count(turns[:debate.settings.restart_at_turn], debate)
     if not fresh:
@@ -170,8 +173,17 @@ def task_step(debate: Debate, turns: list[Turn]) -> Step | None:
     last = turns[-1]
     if last.kind == "task":
         return Step("result", worker, n, "worker")
-    if last.kind == "result":
-        return Step("review", lead, n, "lead")  # the lead always reviews first
+    if last.kind in ("result", "check"):
+        # Seats that must pass results check it first; the lead reviews once they all have (or the user accepted
+        # it anyway).
+        state = review_state(debate, turns)
+        if state == "pending":
+            return Step("check", pending_checkers(debate, turns)[0], n, "checker")
+        if state == "flag":
+            return None
+        if state == "fix":
+            return Step("result", worker, n, "worker")
+        return Step("review", lead, n, "lead")
     if last.kind == "review":
         verdict = last.sections.get("Verdict")
         if verdict == "revise":
@@ -187,3 +199,130 @@ def task_step(debate: Debate, turns: list[Turn]) -> Step | None:
             if last.sections.get("Task") and n <= debate.settings.max_rounds:
                 return Step("result", worker, n, "worker")
     return None
+
+
+# --- the review flow: seats with "Must pass results" check each result before the lead sees it -----------------
+#
+# result -> check (every required checker, at once) -> all pass: the lead reviews; one fix: back to the worker with
+# every checker's notes; one flag: the user decides. After a fix, only the checkers that asked for it (and those that
+# see every version) check the new version. A result goes back for fixes at most MAX_FIX_ROUNDS times.
+# The cloud board has the same rules in cloud/src/rules.ts. Change both together.
+
+MAX_FIX_ROUNDS = 3
+
+
+def _latest_result(turns: list[Turn]) -> int:
+    """Index of the latest result in the current task, or -1."""
+    for i in range(len(turns) - 1, -1, -1):
+        if turns[i].kind == "result":
+            return i
+        if turns[i].kind in ("task", "review"):
+            return -1
+    return -1
+
+
+def required_checkers(debate: Debate, turns: list[Turn], r: int | None = None) -> list[str]:
+    """Which checkers must check the result at index r: all of them for a first version or one after the lead's
+    revise; after checkers' fixes, only those that asked (or flagged) and those that see every version."""
+    r = _latest_result(turns) if r is None else r
+    checkers = list(debate.checkers or [])
+    if not checkers or r < 0:
+        return []
+    prev = -1
+    for i in range(r - 1, -1, -1):
+        if turns[i].kind == "result":
+            prev = i
+            break
+        if turns[i].kind in ("task", "review"):
+            break
+    if prev < 0:
+        return [k for k, _ in checkers]
+    askers = {t.author for t in turns[prev + 1:r] if t.kind == "check" and t.sections.get("Verdict") in ("fix", "flag")}
+    if USER_KEY in askers:
+        return [k for k, _ in checkers]
+    return [k for k, every in checkers if k in askers or every]
+
+
+def review_state(debate: Debate, turns: list[Turn]) -> str:
+    """Where the checks of the latest result stand: none | pending | passed | fix | flag | override."""
+    r = _latest_result(turns)
+    if r < 0:
+        return "none"
+    checks = [t for t in turns[r + 1:] if t.kind == "check"]
+    by_user = next((t for t in reversed(checks) if t.author == USER_KEY), None)
+    if by_user is not None:
+        return "override" if by_user.sections.get("Verdict") == "pass" else "fix"
+    required = required_checkers(debate, turns, r)
+    if not required:
+        return "none"
+    latest_by: dict[str, str] = {}
+    for t in checks:
+        latest_by[t.author] = t.sections.get("Verdict", "")
+    if "flag" in latest_by.values():
+        return "flag"
+    if any(k not in latest_by for k in required):
+        return "pending"
+    return "fix" if "fix" in latest_by.values() else "passed"
+
+
+def pending_checkers(debate: Debate, turns: list[Turn]) -> list[str]:
+    """The checkers still to answer on the latest result."""
+    r = _latest_result(turns)
+    if r < 0:
+        return []
+    done = {t.author for t in turns[r + 1:] if t.kind == "check"}
+    return [k for k in required_checkers(debate, turns, r) if k not in done]
+
+
+def fix_rounds(turns: list[Turn]) -> int:
+    """How many times the current task's result went back to the worker because of checkers."""
+    n = 0
+    for i in range(len(turns) - 1, -1, -1):
+        t = turns[i]
+        if t.kind == "task" or (t.kind == "review" and t.sections.get("Verdict") == "accept"):
+            break
+        if t.kind == "result" and i > 0:
+            j = i - 1
+            while j >= 0 and turns[j].kind == "check":
+                j -= 1
+            if j < i - 1 and any(c.sections.get("Verdict") in ("fix", "flag") for c in turns[j + 1:i]):
+                n += 1
+    return n
+
+
+def latest_checks(turns: list[Turn]) -> list[Turn]:
+    """The checks on the latest result (for the worker's fix text and the lead's review text)."""
+    r = _latest_result(turns)
+    return [] if r < 0 else [t for t in turns[r + 1:] if t.kind == "check"]
+
+
+def result_version(turns: list[Turn]) -> int:
+    """Which version of the current task's result is the latest (1 for the first)."""
+    v = 0
+    for t in reversed(turns):
+        if t.kind == "task" or (t.kind == "review" and t.sections.get("Verdict") == "accept"):
+            break
+        if t.kind == "result":
+            v += 1
+    return v
+
+
+def open_steps(debate: Debate, turns: list[Turn], now: float | None = None) -> list[Step]:
+    """Every step open right now: several checkers can work on one result at once."""
+    if debate.mode == "tasks" and debate.status == "in_review":
+        n = task_count(turns, debate)
+        return [Step("check", k, n, "checker") for k in pending_checkers(debate, turns)]
+    st = next_step(debate, turns, now=now)
+    return [st] if st else []
+
+
+def current_task_text(turns: list[Turn]) -> str:
+    """The task the latest result answers: the first task, or the next one an accepting review assigned."""
+    from board.turnfmt import TASK_SECTIONS, text_of
+
+    for t in reversed(turns):
+        if t.kind == "task":
+            return t.content.strip()
+        if t.kind == "review" and t.sections.get("Verdict") == "accept" and t.sections.get("Task"):
+            return text_of(t.sections, TASK_SECTIONS)
+    return ""

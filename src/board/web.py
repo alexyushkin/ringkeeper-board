@@ -146,7 +146,7 @@ def review_note(turns) -> str:
     last = turns[-1] if turns else None
     if last is None or last.kind != "review":
         return ""
-    who = {"claude": "Claude", "gpt": "ChatGPT"}.get(last.author, last.author)
+    who = last.who
     notes = html.escape(" ".join(last.sections.get("Notes", "").split()))
     return f'<p class="muted">Your {who} chat reviewed the result and accepted it: {notes}</p>'
 
@@ -335,7 +335,8 @@ maxlength="120"><input name="note" placeholder="Note (optional)" maxlength="500"
 
 
 def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4, turns=None, requests=(),
-                grants=(), role: str = "Owner", files=(), image_mb: float = 5, error: str = "") -> str:
+                grants=(), role: str = "Owner", files=(), image_mb: float = 5, error: str = "", seats=(),
+                pending_checks=(), viewer_id: int | None = None, headless_reason: str = "") -> str:
     from board.engine import waiting_for_approval
     from board.team import CAN, COMMENT_HINT
 
@@ -344,6 +345,8 @@ def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4, tu
     owner = role == "Owner"
     can_approve, can_control, can_comment = role in CAN["approve"], role in CAN["control"], role in CAN["comment"]
     controls = "".join(request_card(g, back, can_approve) for g in requests)
+    if d.mode == "tasks" and d.status in ("in_review", "flagged"):
+        controls += review_card(d, list(seats), list(pending_checks), viewer_id, can_approve)
     pending = waiting_for_approval(d, turns or []) if d.mode == "tasks" and d.status == "waiting_approval" else None
     if pending is not None and not can_approve:
         items = "".join(f"<li>{html.escape(x)}</li>" for x in pending.open_issues)
@@ -352,7 +355,7 @@ def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4, tu
     elif pending is not None:
         items = "".join(f"<li>{html.escape(x)}</li>" for x in pending.open_issues)
         controls += f"""<div class="card"><strong>Your approval is needed</strong>
-<p>Your {html.escape({'claude': 'Claude', 'gpt': 'ChatGPT'}.get(pending.author, pending.author))} chat wants to:</p>
+<p>Your {html.escape(pending.who)} chat wants to:</p>
 <ul>{items}</ul>{review_note(turns)}{full_report(pending.content)}<form method="post" action="/d/{d.id}/approve"><label>Note (optional)
 <textarea name="text"></textarea></label><div class="row"><button>Approve</button>
 <button class="secondary" formaction="/d/{d.id}/decline">Decline</button></div></form>
@@ -390,12 +393,87 @@ conclusion.</p><form method="post" action="/d/{d.id}/extend"><div class="row">
     live = thread_fragment(transcript_md, status_line)
     err = f'<p class="error">{html.escape(error)}</p>' if error else ""
     panel = files_panel(d.id, list(files), can_comment, image_mb)
+    if seats:
+        panel = seats_panel(d, list(seats), owner, headless_reason) + panel
     delete = (f'<form method="post" action="/d/{d.id}/delete" onsubmit="return confirm(\'Delete this session for good, '
               f'with its files? Approvals stay on record.\')"><p><button class="secondary">Delete this session</button> '
               f'<span class="muted">Deletes its turns, comments, documents and files. Approvals stay on record.</span>'
               f'</p></form>') if ended and owner else ""
     return page(d.title, f'{err}{controls}<div id="live">{live}</div>{panel}{delete}',
                 refresh_url=None if ended else f"/d/{d.id}/live", owner=owner, scripts=("/static/files.js",))
+
+
+SWITCH_LABELS = [("gives_work", "gives_out_work", "Gives out work"), ("must_pass", "must_pass", "Must pass results"),
+                 ("sees_every_version", "every_version", "Must see every version"),
+                 ("runs_headless", "runs_on_its_own", "Runs on its own")]
+
+
+def review_card(d, seats, pending: list[str], viewer_id: int | None, can_approve: bool) -> str:
+    """A result being checked, or flagged for the user: Accept anyway, Send back, and a person seat's own check."""
+    e = html.escape
+    flagged = d.status == "flagged"
+    mine = next((x for x in seats if x.kind == "person" and x.user_id == viewer_id and x.key in pending), None)
+    names = " and ".join(d.name(k) for k in pending) or "the checkers"
+    head = (f"Waiting for you: {e((d.wait_reason or 'a checker wants you to look at the latest result').rstrip('.'))}"
+            if flagged else f"Being checked by {e(names)}")
+    buttons = ""
+    if can_approve:
+        back = (f' <button class="secondary" formaction="/d/{d.id}/send-back">Send back</button>' if flagged else "")
+        buttons = (f'<form method="post" action="/d/{d.id}/accept-anyway"><label>Optional note<textarea name="note" '
+                   f'maxlength="1000"></textarea></label><p class="row"><button>Accept anyway</button>{back}</p></form>'
+                   '<p class="muted" style="font-size:.85rem">Accept anyway gives the result to the lead now and is '
+                   'logged. Send back returns it to the worker with your note. Stop is below.</p>')
+    check = ""
+    if mine is not None:
+        check = (f'<form method="post" action="/d/{d.id}/check"><h3 style="font-size:1rem">Your check, as '
+                 f'{e(mine.label)}</h3><p class="row"><label><input type="radio" name="verdict" value="pass" required> '
+                 'Pass</label><label><input type="radio" name="verdict" value="fix"> Fix</label><label><input '
+                 'type="radio" name="verdict" value="flag"> Flag for me later</label></p><label>Notes<textarea '
+                 'name="notes" required maxlength="4000"></textarea></label><label>Changes (for fix, one per line)'
+                 '<textarea name="changes" maxlength="4000"></textarea></label><p><button>Post my check</button></p>'
+                 '</form>')
+    return (f'<div class="card" style="border-color:var(--accent)"><strong>{head}</strong>{buttons}{check}</div>')
+
+
+def seats_panel(d, seats, owner: bool, headless_reason: str = "") -> str:
+    """Each seat with its job and switches; the Owner can change them, and undo a change another seat made."""
+    from board.models import partner_of
+
+    e = html.escape
+    ended = d.status in ("done", "stopped", "failed")
+    rows = []
+    for x in seats:
+        kind = ("person on the board page" if x.kind == "person" else "runs on its own" if x.kind == "headless"
+                else "Claude Code" if x.kind == "code" else f"{'ChatGPT' if x.app == 'gpt' else 'Claude'} chat")
+        role = ("lead" if d.mode == "tasks" else "opened it") if x.key == d.origin else (
+            ("does the work" if d.mode == "tasks" else "other side") if x.key == partner_of(d) else "")
+        on = ", ".join(label for k, _, label in SWITCH_LABELS if getattr(x, k))
+        when = f", {datetime.fromtimestamp(x.job_at):%b %d %H:%M}" if x.job_at else ""
+        view = (f'<strong>{e(x.label)}</strong> <span class="muted">({e(kind)}{", " + role if role else ""})</span>'
+                f'<div>{f"Job: &ldquo;{e(x.job)}&rdquo;" if x.job else "<span class=muted>No job set.</span>"}'
+                f'{f" <span class=muted>· set by {e(x.job_by)}{when}</span>" if x.job_by else ""}</div>'
+                + (f'<div class="muted" style="font-size:.9rem">{e(on)}</div>' if on else "")
+                + (f'<div class="muted" style="font-size:.9rem">{e(x.wait_reason)}</div>' if x.wait_reason else ""))
+        if not owner or ended:
+            rows.append(f"<li>{view}</li>")
+            continue
+        off = ' disabled title="Runs on its own needs the Docker board"'
+        boxes = "".join(
+            f'<label style="margin-right:.75rem"><input type="checkbox" name="{name}" value="1"'
+            + (" checked" if getattr(x, k) else "")
+            + (off if name == "runs_on_its_own" and headless_reason and not x.runs_headless else "")
+            + f'> {label}</label>' for k, name, label in SWITCH_LABELS)
+        undo = (f'<form method="post" action="/d/{d.id}/seat/{e(x.key)}/undo" style="margin:.25rem 0"><button '
+                f'class="secondary">Undo the last change</button></form>' if x.job_undo is not None else "")
+        why = f'<p class="muted" style="font-size:.85rem">{e(headless_reason)}</p>' if headless_reason else ""
+        rows.append(f'<li>{view}<details><summary>Change</summary><form method="post" action="/d/{d.id}/seat/{e(x.key)}">'
+                    f'<label>Job, in your words<textarea name="job" maxlength="2000">{e(x.job)}</textarea></label>'
+                    f'<p class="row" style="font-size:.9rem">{boxes}</p>{why}<p><button>Save</button></p></form>{undo}'
+                    '</details></li>')
+    return ('<div class="card"><strong>Seats</strong><ul>' + "".join(rows) + '</ul><p class="muted" '
+            'style="font-size:.85rem;margin-bottom:0">Tell a chat its job in your words ("your job here is to '
+            'fact-check every claim"), or ask the lead to bring in another seat. A job never approves anything or '
+            'changes access.</p></div>')
 
 
 def comment_form(debate_id: str, hint: str) -> str:

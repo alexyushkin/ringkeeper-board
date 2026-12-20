@@ -349,7 +349,7 @@ def shared_by(store: Store, caller: str | None, owner: Owner, handle: str = "") 
     if owner.kind == "debate" and (handle or "").strip() and caller:
         seat = next((x for x in store.seats(owner.id).values() if x.handle == handle.strip()), None)
         if seat is not None:
-            return f"{DISPLAY[seat.author]} chat" + (f' "{seat.chat}"' if seat.chat else "")
+            return f"{seat.label or DISPLAY.get(seat.app, seat.key)} chat" + (f' "{seat.chat}"' if seat.chat else "")
     return f"{DISPLAY[caller]} chat" if caller in DISPLAY else "a chat"
 
 
