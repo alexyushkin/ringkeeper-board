@@ -66,10 +66,13 @@ class Board {
   emails: { to: string; subject: string; body: string }[] = [];
   api: BoardApi;
 
+  private sql: Sql;
+
   constructor(seed: number) {
     this.seed = seed * 7919 + 17;
     // The clock moves a millisecond every time it is read, so a write and a revocation are always ordered.
-    this.core = new BoardCore(memory(), () => ++this.t);
+    this.sql = memory();
+    this.core = new BoardCore(this.sql, () => ++this.t);
     this.core.useBase("https://board.example.test");
     this.core.onTransition = (id, from, to) => this.changes.push([id, from, to]);
     // The board page's view of the board: what the Durable Object exposes, on the core directly.
@@ -214,7 +217,8 @@ class Board {
       return null;
     }
     if (step.open) {
-      const text = c.openDebate(step.app, { title: `Debate ${step.open}`, brief: BRIEF, mode: step.mode, maxRounds: step.rounds, project: step.project, chat: step.chat, client: step.client });
+      const otherApp = step.other_app === "claude" ? "claude" : step.other_app === "chatgpt" ? "gpt" : undefined;
+      const text = c.openDebate(step.app, { title: `Debate ${step.open}`, brief: BRIEF, mode: step.mode, maxRounds: step.rounds, project: step.project, chat: step.chat, client: step.client, otherApp, otherLabel: step.other_label });
       const id = text.match(/(d[0-9a-f]{8}) started/)![1];
       this.debates[step.open] = id;
       this.seats[step.open] = { debate: id, app: step.app, handle: this.handleIn(text) };
@@ -222,7 +226,7 @@ class Board {
     }
     if (step.join) {
       const id = this.debates[step.debate];
-      const text = c.join(step.app, id, step.project ?? "", step.chat ?? "");
+      const text = c.join(step.app, id, step.project ?? "", step.chat ?? "", "", step.seat ?? "");
       this.seats[step.join] = { debate: id, app: step.app, handle: this.handleIn(text) };
       return text;
     }
@@ -252,6 +256,27 @@ class Board {
     if (step.approve) return (c.decide(id("approve"), true), null);
     if (step.decline) return (c.decide(id("decline"), false), null);
     if (step.extend) return c.extend(id("extend"), step.rounds ?? 1, step.note ?? "");
+    // Multi-seat: the seat tools from the named chat, and the Owner's buttons on the session page.
+    const sw = (x: Record<string, boolean> = {}) => ({ givesWork: x.gives_out_work, mustPass: x.must_pass_results, seesEveryVersion: x.sees_every_version, runsOnItsOwn: x.runs_on_its_own });
+    if (step.add_seat) {
+      const seat = this.seats[step.add_seat];
+      const app = step.app === "chatgpt" ? "gpt" : step.app === "person" ? "person" : "claude";
+      return c.addSeat(seat.app, seat.debate, seat.handle, { app, label: step.label, job: step.job, switches: sw(step.switches), person: step.person, usersWords: step.users_words });
+    }
+    if (step.set_seat_job) {
+      const seat = this.seats[step.set_seat_job];
+      return c.setSeatJob(seat.app, seat.debate, seat.handle, step.seat, step.job, sw(step.switches), step.users_words);
+    }
+    if (step.set_my_job) {
+      const seat = this.seats[step.set_my_job];
+      return c.setMyJob(seat.app, seat.debate, seat.handle, step.job);
+    }
+    if (step.accept_anyway) return (c.pageAcceptAnyway(OWNER_ID, id("accept_anyway"), step.note ?? ""), null);
+    if (step.send_back) return (c.pageSendBack(OWNER_ID, id("send_back"), step.note ?? ""), null);
+    if (step.page_check) return c.pageCheckAs(OWNER_ID, id("page_check"), step.verdict, step.notes, step.changes ?? "");
+    // The cloud board never runs a seat on its own, like the desktop app: nothing to switch.
+    if (step.board === "live_only") return null;
+    if (step.migrate) return (this.backToV5(), null);
     if (step.write) {
       // A fake Ringkeeper Connect in board_grant mode: it asks the board, and an allowed check is a write that ran.
       const connection: Record<string, string> = { id: step.connection, name: CONNECTIONS[step.connection] ?? step.connection };
@@ -279,6 +304,32 @@ class Board {
     if (step.advance_minutes) return ((this.t += step.advance_minutes * 60_000), null);
     if (step.check) return (c.check(), null);
     throw new Error(`step not supported on the cloud board: ${JSON.stringify(step)}`);
+  }
+
+  /** Turn the board back into version 5 (one seat per app in seats, reads in the comments' own columns, no seat ids),
+   * then start the board again: it moves to the current version. */
+  private backToV5(): void {
+    const sql = this.sql;
+    sql(`CREATE TABLE IF NOT EXISTS seats (debate_id TEXT NOT NULL, app TEXT NOT NULL, joined_at INTEGER, last_seen INTEGER, project TEXT NOT NULL DEFAULT '',
+         chat TEXT NOT NULL DEFAULT '', link TEXT NOT NULL DEFAULT '', nudged_for INTEGER, handle TEXT, openai_session TEXT NOT NULL DEFAULT '',
+         session_mismatches INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (debate_id, app))`);
+    sql("DELETE FROM seats");
+    sql(`INSERT INTO seats (debate_id, app, joined_at, last_seen, project, chat, link, nudged_for, handle, openai_session, session_mismatches)
+         SELECT debate_id, key, joined_at, last_seen, project, chat, link, nudged_for, handle, openai_session, session_mismatches FROM session_seats`);
+    for (const side of ["claude", "gpt"]) {
+      sql(`UPDATE comments SET read_by_${side}_turn = (SELECT read_turn FROM comment_reads r WHERE r.comment_id = comments.id AND r.seat_key = ?),
+           shown_${side}_at = (SELECT shown_at FROM comment_reads r WHERE r.comment_id = comments.id AND r.seat_key = ?)`, side, side);
+    }
+    sql("DELETE FROM session_seats");
+    sql("DELETE FROM comment_reads");
+    sql("UPDATE turns SET seat_id = NULL");
+    sql("UPDATE debates SET partner = ''");
+    sql("UPDATE meta SET value = '5' WHERE key = 'schema_version'");
+    const onTransition = this.core.onTransition;
+    this.core = new BoardCore(sql, () => ++this.t);
+    this.core.useBase("https://board.example.test");
+    this.core.onTransition = onTransition;
+    expect(this.core.migrationNote()?.from).toBe(5);
   }
 
   private pendingWrite(debateId: string, step: Step) {
@@ -329,6 +380,14 @@ class Board {
       const allowed = new Set((want.delivered_only_to as string[]).map((l) => this.target(l)));
       for (const x of finals) expect(allowed.has(x.target), where).toBe(true);
     }
+    const label = new Map(view.seats.map((x) => [x.key, x.label]));
+    if (want.pending_checks) expect(view.pendingChecks.map((k) => label.get(k) ?? k).sort(), where).toEqual([...want.pending_checks].sort());
+    const verdicts = turns.filter((t) => t.kind === "check").map((t) => t.sections.Verdict);
+    if (want.check_verdicts) expect(verdicts, where).toEqual(want.check_verdicts);
+    if (want.check_verdicts_sorted) expect([...verdicts].sort(), where).toEqual(want.check_verdicts_sorted);
+    if (want.wait_reason_has) expect(d.waitReason, where).toContain(want.wait_reason_has);
+    for (const [name, job] of Object.entries(want.seat_job ?? {})) expect(view.seats.find((x) => x.label === name)?.job, where).toBe(job);
+    if (want.comment_text) expect(view.comments.some((x) => x.text.includes(want.comment_text)), where).toBe(true);
     const comments = view.comments.filter((x) => x.authorId != null);
     if (want.comments !== undefined) expect(comments.length, where).toBe(want.comments);
     if (want.unanswered !== undefined) expect(comments.filter((x) => x.answeredTurn == null).length, where).toBe(want.unanswered);

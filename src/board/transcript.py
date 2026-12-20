@@ -7,7 +7,7 @@ import html
 from datetime import datetime
 
 from board.brief import Brief
-from board.models import DISPLAY, Comment, Debate, ToolCall, Turn
+from board.models import Comment, Debate, ToolCall, Turn
 from board.transitions import STATUS_WORDS  # one list of status words, shared with the cloud board
 
 
@@ -16,7 +16,9 @@ def _when(ts: float) -> str:
 
 
 def summary_line(debate: Debate) -> str:
-    if debate.status in ("waiting_limit", "waiting_approval") and debate.wait_reason:
+    if debate.status == "flagged":
+        return "Waiting for you: " + (debate.wait_reason or "a checker flagged the latest result").rstrip(".")
+    if debate.status in ("waiting_limit", "waiting_approval", "flagged") and debate.wait_reason:
         return debate.wait_reason.rstrip(".")  # e.g. "Waiting for the Claude usage limit, next try at 14:30"
     line = STATUS_WORDS.get(debate.status, debate.status)
     if debate.wait_reason and debate.status not in ("done", "stopped", "failed"):
@@ -30,7 +32,7 @@ def render(debate: Debate, turns: list[Turn], comments: list[Comment], calls: li
     brief = Brief.from_dict(debate.brief)
     out = [f"# {debate.title}\n",
            f"- Status: {summary_line(debate)}",
-           f"- Started from: {DISPLAY.get(debate.origin, debate.origin)}",
+           f"- Started from: {debate.name(debate.origin)}",
            f"- Client: {debate.client or 'none'}",
            f"- Rounds: up to {debate.settings.max_rounds}",
            f"- Created: {_when(debate.created_at)}\n"]
@@ -41,17 +43,19 @@ def render(debate: Debate, turns: list[Turn], comments: list[Comment], calls: li
     events: list[tuple[float, str]] = []
     for t in turns:
         if t.kind == "turn":
-            head = f"## Round {t.round}: {DISPLAY[t.author]} ({t.role})"
+            head = f"## Round {t.round}: {t.who} ({t.role})"
         elif t.kind == "conclusion":
-            head = f"## Conclusion, written by {DISPLAY[t.author]}"
+            head = f"## Conclusion, written by {t.who}"
         elif t.kind == "signoff":
-            head = f"## {DISPLAY[t.author]}'s sign-off"
+            head = f"## {t.who}'s sign-off"
         elif t.kind == "task":
-            head = f"## Task {t.round}, from {DISPLAY[t.author]}"
+            head = f"## Task {t.round}, from {t.who}"
         elif t.kind == "result":
-            head = f"## {DISPLAY[t.author]}'s result for task {t.round}"
+            head = f"## {t.who}'s result for task {t.round}"
+        elif t.kind == "check":
+            head = f"## {t.who}'s check of task {t.round}: {t.sections.get('Verdict', '')}"
         else:
-            head = f"## {DISPLAY[t.author]}'s review of task {t.round}: {t.sections.get('Verdict', '')}"
+            head = f"## {t.who}'s review of task {t.round}: {t.sections.get('Verdict', '')}"
         if t.superseded:
             head += " (superseded: the debate was extended after it)"
         body = [head, f"_{_when(t.finished_at)}_\n", t.content.strip()]
@@ -74,7 +78,7 @@ def render(debate: Debate, turns: list[Turn], comments: list[Comment], calls: li
         if c.author_id is None:
             head = f"Note from the board ({_when(c.created_at)})"
         else:
-            head = f"{comment_label(c)} · {comment_status(c, by_id)}"
+            head = f"{comment_label(c)} · {comment_status(c, by_id, debate.name)}"
         text = html.escape(" ".join(c.text.split()))
         events.append((c.created_at, f"> **{html.escape(head)}**: {text}\n"))
     for x in checks:  # every write check, allowed or blocked, with the grant it used (escaped: it quotes chats)

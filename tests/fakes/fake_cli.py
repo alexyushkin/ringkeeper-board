@@ -11,6 +11,9 @@ Actions: {"do": "turn", "agree": true, "issues": [], "points": 2}
          {"do": "crash"}    -> exit 1 with an error and no turn
          {"do": "hang", "seconds": 5}
          {"do": "apikey"}   -> Claude reports it is using an API key
+         {"do": "check", "verdict": "pass" | "fix" | "flag"}  -> a checker's verdict (a seat that runs on its own)
+Check steps (CONTEXT.md asks for "pass, fix or flag") are answered with a pass unless the action says otherwise;
+task steps are answered with a task, a result or an accepting review.
 Conclusion and sign-off steps are detected from CONTEXT.md and answered correctly unless the
 next action is "bad", "limit", "crash" or "hang".
 Team comments the turn must answer are answered under "Replies to comments" (quoting each comment's words, so a test
@@ -64,9 +67,22 @@ def answer(action: dict, context: str) -> str:
     return base_answer(action, context) + ("" if action.get("do") == "bad" else replies(action, context))
 
 
+CHECKS = {
+    "pass": "## Verdict\npass\n\n## Notes\nChecked every claim against the brief and the sources; all hold.\n",
+    "fix": "## Verdict\nfix\n\n## Notes\nOne price doesn't match the brief.\n\n## Changes\n- Make the croissant $3.50\n",
+    "flag": "## Verdict\nflag\n\n## Notes\nA health claim can't be checked; the user should decide.\n",
+}
+TASK_RESULT = ("## Result\nVersion from the board's own seat: six items with prices and allergy notes.\n\n"
+               "## Needs approval\n- none\n")
+
+
 def base_answer(action: dict, context: str) -> str:
     if action.get("do") == "bad":
         return "Looks good to me."
+    if action.get("do") == "check" or "pass, fix or flag" in context:
+        return CHECKS[action.get("verdict", "pass")]
+    if "Report in exactly this format" in context:
+        return TASK_RESULT
     if "Write the final conclusion" in context:
         return CONCLUSION
     if "sign off; if not, dissent" in context:

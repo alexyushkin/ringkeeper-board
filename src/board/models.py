@@ -5,16 +5,39 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal
 
-Author = Literal["claude", "gpt"]
-Status = Literal["open", "running", "waiting_limit", "waiting_approval", "paused", "finalizing", "done", "stopped", "failed"]
-TurnKind = Literal["turn", "conclusion", "signoff", "task", "result", "review"]
+Author = str  # a seat key: "claude" or "gpt" for a session's first seat of each app, "s2", "s3"... for more
+Status = Literal["open", "running", "waiting_limit", "waiting_approval", "in_review", "flagged", "paused", "finalizing",
+                 "done", "stopped", "failed"]
+TurnKind = Literal["turn", "conclusion", "signoff", "task", "result", "review", "check"]
+SeatKind = Literal["chat", "code", "agent", "headless", "person"]
 
-AUTHORS: tuple[Author, Author] = ("claude", "gpt")
+AUTHORS: tuple[str, str] = ("claude", "gpt")
 DISPLAY = {"claude": "Claude", "gpt": "ChatGPT"}
+# The author of the user's own pass or send-back from the board page (Accept anyway, Send back).
+USER_KEY = "user"
 
 
-def other(author: str) -> Author:
+def other(author: str) -> str:
     return "gpt" if author == "claude" else "claude"
+
+
+def key_name(key: str) -> str:
+    """A seat's name for texts when no label is known: the app for "claude" and "gpt", otherwise the key."""
+    return DISPLAY.get(key, key)
+
+
+def partner_of(d) -> str:
+    """The other debater, or the worker in a task session. Sessions from before multi-seat have none stored: then
+    it is the other app."""
+    partner = getattr(d, "partner", "") or ""
+    if partner:
+        return partner
+    return "gpt" if d.origin == "claude" else "claude" if d.origin == "gpt" else ""
+
+
+def opposite(d, key: str) -> str:
+    """The other debater."""
+    return partner_of(d) if key == d.origin else d.origin
 
 
 @dataclass
@@ -78,12 +101,27 @@ class SavedContext:
 
 @dataclass
 class Seat:
-    """One side of a debate and the chat holding it: the opening chat (every mode) or the chat that joined
-    (live debates and task sessions). The handle is the board-issued key the chat passes back on every call;
-    it is what identifies the chat, since neither app tells the board which chat is calling."""
+    """One seat in a session and who holds it: a chat window, Claude Code or another agent, a CLI the board runs
+    itself (the Docker board only), or a person on the board page. Each seat has its own id and a key ("claude" and
+    "gpt" for a session's first seat of each app, so older sessions keep theirs; "s2", "s3"... for more). The handle
+    is the board-issued key the chat passes back on every call; it is what identifies the chat, since neither app
+    tells the board which chat is calling."""
 
     debate_id: str
-    author: str  # claude | gpt
+    key: str
+    id: int | None = None
+    app: str = ""  # claude | gpt | person
+    kind: str = "chat"  # chat | code | agent | headless | person
+    label: str = ""
+    job: str = ""  # the user's instructions for this seat, in their exact words
+    job_by: str = ""  # who set it ("the Claude chat, quoting the Owner")
+    job_at: float | None = None
+    job_undo: str | None = None  # what it was before another seat changed it (JSON), for Undo on the page
+    gives_work: bool = False  # the four switches: the only things the board itself acts on
+    must_pass: bool = False
+    runs_headless: bool = False
+    sees_every_version: bool = False
+    user_id: int | None = None  # a person seat: who fills it
     joined_at: float | None = None  # None: that chat hasn't joined yet
     last_seen: float | None = None  # its last wait_for_turn or post_turn
     project: str = ""
@@ -94,10 +132,30 @@ class Seat:
     handle: str = ""  # board-issued key for this chat; empty until the side is taken
     openai_session: str = ""  # ChatGPT's x-openai-session when the side was taken: an extra check only
     session_mismatches: int = 0  # calls whose x-openai-session differed (logged, never refused)
+    # A seat the board runs on its own: failed tries in a row, usage-limit waits, and when it may try again.
+    failures: int = 0
+    limit_waits: int = 0
+    next_try_at: float = 0.0
+    wait_reason: str = ""
+    created_at: float = 0.0
+
+    def __post_init__(self):
+        if not self.app:
+            self.app = self.key if self.key in AUTHORS else "claude"
+        if not self.label:
+            self.label = key_name(self.key)
+
+    @property
+    def author(self) -> str:
+        return self.key
 
     @property
     def joined(self) -> bool:
         return self.joined_at is not None
+
+    @property
+    def headless(self) -> bool:
+        return self.kind == "headless" and self.runs_headless
 
 
 @dataclass
@@ -117,6 +175,12 @@ class Turn:
     finished_at: float = 0.0
     superseded: bool = False  # an earlier conclusion or sign-off, replaced when the user extended the debate
     id: int | None = None
+    seat_id: int | None = None  # the seat that posted it (none for the user's own check from the board page)
+    name: str = ""  # the seat's label when it was read ("Claude", "Claude Code", "Fact-checker")
+
+    @property
+    def who(self) -> str:
+        return self.name or key_name(self.author)
 
 
 @dataclass
@@ -132,11 +196,13 @@ class Comment:
     author_id: int | None = None  # None: a note the board added (an extension, a decision)
     author: str = ""  # the person's name, filled in when read
     author_role: str = ""  # Owner | Viewer | Commenter | Approver, when it was posted
-    addressed_to: str = "both"  # claude | gpt | both
+    addressed_to: str = "both"  # a seat key (claude, gpt, s3...) or both (every seat)
     mentions: list[int] = field(default_factory=list)  # teammates it @mentions, by user id
-    read_by: dict[str, int | None] = field(default_factory=lambda: {"claude": None, "gpt": None})
-    answered_turn: int | None = None  # the turn that answered it under "Replies to comments"
-    shown: dict[str, float | None] = field(default_factory=lambda: {"claude": None, "gpt": None})
+    read_by: dict[str, int | None] = field(default_factory=dict)  # seat key -> the turn that read it
+    answered_turn: int | None = None  # the turn that answered it under "Replies to comments" (0: needs no answer)
+    shown: dict[str, float | None] = field(default_factory=dict)  # seat key -> when it was put in front of it
+    via: str = ""  # posted by a chat quoting the user (post_as_me): "the Claude chat"
+    via_seat: str = ""  # that chat's seat key: it never has to answer words it posted itself
 
     @property
     def ref(self) -> str:
@@ -146,8 +212,10 @@ class Comment:
         return self.addressed_to in ("both", side)
 
     def needs_reply_from(self, side: str) -> bool:
-        """A person's comment addressed to this side (or to both) that no turn has answered yet."""
-        return self.author_id is not None and self.answered_turn is None and self.for_side(side)
+        """A person's comment addressed to this side (or to both) that no turn has answered yet, unless this side
+        posted it itself, quoting the user."""
+        return (self.author_id is not None and self.answered_turn is None and self.for_side(side)
+                and self.via_seat != side)
 
 
 @dataclass
@@ -189,6 +257,18 @@ class Debate:
     # Seconds the board was asleep or not running since the debate started (or was extended): its time limit
     # counts awake time only. Filled in from the sleeps table when the debate is read.
     asleep: float = 0.0
+    # The other debater, or the worker (a seat key). Sessions from before multi-seat have none stored: see partner_of.
+    partner: str = ""
+    # Task sessions: the seats that must pass results besides the lead and the worker, as (key, sees every version).
+    checkers: list[tuple[str, bool]] = field(default_factory=list)
+    # Each seat's label by key, and the user's own name under USER_KEY; filled in when the debate is read.
+    labels: dict[str, str] = field(default_factory=dict)
+
+    def name(self, key: str) -> str:
+        """How texts name a seat: its label ("Claude", "Claude Code", "Fact-checker"), or the app for older ones."""
+        if key == USER_KEY:
+            return self.labels.get(USER_KEY) or "the Owner"
+        return self.labels.get(key) or key_name(key)
 
 
 @dataclass

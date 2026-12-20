@@ -240,7 +240,7 @@ def test_a_copy_keeps_its_bytes_when_the_saved_context_goes(env):
     assert files.read_file(env.store, d, name="logo").images[0].data == png(700, 3)
 
 
-def test_the_board_file_moves_to_version_7_and_keeps_a_copy_first(tmp_path):
+def test_a_version_6_board_file_moves_up_and_keeps_a_copy_first(tmp_path):
     path = tmp_path / "board.db"
     Store(path)
     conn = sqlite3.connect(path)
@@ -249,8 +249,8 @@ def test_the_board_file_moves_to_version_7_and_keeps_a_copy_first(tmp_path):
     conn.commit()
     conn.close()
     store = Store(path)
-    assert SCHEMA_VERSION == 7
-    assert store.backup is not None and store.backup.name.startswith("board.before-v7-")
+    assert SCHEMA_VERSION >= 7
+    assert store.backup is not None and store.backup.name.startswith(f"board.before-v{SCHEMA_VERSION}-")
     assert store.files_bytes() == 0
     assert sqlite3.connect(store.backup).execute("SELECT name FROM sqlite_master WHERE name = 'files'").fetchone() is None
 

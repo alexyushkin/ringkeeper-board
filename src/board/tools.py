@@ -59,6 +59,8 @@ def _get(store: Store, debate_id: str) -> Debate:
 
 def now_line(store: Store, d: Debate, turns: list[Turn], now: float) -> str:
     """One sentence on what is happening right now."""
+    if d.status == "flagged" or (d.mode == "tasks" and d.status == "in_review"):
+        return live.status_line(store, d, None)
     if d.status in ("done", "stopped", "failed", "paused", "waiting_approval", "waiting_limit"):
         return summary_line(d) + "."
     st = next_step(d, turns, now=now)
@@ -70,23 +72,25 @@ def now_line(store: Store, d: Debate, turns: list[Turn], now: float) -> str:
     job = {"turn": f"the round {st.round} {st.role} turn", "conclusion": "the conclusion",
            "signoff": "the sign-off"}[st.kind]
     if d.next_run_at > now:
-        return f"Next: {DISPLAY[st.author]} writes {job} at {_clock(d.next_run_at)}. {d.wait_reason}".strip()
-    return f"{DISPLAY[st.author]} is writing {job} now (this usually takes 5 to 20 minutes)."
+        return f"Next: {d.name(st.author)} writes {job} at {_clock(d.next_run_at)}. {d.wait_reason}".strip()
+    return f"{d.name(st.author)} is writing {job} now (this usually takes 5 to 20 minutes)."
 
 
 def format_turn(n: int, t: Turn, limit: int = 6000) -> str:
     if t.kind == "turn":
-        head = f"Turn {n}: round {t.round}, {DISPLAY[t.author]} as {t.role}, agrees: {'yes' if t.agree else 'no'}"
+        head = f"Turn {n}: round {t.round}, {t.who} as {t.role}, agrees: {'yes' if t.agree else 'no'}"
     elif t.kind == "conclusion":
-        head = f"Turn {n}: the conclusion, written by {DISPLAY[t.author]}"
+        head = f"Turn {n}: the conclusion, written by {t.who}"
     elif t.kind == "signoff":
-        head = f"Turn {n}: {DISPLAY[t.author]}'s sign-off ({t.sections.get('Verdict', '')})"
+        head = f"Turn {n}: {t.who}'s sign-off ({t.sections.get('Verdict', '')})"
     elif t.kind == "task":
-        head = f"Turn {n}: task {t.round}, from {DISPLAY[t.author]}"
+        head = f"Turn {n}: task {t.round}, from {t.who}"
     elif t.kind == "result":
-        head = f"Turn {n}: {DISPLAY[t.author]}'s result for task {t.round}"
+        head = f"Turn {n}: {t.who}'s result for task {t.round}"
+    elif t.kind == "check":
+        head = f"Turn {n}: {t.who}'s check of task {t.round} ({t.sections.get('Verdict', '')})"
     else:
-        head = f"Turn {n}: {DISPLAY[t.author]}'s review of task {t.round} ({t.sections.get('Verdict', '')})"
+        head = f"Turn {n}: {t.who}'s review of task {t.round} ({t.sections.get('Verdict', '')})"
     body = t.content.strip()
     if len(body) > limit:
         body = body[:limit].rstrip() + "\n\n[cut here; the full turn is on the board page]"
@@ -100,7 +104,8 @@ def open_debate(store: Store, s: Settings, *, title: str, brief: dict, documents
                 invite: str | None, focus: str, max_rounds: int | None, mode: str, client: str | None,
                 caller_app: str | None, saved_contexts: list[str] | None = None,
                 notes: list[str] | None = None, other_chat: str = "", other_chat_link: str = "",
-                notifier=None, project: str = "", chat: str = "", session: str = "") -> str:
+                notifier=None, project: str = "", chat: str = "", session: str = "", other_app: str = "",
+                other_label: str = "") -> str:
     mode = mode or ("live" if s.live_only else "handoff")
     if mode == "handoff" and s.live_only:
         raise debates.DebateError("This board runs debates between your own chats only. Use mode 'live' (this "
@@ -121,15 +126,18 @@ def open_debate(store: Store, s: Settings, *, title: str, brief: dict, documents
         raise debates.DebateError(str(e)) from e
     docs = background + docs
     origin = caller_app if mode in ("live", "tasks") else pick_origin(invite, caller_app)
+    other_app = APP_NAMES.get((other_app or "").strip().lower(), "") if mode in ("live", "tasks") else ""
+    partner = (other_app if other_app and other_app != origin else "s2" if other_app else other(origin))
     try:
         d = debates.start_debate(store, s, title=title, brief=brief, origin=origin, mode=mode,
                                  client=client or None, focus=focus or "", documents=docs, max_rounds=max_rounds,
-                                 turn_interval=0 if mode in ("live", "tasks") else None)
+                                 turn_interval=0 if mode in ("live", "tasks") else None, partner=partner)
     except BriefError as e:
         raise debates.DebateError(str(e)) from e
     files.copy_from_contexts(store, d.id, saved_contexts)
     if mode in ("live", "tasks"):
-        seats = live.open_seats(store, s, d, other_chat, other_chat_link, notifier, project, chat, session)
+        seats = live.open_seats(store, s, d, other_chat, other_chat_link, notifier, project, chat, session,
+                                other_app or other(origin), other_label)
         vault.sync_debate(store, s, d.id)
         extra = ""
         if docs:
@@ -175,7 +183,7 @@ def get_status(store: Store, s: Settings, debate_id: str, now: float | None = No
     if ts:
         last = ts[-1]
         pos = " ".join(last.sections.get("Position", last.content).split())
-        lines.append(f"Latest: round {last.round}, {DISPLAY[last.author]} as {last.role}, agrees: "
+        lines.append(f"Latest: round {last.round}, {last.who} as {last.role}, agrees: "
                      f"{'yes' if last.agree else 'no'}. Position: {pos[:700]}{'…' if len(pos) > 700 else ''}")
         lines.append("Open issues: " + ("; ".join(last.open_issues) if last.open_issues else "none"))
     calls = store.tool_calls(d.id)
@@ -217,7 +225,7 @@ async def follow_debate(store: Store, s: Settings, debate_id: str, after_turn: i
     if d.status == "done":
         parts.append(f"The debate is done. {outcome_line(turns)} Call get_conclusion with debate_id \"{d.id}\" "
                      f"for the final answer, and report this outcome to the user as stated.")
-    elif d.status in ("stopped", "failed", "paused", "waiting_limit", "waiting_approval"):
+    elif d.status in ("stopped", "failed", "paused", "waiting_limit", "waiting_approval", "flagged"):
         parts.append(f"{summary_line(d)}. Board page: {board_link(s, d.id)}")
     else:
         if not new:
@@ -257,13 +265,13 @@ def _conclusion_text(store: Store, s: Settings, d: Debate) -> str:
                     "report the earlier conclusion as the result.\n\n" + get_status(store, s, debate_id))
         return ("The debate is not finished yet, so there is no conclusion.\n\n"
                 + get_status(store, s, debate_id))
-    out = [f"# Conclusion: {d.title}", outcome_line(turns), f"Written by {DISPLAY[conclusion.author]}.",
+    out = [f"# Conclusion: {d.title}", outcome_line(turns), f"Written by {conclusion.who}.",
            conclusion.content.strip()]
     if signoff:
         verdict = signoff.sections.get("Verdict")
         word = "signed off on it" if verdict == "sign-off" else "dissented"
         notes = signoff.sections.get("Notes", "").strip()
-        out.append(f"## {DISPLAY[signoff.author]} {word}\n\n{notes}")
+        out.append(f"## {signoff.who} {word}\n\n{notes}")
     rounds = max((t.round for t in turns if t.kind == "turn"), default=0)
     out.append(f"The debate took {rounds} round(s). Full transcript: {board_link(s, d.id)}")
     if not agreed(conclusion, signoff):
@@ -278,15 +286,15 @@ def outcome_line(turns: list[Turn]) -> str:
     conclusion, signoff = latest(turns, "conclusion"), latest(turns, "signoff")
     if not conclusion or not signoff:
         return ""
-    who = DISPLAY[signoff.author]
+    who = signoff.who
     notes = " ".join(signoff.sections.get("Notes", "").split())
     if signoff.sections.get("Verdict") != "sign-off":
-        return (f"OUTCOME: NOT FULLY AGREED. {who} DISSENTED from {DISPLAY[conclusion.author]}'s conclusion: "
+        return (f"OUTCOME: NOT FULLY AGREED. {who} DISSENTED from {conclusion.who}'s conclusion: "
                 f"{notes[:600]}")
     if not agreed(conclusion, signoff):
         left = " ".join(conclusion.sections.get("Unresolved disagreements", "").split())
         return f"OUTCOME: {who} signed off, but the conclusion lists unresolved points: {left[:600]}"
-    return f"OUTCOME: AGREED. {who} signed off on {DISPLAY[conclusion.author]}'s conclusion."
+    return f"OUTCOME: AGREED. {who} signed off on {conclusion.who}'s conclusion."
 
 
 def agreed(conclusion: Turn | None, signoff: Turn | None) -> bool:

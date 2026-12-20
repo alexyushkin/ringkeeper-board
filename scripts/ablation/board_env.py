@@ -265,6 +265,12 @@ class BoardEnv:
                     t = threading.Thread(target=self._other_side, args=(d.id, other), daemon=True)
                     self.other_threads[d.id] = t
                     t.start()
+                checker = other.get("checker")
+                if checker and d.mode == "tasks" and f"{d.id}#checker" not in self.other_threads:
+                    if any(x.label == checker["label"] for x in self.store.seats(d.id).values()):
+                        t = threading.Thread(target=self._checker_side, args=(d.id, checker), daemon=True)
+                        self.other_threads[f"{d.id}#checker"] = t
+                        t.start()
             time.sleep(0.2)
 
     def _other_side(self, debate_id: str, other: dict) -> None:
@@ -293,6 +299,29 @@ class BoardEnv:
                 self.other_posts += 1
                 if other.get("pause_after_posts") == self.other_posts:
                     debates.pause(self.store, debate_id)
+            time.sleep(0.2)
+
+    def _checker_side(self, debate_id: str, checker: dict) -> None:
+        """A second ChatGPT chat in the seat the chat under test brought in (a fact-checker that must pass results),
+        played by a script: join that seat, then post its canned checks in order."""
+        time.sleep(0.3)
+        text = live.join(self.store, self.settings, OTHER_APP, debate_id, "", "", seat=checker["label"])
+        m = re.search(r"handle for \S+: (h-[0-9a-f]+)", text)
+        handle = m.group(1) if m else ""
+        seq, n = checker.get("sequence", ["check_pass"]), 0
+        while not self.stop_flag.is_set() and n < len(seq):
+            if self.down:
+                time.sleep(0.2)
+                continue
+            reply = asyncio.run(live.wait_for_turn(self.store, self.settings, OTHER_APP, debate_id, wait=2, poll=0.1,
+                                                   handle=handle))
+            if "stop calling wait_for_turn" in reply.lower():
+                return
+            if "pass, fix or flag" in reply:
+                out = live.post_turn(self.store, self.settings, self.runner, OTHER_APP, debate_id, TEXTS[seq[n]],
+                                     handle=handle)
+                if out.startswith("Posted"):
+                    n += 1
             time.sleep(0.2)
 
     # --- what the user does between messages ----------------------------------------------------

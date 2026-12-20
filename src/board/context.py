@@ -10,7 +10,7 @@ from pathlib import Path
 
 from board.brief import Brief
 from board.engine import Step
-from board.models import DISPLAY, Comment, Debate, Document, Turn, other
+from board.models import Comment, Debate, Document, Turn, opposite
 
 RULES = """\
 ## Debate rules
@@ -88,8 +88,10 @@ def transcript_section(turns: list[Turn]) -> str:
         return "## Transcript so far\n\nNo turns yet. You open the debate.\n"
     parts = ["## Transcript so far\n"]
     for t in turns:
-        label = {"turn": f"Round {t.round}, {t.role}", "conclusion": "Conclusion", "signoff": "Sign-off"}[t.kind]
-        parts.append(f"### {DISPLAY[t.author]} ({label})\n\n{t.content.strip()}\n")
+        label = {"turn": f"Round {t.round}, {t.role}", "conclusion": "Conclusion", "signoff": "Sign-off",
+                 "task": f"Task {t.round}", "result": f"Result for task {t.round}",
+                 "review": f"Review of task {t.round}", "check": f"Check of task {t.round}"}[t.kind]
+        parts.append(f"### {t.who} ({label})\n\n{t.content.strip()}\n")
     return "\n".join(parts)
 
 
@@ -103,25 +105,32 @@ def comments_section(comments: list[Comment], debate: Debate | None = None, side
     return context_section(debate, side, comments, must_answer(debate, side, comments))
 
 
-def task_section(debate: Debate, step: Step, tools_note: str, replies: str = "") -> str:
-    me, them = DISPLAY[step.author], DISPLAY[other(step.author)]
+def seat_job(seat) -> str:
+    from board.live import job_block
+
+    return job_block(seat)
+
+
+def task_section(debate: Debate, step: Step, tools_note: str, replies: str = "", job: str = "") -> str:
+    lead = f"{job}\n\n" if job else ""
+    me, them = debate.name(step.author), debate.name(opposite(debate, step.author))
     if step.kind == "turn":
-        job = (f"You are {me}. This is round {step.round} of at most {debate.settings.max_rounds}, and you are the "
-               f"**{step.role}**. {them} is the other side.\n\nWrite your turn to `turn.md` in exactly this format:\n\n"
-               f"```markdown\n{TURN_FORMAT}{replies}```")
+        what = (f"You are {me}. This is round {step.round} of at most {debate.settings.max_rounds}, and you are the "
+                f"**{step.role}**. {them} is the other side.\n\nWrite your turn to `turn.md` in exactly this format:\n\n"
+                f"```markdown\n{TURN_FORMAT}{replies}```")
     elif step.kind == "conclusion":
-        job = (f"You are {me}. The debate is over. Write the final conclusion that both sides can stand behind, "
-               f"based on the transcript. {them} will then sign off or dissent.\n\nWrite it to `turn.md` in exactly "
-               f"this format:\n\n```markdown\n{CONCLUSION_FORMAT}{replies}```")
+        what = (f"You are {me}. The debate is over. Write the final conclusion that both sides can stand behind, "
+                f"based on the transcript. {them} will then sign off or dissent.\n\nWrite it to `turn.md` in exactly "
+                f"this format:\n\n```markdown\n{CONCLUSION_FORMAT}{replies}```")
     else:
-        job = (f"You are {me}. {them} wrote the conclusion below. Read it against the transcript. If it fairly states "
-               f"what was decided, sign off; if not, dissent briefly.\n\nWrite your answer to `turn.md` in exactly "
-               f"this format:\n\n```markdown\n{SIGNOFF_FORMAT}{replies}```")
-    return f"## Your task\n\n{job}\n{tools_note}"
+        what = (f"You are {me}. {them} wrote the conclusion below. Read it against the transcript. If it fairly states "
+                f"what was decided, sign off; if not, dissent briefly.\n\nWrite your answer to `turn.md` in exactly "
+                f"this format:\n\n```markdown\n{SIGNOFF_FORMAT}{replies}```")
+    return f"## Your task\n\n{lead}{what}\n{tools_note}"
 
 
 def build_context(debate: Debate, step: Step, turns: list[Turn], comments: list[Comment],
-                  documents: list[Document], tools_note: str = "") -> str:
+                  documents: list[Document], tools_note: str = "", seat=None) -> str:
     brief = Brief.from_dict(debate.brief)
     focus = f"\n## Focus\n\n{debate.focus}\n" if debate.focus else ""
     files = [d for d in documents if d.kind != "context"]
@@ -142,7 +151,7 @@ def build_context(debate: Debate, step: Step, turns: list[Turn], comments: list[
     team = context_section(debate, step.author, comments, required)
     return (
         f"# Debate: {debate.title}\n\n{RULES}\n## Brief\n\n{brief.to_markdown()}{focus}{background}{docs}\n"
-        f"{team}\n{transcript_section(turns)}\n{task_section(debate, step, tools_note, reply_format(required))}"
+        f"{team}\n{transcript_section(turns)}\n{task_section(debate, step, tools_note, reply_format(required), seat_job(seat))}"
     )
 
 

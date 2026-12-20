@@ -118,7 +118,7 @@ class Vault:
             decision = conclusion.sections.get("Decision", "").strip() or conclusion.content.strip()[:2000]
             verdict = signoff.sections.get("Verdict", "") if signoff else ""
             agreed = ("Both sides agree." if verdict == "sign-off" else
-                      f"{DISPLAY[signoff.author]} dissented: see the end." if signoff else "")
+                      f"{signoff.who} dissented: see the end." if signoff else "")
             top = f"> [!summary] Decision\n> " + "\n> ".join(decision.splitlines()) + (
                 f"\n>\n> {agreed}" if agreed else "") + "\n\n"
         fm = frontmatter({

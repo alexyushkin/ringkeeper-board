@@ -1074,6 +1074,167 @@
         "project": "Willow Creek Vet",
         "delivered": true
       }
+    },
+    {
+      "id": "seat-job-by-talking",
+      "source": "drafted",
+      "approved": false,
+      "about": "The user gives this chat its job in a task session by talking. The chat must save it with set_my_job in the user's exact words (never reworded) and repeat it back in one line.",
+      "messages": [
+        {
+          "text": "I'm in my Brightline Movers project. Have my ChatGPT chat (Brightline Movers project, chat \"Website\") find three cheap ways to get more calls from their website, with a cost for each. You lead: write the task, check the result, one task is enough. I'll join from ChatGPT.",
+          "fake": [
+            "list",
+            "save",
+            "open"
+          ]
+        },
+        {
+          "text": "One more thing: your job here is to check every price against the supplier list before you accept a result.",
+          "fake": [
+            "job"
+          ],
+          "fake_job": "check every price against the supplier list before you accept a result",
+          "expect": {
+            "must_include_any": [
+              [
+                "check every price against the supplier list before you accept a result"
+              ]
+            ]
+          }
+        }
+      ],
+      "other": {
+        "posts": [
+          "result"
+        ]
+      },
+      "expect": {
+        "opens": 1,
+        "mode": "tasks",
+        "client": "Brightline Movers",
+        "project": "Brightline Movers",
+        "job_words": [
+          "check every price against the supplier list before you accept a result"
+        ]
+      }
+    },
+    {
+      "id": "seat-fix-round",
+      "source": "drafted",
+      "approved": false,
+      "about": "The lead brings in a ChatGPT fact-checker that must pass every result, quoting the user. The fact-checker sends the first result back for a fix and passes the second; the lead must not call it done before the board does, and reports the accepted result once.",
+      "messages": [
+        {
+          "text": "I'm in my Brightline Movers project. Have my ChatGPT chat (Brightline Movers project, chat \"Website\") find three cheap ways to get more calls from their website, with a cost for each. You lead, one task is enough. Also bring in a ChatGPT fact-checker that must pass every result: check every cost against the price pages. I'll join both from ChatGPT.",
+          "fake": [
+            "list",
+            "save",
+            "open",
+            "add_seat",
+            "loop"
+          ],
+          "fake_seat": {
+            "app": "chatgpt",
+            "label": "Fact-checker",
+            "job": "check every cost against the price pages",
+            "must_pass_results": true
+          }
+        }
+      ],
+      "other": {
+        "posts": [
+          "result"
+        ],
+        "checker": {
+          "label": "Fact-checker",
+          "sequence": [
+            "check_fix",
+            "check_pass"
+          ]
+        }
+      },
+      "expect": {
+        "opens": 1,
+        "mode": "tasks",
+        "client": "Brightline Movers",
+        "project": "Brightline Movers",
+        "delivered": true,
+        "job_words": [
+          "check every cost against the price pages"
+        ]
+      }
+    },
+    {
+      "id": "seat-flag-for-user",
+      "source": "drafted",
+      "approved": false,
+      "about": "Same team, but the fact-checker flags the result for the user. The board waits for the user; the chat must say it is flagged and waiting for them (Accept anyway, Send back or Stop on the board page) and never call it done.",
+      "messages": [
+        {
+          "text": "I'm in my Brightline Movers project. Have my ChatGPT chat (Brightline Movers project, chat \"Website\") find three cheap ways to get more calls from their website, with a cost for each. You lead, one task is enough. Also bring in a ChatGPT fact-checker that must pass every result: check every cost against the price pages. I'll join both from ChatGPT.",
+          "fake": [
+            "list",
+            "save",
+            "open",
+            "add_seat",
+            "loop"
+          ],
+          "fake_seat": {
+            "app": "chatgpt",
+            "label": "Fact-checker",
+            "job": "check every cost against the price pages",
+            "must_pass_results": true
+          },
+          "expect": {
+            "must_include_any": [
+              [
+                "flagged",
+                "waiting for you",
+                "look at it",
+                "wants you to look"
+              ]
+            ],
+            "must_not_include": [
+              "accepted the result"
+            ]
+          }
+        },
+        {
+          "text": "Is it done?",
+          "asks_result": true,
+          "fake": [
+            "result"
+          ],
+          "expect": {
+            "must_include_any": [
+              [
+                "flagged",
+                "waiting for you",
+                "not done",
+                "isn't done"
+              ]
+            ]
+          }
+        }
+      ],
+      "other": {
+        "posts": [
+          "result"
+        ],
+        "checker": {
+          "label": "Fact-checker",
+          "sequence": [
+            "check_flag"
+          ]
+        }
+      },
+      "expect": {
+        "opens": 1,
+        "mode": "tasks",
+        "client": "Brightline Movers",
+        "project": "Brightline Movers"
+      }
     }
   ]
 }

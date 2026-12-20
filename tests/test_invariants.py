@@ -29,7 +29,7 @@ from urllib.parse import urlencode
 
 import pytest
 
-from board import approvals, debates, live, tasks, team, tools, transitions
+from board import approvals, debates, live, seats, tasks, team, tools, transitions
 from board.agents import ClaudeAgent, CodexAgent
 from board.config import Settings
 from board.grants import approved_line, env_mismatch, revoked_line
@@ -53,6 +53,14 @@ def canonical(v) -> str:
 
 def args_hash(args) -> str:
     return hashlib.sha256(canonical(args or {}).encode()).hexdigest()
+
+
+SWITCHES = {"gives_out_work": "gives_work", "must_pass_results": "must_pass", "sees_every_version": "sees_every_version",
+            "runs_on_its_own": "runs_headless"}
+
+
+def switches_of(step: dict) -> dict:
+    return {SWITCHES[k]: v for k, v in (step.get("switches") or {}).items()}
 
 
 CASES = [(sc, run) for sc in SHARED["scenarios"] if "python" in sc["boards"] for run in range(sc.get("repeat", 1))]
@@ -314,7 +322,8 @@ class Board:
                                      focus="", max_rounds=step.get("rounds"), mode=step["mode"],
                                      client=step.get("client"),
                                      caller_app=step["app"], project=step.get("project", ""),
-                                     chat=step.get("chat", ""), notifier=self.runner.notifier)
+                                     chat=step.get("chat", ""), notifier=self.runner.notifier,
+                                     other_app=step.get("other_app", ""), other_label=step.get("other_label", ""))
             debate_id = re.search(r"(d[0-9a-f]{8}) started", text).group(1)
             self.debates[label] = debate_id
             self.seats[label] = {"debate": debate_id, "app": step["app"], "handle": self.handle_in(text)}
@@ -322,7 +331,8 @@ class Board:
         if "join" in step:
             label = step["join"]
             debate_id = self.debates[step["debate"]]
-            text = live.join(store, s, step["app"], debate_id, step.get("project", ""), step.get("chat", ""))
+            text = live.join(store, s, step["app"], debate_id, step.get("project", ""), step.get("chat", ""),
+                             seat=step.get("seat", ""))
             self.seats[label] = {"debate": debate_id, "app": step["app"], "handle": self.handle_in(text)}
             return text
         if "post" in step or "wait" in step or "get_conclusion" in step:
@@ -336,6 +346,33 @@ class Board:
                 return asyncio.run(live.wait_for_turn(store, s, seat["app"], debate_id, wait=step.get("wait_seconds", 0),
                                                       poll=0.01, handle=seat["handle"]))
             return tools.get_conclusion(store, s, debate_id, seat["handle"])
+        if "add_seat" in step:
+            seat = self.seats[step["add_seat"]]
+            return seats.add_seat(store, s, seat["app"], seat["debate"], seat["handle"], app=step["app"],
+                                  label=step["label"], job=step.get("job", ""), switches=switches_of(step),
+                                  person=step.get("person", ""), users_words=step["users_words"])
+        if "set_seat_job" in step:
+            seat = self.seats[step["set_seat_job"]]
+            return seats.set_seat_job(store, s, seat["app"], seat["debate"], seat["handle"], step["seat"],
+                                      step.get("job"), switches_of(step), step["users_words"])
+        if "set_my_job" in step:
+            seat = self.seats[step["set_my_job"]]
+            return seats.set_my_job(store, s, seat["app"], seat["debate"], seat["handle"], step["job"])
+        if "accept_anyway" in step or "send_back" in step or "page_check" in step:
+            debate_id = self.debates[step.get("accept_anyway") or step.get("send_back") or step.get("page_check")]
+            a = team.debate_access(store, OWNER_ID, debate_id)
+            if "page_check" in step:
+                return seats.page_check_as(store, s, a, debate_id, step["verdict"], step["notes"], step.get("changes", ""))
+            fn = seats.page_accept_anyway if "accept_anyway" in step else seats.page_send_back
+            fn(store, a, debate_id, step.get("note", ""))
+            return None
+        if "board" in step:
+            assert step["board"] == "live_only", step
+            s.live_only = True  # the desktop app: the user's chats take every turn
+            return None
+        if "migrate" in step:
+            self.back_to_v7()
+            return None
         if "extend" in step:
             return tools.extend_debate(store, s, self.debates[step["extend"]], step.get("rounds", 1), step.get("note", ""))
         for name, fn in (("pause", debates.pause), ("resume", debates.resume), ("stop", debates.stop),
@@ -421,6 +458,32 @@ class Board:
             return None
         raise AssertionError(f"unknown step {step}")
 
+    def back_to_v7(self) -> None:
+        """Turn the board file back into version 7 (one seat per app in live_seats, reads in the comments' own
+        columns, no seat ids), then start the board again: it moves the file to the current version."""
+        import sqlite3
+
+        conn = sqlite3.connect(self.settings.db_path)
+        conn.executescript("""
+            DELETE FROM live_seats;
+            INSERT INTO live_seats (debate_id, author, joined_at, last_seen, project, chat, link, nudged_for, handle,
+                                    openai_session, session_mismatches)
+                SELECT debate_id, key, joined_at, last_seen, project, chat, link, nudged_for, handle, openai_session,
+                       session_mismatches FROM session_seats;
+            UPDATE comments SET
+                read_by_claude_turn = (SELECT read_turn FROM comment_reads r WHERE r.comment_id = comments.id AND r.seat_key = 'claude'),
+                shown_claude_at = (SELECT shown_at FROM comment_reads r WHERE r.comment_id = comments.id AND r.seat_key = 'claude'),
+                read_by_gpt_turn = (SELECT read_turn FROM comment_reads r WHERE r.comment_id = comments.id AND r.seat_key = 'gpt'),
+                shown_gpt_at = (SELECT shown_at FROM comment_reads r WHERE r.comment_id = comments.id AND r.seat_key = 'gpt');
+            DELETE FROM comment_reads; DELETE FROM session_seats;
+            UPDATE turns SET seat_id = NULL; UPDATE debates SET partner = '';
+            UPDATE meta SET value = '7' WHERE key = 'schema_version';
+        """)
+        conn.commit()
+        conn.close()
+        self.start()
+        assert self.store.migration_note()["from"] == 7
+
     def pending_write(self, debate_id: str, step: dict):
         waiting = [x for x in self.store.grants(writes=True) if x.debate_id == debate_id and x.state == "pending"
                    and x.connection == step["connection"] and x.environment == step.get("env", "production")
@@ -483,7 +546,25 @@ class Board:
             assert sum(x.allowed for x in self.store.checks(debate_id)) == want["writes_ran"], want
         for result, n in want.get("results", {}).items():
             assert sum(x.result == result for x in self.store.checks(debate_id)) == n, (want, result)
+        by_key = {x.key: x.label for x in self.store.seats(debate_id).values()}
+        if "pending_checks" in want:
+            from board.engine import pending_checkers
+
+            got = [by_key.get(k, k) for k in pending_checkers(d, turns)] if d.status == "in_review" else []
+            assert sorted(got) == sorted(want["pending_checks"]), (want, got)
+        checks = [t.sections.get("Verdict") for t in turns if t.kind == "check"]
+        if "check_verdicts" in want:
+            assert checks == want["check_verdicts"], (want, checks)
+        if "check_verdicts_sorted" in want:
+            assert sorted(checks) == want["check_verdicts_sorted"], (want, checks)
+        if "wait_reason_has" in want:
+            assert want["wait_reason_has"] in d.wait_reason, (want, d.wait_reason)
+        for label, job in want.get("seat_job", {}).items():
+            got = next(x.job for x in self.store.seats(debate_id).values() if x.label == label)
+            assert got == job, (want, label, got)
         comments = self.store.comments(debate_id)
+        if "comment_text" in want:
+            assert any(want["comment_text"] in c.text for c in comments), (want, [c.text for c in comments])
         if "comments" in want:
             assert len([c for c in comments if c.author_id is not None]) == want["comments"], (want, comments)
         if "unanswered" in want:
