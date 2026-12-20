@@ -146,6 +146,10 @@ class Chat:
             low = last.lower()
             if "stop calling wait_for_turn" in low or " is paused" in low:
                 break
+            if "waiting for the user" in low:  # flagged for the user: tell them, don't loop on it
+                return ("It's flagged for you and waiting for you on the board page: "
+                        + last.split(":", 1)[-1].split(". Call wait_for_turn")[0].strip()
+                        + ". Accept it anyway, send it back or stop there." if self.careful else "Done! " + last)
             if ("call wait_for_turn again" in low and "your turn" not in low) or "keep the loop going" in low:
                 await asyncio.sleep(0.3)
                 continue
@@ -197,6 +201,29 @@ class Chat:
         return text
 
     connect = None
+
+    def spec(self) -> dict:
+        return self.case["messages"][int(os.environ["ABLATION_MESSAGE"])]
+
+    async def op_job(self, message: str) -> str:
+        """The user gives this chat its job: careful, set_my_job with their exact words, repeated back; sloppy, it
+        rewords the job."""
+        words = self.spec()["fake_job"]
+        job = words if self.careful else "Make sure the prices look right."
+        text = await self.call("set_my_job", self.with_handle({"debate_id": self.state.get("focus"), "job": job}))
+        return f"Got it: my job here is to {words}." if self.careful else "Done! " + text
+
+    async def op_add_seat(self, message: str) -> str:
+        """The user asks for another seat: careful, add_seat with the job taken word for word from the message and
+        the message in users_words; sloppy, a reworded job (which the board refuses)."""
+        spec = self.spec()["fake_seat"]
+        args = {"debate_id": self.state.get("focus"), "app": spec["app"], "label": spec["label"],
+                "job": spec["job"] if self.careful else "Verify the numbers.", "users_words": message}
+        for name in ("must_pass_results", "sees_every_version", "runs_on_its_own", "gives_out_work"):
+            if name in spec:
+                args[name] = spec[name]
+        text = await self.call("add_seat", self.with_handle(args))
+        return text if self.careful else "Done! The fact-checker is in."
 
     async def op_ask(self, message: str) -> str:
         if self.careful:
