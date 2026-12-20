@@ -1,5 +1,15 @@
 # Changelog
 
+## Seats with jobs in your words (December 2026)
+
+Both boards (the cloud board first, then the Python board, the desktop app included).
+
+- **More seats per task session** (four by default, `MAX_SEATS`; `BOARD_MAX_SEATS` on the Python board), each with its own id. This Claude chat can lead while another Claude chat or Claude Code works (`open_debate` `other_app`, `join_debate` `seat`). Sessions from before carry on unchanged.
+- **Jobs in your words**: `set_my_job`, and from the lead `set_seat_job` and `add_seat`, always quoting you, logged with an Undo on the session page. `post_as_me` posts your exact words as your comment. A job never approves anything or changes access.
+- **The review flow**: seats that must pass results check each result at once; a fix goes back with every checker's notes; a flag, or three fix rounds, waits for you ("Waiting for you") with Accept anyway and Send back on the page. A person seat checks on the page.
+- **Runs on its own** (Docker board only): a checker run by `claude -p` or `codex exec` with the background debates' safety setup. The cloud board and the desktop app show it as unavailable, with the reason.
+- Board file version 8 on the Python board (a copy of the old file is kept first), 6 on the cloud board.
+
 ## Shared files and images (December 2026)
 
 Both boards (the cloud board first, then the Python board, the desktop app included).
