@@ -221,3 +221,19 @@ Production deploys of the cloud board (`ringkeeper-board` on Cloudflare), newest
   2. Deploy that branch (`npx wrangler deploy` in `cloud/`) and call the method once. The next request opens the board as it was a minute before the deploy. Anything written after that point is gone.
   3. Keep the logged `undo` bookmark: restoring to it undoes the restore.
   4. Deploy `e2cea49c` again: `npx wrangler rollback e2cea49c-4f80-44fc-9983-12672da501b4`.
+
+### 2026-12-20: shared files and images, multi-seat with jobs (PR 15), board version 4 to 6
+
+- **Live before:** Worker version `84e2fdae-bfa8-4c6f-8f92-a1d9d4cf2c8c`, deployed 2026-12-20 09:43 UTC, board version 4.
+- **Deployed:** `main` at `b9c8442` (with this entry, the next commit), at 2026-12-20T15:41:26Z, as Worker version `1b9d637f-8980-4fb0-8a75-b56051b36761`.
+- **Checked first:** on a temporary copy (`ringkeeper-board-bench`, deleted afterwards with its sign-in storage), with the chat tools and page uploads now running inside the Durable Object: 1 to 2 ms of CPU per request in the Worker; in the board's storage 31 to 33 ms to store a 1.3 MB image or a 4.7 MB page upload, 51 ms to show 4 images, 2 to 5 ms per step of a result checked by 4 seats. A call over 4 MB gets a plain answer (the MCP library's limit).
+- **Backup:** Cloudflare can restore the board's storage to any point in the last 30 days. On its first start the new code copied every table to `backup_v4_*` tables and logged `board_migrated` (meta `migration_v6`).
+- **Counts on first start** (5 ms of CPU): before, 1 debate, 4 turns, 0 saved contexts; after, 2 seats with their own ids, 4 turns linked to their seat, 0 files, 0 comment reads. The copy is in `backup_v4_*`.
+- **Checks after the deploy:** the smoke suite's checks without sign-in all passed; a write check with a made-up key was refused (401); no errors in the log.
+- **Roll back the code:** `npx wrangler rollback 84e2fdae-bfa8-4c6f-8f92-a1d9d4cf2c8c` (in `cloud/`). The old code finds board version 6, skips its migration and ignores the new tables, but it reads seats from the old `seats` table, which stopped changing at this deploy; restore the data too for a clean rollback:
+- **Restore the data** to just before the deploy:
+  1. On a branch from `02a2b44` (the code of `84e2fdae`), add a one-off method to the `Board` Durable Object, reachable only signed in to the board, that runs `const b = await this.ctx.storage.getBookmarkForTime(Date.parse("2026-12-20T15:41:26Z") - 60_000); const undo = await this.ctx.storage.onNextSessionRestoreBookmark(b); this.ctx.abort();`, and logs `undo`.
+  2. Deploy that branch (`npx wrangler deploy` in `cloud/`) and call the method once. The next request opens the board as it was a minute before the deploy. Anything written after that point is gone.
+  3. Keep the logged `undo` bookmark: restoring to it undoes the restore.
+  4. Deploy `84e2fdae` again: `npx wrangler rollback 84e2fdae-bfa8-4c6f-8f92-a1d9d4cf2c8c`.
+- **Desktop app (this PC):** rebuilt from `b9c8442` and restarted at 15:43 UTC; its board file went from version 4 to 8 (copy kept as `board.before-v8-20261220-104337.db` in `%LOCALAPPDATA%\Ringkeeper Board`; 8 seats, 18 turns linked). The previous program is kept as `dist\RingkeeperBoard.previous.exe`.
