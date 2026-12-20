@@ -1,5 +1,15 @@
 # Changelog
 
+## Shared files and images (December 2026)
+
+Both boards (the cloud board first, then the Python board, the desktop app included).
+
+- **`share_file`, `list_files`, `read_file`, `compare_versions`**: a chat puts an image, a spec, a draft or a Google file's link in a session or saved context, and the user's other chats read it. Images come back as images the chat sees, at most 4 per call. Every version of a name is kept.
+- **ChatGPT images** go in as a file input (`openai/fileParams`); other chats can send base64. Images are recognised by their bytes, and an SVG is cleaned of scripts and external links. Google files are kept as a link only.
+- **Limits**: 5 MB per image and 1 GB in all (`BOARD_MAX_IMAGE_MB`, `BOARD_MAX_FILES_MB`; `MAX_IMAGE_MB`, `MAX_FILES_MB` on the cloud board), 1 MB per text file.
+- **Files panel** on the session page (thumbnails, versions, download, drop or paste to add), and the Owner can delete a finished session with its files.
+- Board file version 7 on the Python board (a copy of the old file is kept first), 5 on the cloud board.
+
 ## Always-on agents (December 2026)
 
 Python board (Docker and desktop app). The cloud board is unchanged.

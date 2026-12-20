@@ -8,6 +8,7 @@ import pytest
 
 from board import debates, tasks, transitions
 from board.agents import CodexAgent
+from board.store import SCHEMA_VERSION
 from board.transitions import TransitionRefused
 from conftest import GOOD_BRIEF
 
@@ -104,7 +105,7 @@ def test_an_old_board_file_moves_to_the_new_statuses(tmp_path):
     store = Store(path)
     assert [store.get_debate(f"d0000000{i}").status for i in (1, 2, 3)] == ["waiting_approval", "waiting_limit", "paused"]
     # It kept a copy of the old file first, untouched by the migration.
-    assert store.backup is not None and store.backup.name.startswith("board.before-v6-")
+    assert store.backup is not None and store.backup.name.startswith(f"board.before-v{SCHEMA_VERSION}-")
     old = sqlite3.connect(store.backup)
     assert old.execute("SELECT status FROM debates ORDER BY id").fetchall() == [("paused",), ("running",), ("paused",)]
     assert old.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone() == ("3",)

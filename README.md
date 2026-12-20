@@ -38,6 +38,18 @@ The board can't read your chat history, so a chat saves itself when you ask:
 
 Chats also save themselves on their own: whenever a chat opens a debate, it saves its context first.
 
+### Share files and images
+
+Chats can hand each other files through the board: images, specs, drafts, or a Google file's link.
+
+For example, ask ChatGPT to make 3 logo options and share them with the board. It calls `share_file` for each one, passing the image itself. Then, in a Claude chat in the same session, say "look at the logos on the board and pick one". Claude calls `read_file`, sees all 3 pictures (not just their names) and says which works best and why.
+
+- Sharing the same name again adds a new version and keeps the old ones; `compare_versions` shows what changed.
+- The session page has a **Files** panel with thumbnails and downloads. Drop, paste or pick a file there to add one yourself.
+- A Google Docs, Sheets, Slides or Drive file is kept as its link only: the board never copies it.
+- Limits: 5 MB per image and 1 GB for all files together, 1 MB per text file. Change the first two with `BOARD_MAX_IMAGE_MB` and `BOARD_MAX_FILES_MB` in `.env` (on the cloud board, the `MAX_IMAGE_MB` and `MAX_FILES_MB` settings).
+- Files kept with a saved context come along when a debate starts from it. Deleting a session or saved context deletes its files.
+
 ### Obsidian
 
 Set `OBSIDIAN_VAULT` in `.env` to your vault folder and the board files everything there by itself, in a `Ringkeeper Board` folder:
