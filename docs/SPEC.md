@@ -194,3 +194,18 @@ Production deploys of the cloud board (`ringkeeper-board` on Cloudflare), newest
   2. Deploy that branch (`npx wrangler deploy` in `cloud/`) and call the method once. The next request opens the board as it was a minute before the deploy. Anything written after that point is gone.
   3. Keep the logged `undo` bookmark: restoring to it undoes the restore.
   4. Deploy `e700434e` again: `npx wrangler rollback e700434e-ef6a-4e39-8a12-6330f13b0468`.
+
+### 2026-12-20: team rooms, retention and the empty-form fix (PRs 10, 11 and 13), board version 3 to 4
+
+- **Live before:** Worker version `e2cea49c-4f80-44fc-9983-12672da501b4`, deployed 2026-12-16 10:10 UTC, board version 3.
+- **Deployed:** `main` at `6e9fa10` (with this entry, the next commit), at 2026-12-20T09:43:51Z, as Worker version `84e2fdae-bfa8-4c6f-8f92-a1d9d4cf2c8c`. PRs 12 and 14 on `main` changed only the Python board and the desktop app.
+- **Checked first:** on a temporary copy (`ringkeeper-board-bench`, deleted afterwards with its sign-in storage), the full smoke suite and a team-pages probe passed. The CPU per request on a warm pass peaked at 6 ms; the slowest request on a fresh copy was 27 ms, its board part 2 ms. The probe found that Stop, Pause, Resume and Finish answered 500 to a POST with no form body; PR 13 fixed that before this deploy.
+- **Backup:** the board's storage is one SQLite-backed Durable Object (`Board`, name `main`), which Cloudflare can restore to any point in the last 30 days. On its first start the new code copied every table to `backup_v3_*` tables in the same storage and logged `board_migrated` (also kept in the board's meta as `migration_v4`).
+- **Counts on first start** (from `board_migrated` at 2026-12-20T09:44:27Z, 11 ms of CPU once, with the board starting up): before, 1 debate, 4 turns, 0 saved contexts, 0 task sessions with an old approval, 0 waiting for approval; after, 0 grant rows from task steps and 0 sessions left with the old approval fields. The copy is in `backup_v3_*`.
+- **Checks after the deploy:** the smoke suite's checks without sign-in all passed; a write check and an outcome report with a made-up key were refused (401).
+- **Roll back the code:** `npx wrangler rollback e2cea49c-4f80-44fc-9983-12672da501b4` (in `cloud/`). The old code finds board version 4, skips its own migration and ignores the team tables and new note columns, so it should open the board as it is; this was not tried. For the data as it was before the deploy, restore it:
+- **Restore the data** to just before the deploy:
+  1. On a branch from `078a132` (the code of `e2cea49c`), add a one-off method to the `Board` Durable Object, reachable only signed in to the board, that runs `const b = await this.ctx.storage.getBookmarkForTime(Date.parse("2026-12-20T09:43:51Z") - 60_000); const undo = await this.ctx.storage.onNextSessionRestoreBookmark(b); this.ctx.abort();`, and logs `undo`.
+  2. Deploy that branch (`npx wrangler deploy` in `cloud/`) and call the method once. The next request opens the board as it was a minute before the deploy. Anything written after that point is gone.
+  3. Keep the logged `undo` bookmark: restoring to it undoes the restore.
+  4. Deploy `e2cea49c` again: `npx wrangler rollback e2cea49c-4f80-44fc-9983-12672da501b4`.
