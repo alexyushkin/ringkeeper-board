@@ -18,7 +18,7 @@ export type BoardApi = {
   [K in "signInLocked" | "wrongPassword" | "rightPassword" | "sessionOk" | "isTeammate" | "myClients" | "listView" | "topic" | "sendTest"
     | "contextsView" | "deleteContextAs" | "grantsViewAs" | "newCheckKey" | "decideWriteAs" | "revokeAs" | "debateView" | "comment"
     | "control" | "decideSteps" | "person" | "clients" | "teamView" | "addClient" | "renameClient" | "invite" | "setRole" | "remove"
-    | "signInFor" | "signInLink" | "linkInfo" | "useLink" | "updatePerson" | "email" | "fileForPage" | "shareFileAs" | "deleteDebateAs" | "setSeatAs" | "undoJobAs" | "acceptAnywayAs" | "sendBackAs" | "checkAs"]: (...args: any[]) => Maybe<any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+    | "signInFor" | "signInLink" | "linkInfo" | "useLink" | "updatePerson" | "email" | "fileForPage" | "shareFileFromForm" | "deleteDebateAs" | "setSeatAs" | "undoJobAs" | "acceptAnywayAs" | "sendBackAs" | "checkAs"]: (...args: any[]) => Maybe<any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 };
 
 const redirect = (to: string, headers = new Headers()) => {
@@ -181,12 +181,8 @@ export async function boardPages(request: Request, b: BoardApi, password: string
       const r: PageResult = await b.deleteDebateAs(uid, id);
       return r.ok ? redirect("/?done=deleted") : failed(r, owner, `/d/${id}`);
     }
-    const form = await formOf(request);
-    const file = form.get("file");
     const view = async (error: string) => { const v = await b.debateView(id, uid); return v ? debatePage(v, error) : notFound(owner); };
-    if (!file || typeof file === "string") return view("Pick a file to add.");
-    const name = String(form.get("name") ?? "").trim() || (file as File).name || "file";
-    const r: PageResult<string> = await b.shareFileAs(uid, id, name, new Uint8Array(await (file as File).arrayBuffer()), String(form.get("note") ?? ""), base);
+    const r: PageResult<string> = await b.shareFileFromForm(uid, id, request, base);
     if (!r.ok) return r.kind === "invalid" ? view(r.message) : failed(r, owner, `/d/${id}`);
     return redirect(`/d/${id}`);
   }

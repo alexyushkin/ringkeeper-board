@@ -14,6 +14,10 @@ export { DEFAULT_ROUNDS, ROUNDS_CAP } from "./core";
 export type { CheckAnswer, DebateView, SavedContext } from "./core";
 
 const NTFY = "https://ntfy.sh";
+/** The chat tools take at most 4 MB per call (the MCP library's limit for today's apps). A bigger call gets a plain answer. */
+const MCP_BODY_LIMIT = 4 * 1024 * 1024;
+const TOO_BIG = "That call is more than 4 MB, so the board couldn't take it. An image sent as data_base64 can be up to about 3 MB. " +
+  "For a bigger one: in ChatGPT pass the image itself as file, or ask the user to drop it into the Files panel on the session page (up to the board's image limit).";
 const CHECK_EVERY = 60_000;
 
 /** Pushes a message to the board's private ntfy topic. Returns false when it didn't go through. */
@@ -82,6 +86,11 @@ export class Board extends DurableObject<Env> {
     if (!this.mcp || this.mcp.origin !== origin) this.mcp = { origin, handle: createMcpHandler(() => createServer(origin, () => this)) };
     const ctx = { waitUntil: (p: Promise<unknown>) => this.ctx.waitUntil(p), passThroughOnException() {}, props } as unknown as ExecutionContext;
     const session = (request.headers.get("x-openai-session") ?? "").slice(0, 200);
+    if (request.method === "POST" && Number(request.headers.get("content-length") ?? 0) > MCP_BODY_LIMIT) {
+      let id: unknown = null;
+      try { id = ((await request.json()) as { id?: unknown }).id ?? null; } catch { /* not JSON */ }
+      return Response.json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: TOO_BIG }], isError: true } });
+    }
     return requestInfo.run({ openaiSession: session }, () => this.mcp!.handle(request, this.env, ctx));
   }
 
@@ -191,6 +200,15 @@ export class Board extends DurableObject<Env> {
   revokeAs(userId: number, id: number, base: string) { return this.run(base, () => asResult(() => this.core.pageRevoke(userId, id))); }
   deleteContextAs(userId: number, id: number) { return asResult(() => this.core.pageDeleteContext(userId, id)); }
   fileForPage(userId: number, fileId: number) { return asResult(() => this.core.fileForPage(userId, fileId)); }
+  /** A file dropped on the session page: the form is read here, not in the Worker (a few MB of form takes more than its 10 ms). */
+  async shareFileFromForm(userId: number, id: string, request: Request, base: string) {
+    let form: FormData;
+    try { form = await request.formData(); } catch { return { ok: false as const, kind: "invalid" as const, message: "Pick a file to add." }; }
+    const file = form.get("file");
+    if (!file || typeof file === "string") return { ok: false as const, kind: "invalid" as const, message: "Pick a file to add." };
+    const name = String(form.get("name") ?? "").trim() || (file as File).name || "file";
+    return this.shareFileAs(userId, id, name, new Uint8Array(await (file as File).arrayBuffer()), String(form.get("note") ?? ""), base);
+  }
   shareFileAs(userId: number, id: string, name: string, bytes: Uint8Array, note: string, base: string) {
     return this.run(base, () => asResult(() => this.core.pageShareFile(userId, id, name, bytes, note, this.limits())));
   }
