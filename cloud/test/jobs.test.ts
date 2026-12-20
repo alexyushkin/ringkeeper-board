@@ -245,3 +245,19 @@ describe("jobs in the user's words", () => {
     expect(() => core.addSeat("claude", id, lead, { app: "gpt", label: "Fifth", switches: {}, usersWords: "one more" })).toThrow("already has 4 seats");
   });
 });
+
+describe("pausing during checks", () => {
+  it("resuming goes back to being checked, or to waiting for the user", async () => {
+    const { id, worker, fact } = await team();
+    core.postTurn("claude", id, result(1), worker);
+    core.pause(id);
+    core.resume(id);
+    expect(status(id)).toBe("in_review");
+    core.postTurn("gpt", id, FLAG, fact);
+    core.pause(id);
+    core.resume(id);
+    expect(status(id)).toBe("flagged");
+    expect(core.debateView(id)!.debate.waitReason).toBe("Fact-checker wants you to look at this.");
+    expect(await core.waitForTurn("gpt", id, 0, fact)).toContain("Waiting for the user: Fact-checker wants you to look at this. They accept it anyway");
+  });
+});

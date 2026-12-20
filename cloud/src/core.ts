@@ -1427,6 +1427,9 @@ export class BoardCore {
   }
 
   private approvalWaitText(d: Debate): string {
+    if (d.status === "flagged") {
+      return `Waiting for the user: ${d.waitReason.replace(/\.$/, "")}. They accept it anyway, send it back or stop on the board page; it is not done. Call wait_for_turn again with debate_id "${d.id}"; keep the loop going.`;
+    }
     return `${d.waitReason}. The user approves or declines on the board page. Call wait_for_turn again with debate_id "${d.id}"; keep the loop going.`;
   }
 
@@ -1743,8 +1746,9 @@ export class BoardCore {
       if (st && st.author === me) {
         const text = this.yourTurn(d, st, turns, me);
         const last = turns[turns.length - 1];
-        if (d.mode === "tasks" && st.kind === "review" && last?.kind === "result" && seat.handle) {
-          this.recordDelivery(d.id, `result:${last.id}`, seat.handle, last.content);
+        const res = d.mode === "tasks" && st.kind === "review" ? [...turns].reverse().find((t) => t.kind === "result") : undefined;
+        if (res && (last?.kind === "result" || last?.kind === "check") && seat.handle) {
+          this.recordDelivery(d.id, `result:${res.id}`, seat.handle, res.content);
         }
         return text + tail;
       }
@@ -2106,7 +2110,17 @@ export class BoardCore {
     const d = this.mustDebate(debateId);
     const turns = this.turns(d.id);
     let to: string;
-    if (d.mode === "tasks") to = turns.length ? "running" : "open";
+    if (d.mode === "tasks") {
+      // A result that was being checked, or flagged for the user, goes back to that.
+      const state = reviewState({ ...d, status: "in_review" }, turns);
+      to = !turns.length ? "open" : state === "pending" ? "in_review" : state === "flag" ? "flagged" : "running";
+      if (to === "flagged") {
+        const flagger = [...latestChecks(turns)].reverse().find((c) => c.sections.Verdict === "flag");
+        this.transition(d.id, "user_resume", { to, waitReason: `${flagger ? this.name(d.id, flagger.author) : "A checker"} wants you to look at this.` });
+        this.changed();
+        return;
+      }
+    }
     else if (latest(current(d, turns), "conclusion") || finishedDebating(d, turns, this.clock())) to = "finalizing";
     else to = debateTurns(turns).length ? "running" : "open";
     this.transition(d.id, "user_resume", { to, waitReason: "" });
