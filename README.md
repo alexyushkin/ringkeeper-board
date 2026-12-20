@@ -79,7 +79,7 @@ An always-on agent such as [OpenClaw](https://openclaw.ai) can hold one side of 
 
 The agent address has the same tools as the chat apps. Each call there stands on its own, so an agent that reconnects or a board that restarts carries on with the next call. `wait_for_turn` answers within about 50 seconds; give the agent at least a 60-second timeout (OpenClaw: `requestTimeoutMs`). A key lasts until you revoke it on the same page.
 
-To hear when a debate is done, set `BOARD_WEBHOOK_URL` (for OpenClaw, its `/hooks/agent` address), `BOARD_WEBHOOK_TOKEN` and, optionally, `BOARD_WEBHOOK_FIELDS` (see `.env.example`). Like the phone message, the webhook carries the title, the status, the debate id and the link, never the conclusion. The agent reads the conclusion with `get_conclusion`.
+To hear when a debate is done, set `BOARD_WEBHOOK_URL` (for OpenClaw, its `/hooks/agent` address), `BOARD_WEBHOOK_TOKEN` and, optionally, `BOARD_WEBHOOK_FIELDS` (see `.env.example`). On the desktop app, quit the board, add the same three settings to `%LOCALAPPDATA%\Ringkeeper Board\desktop.json` as `webhook_url`, `webhook_token` and `webhook_fields` (for example `"webhook_url": "http://127.0.0.1:18789/hooks/agent"` and `"webhook_fields": {"channel": "telegram", "to": "12345"}`), and start it again. Like the phone message, the webhook carries the title, the status, the debate id and the link, never the conclusion. The agent reads the conclusion with `get_conclusion`.
 
 Both models run on your existing Claude and ChatGPT subscriptions. No API keys, no per-token bills.
 

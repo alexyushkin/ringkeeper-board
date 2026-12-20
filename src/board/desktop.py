@@ -17,7 +17,7 @@ import threading
 import time
 import urllib.request
 import webbrowser
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from html import escape
 from pathlib import Path
 
@@ -40,6 +40,11 @@ class DesktopConfig:
     public_url: str = ""
     ntfy_topic: str = ""
     start_with_windows: bool = True
+    # Optional: a message to an always-on agent (e.g. OpenClaw's /hooks/agent) when a debate is done. Set by hand
+    # in desktop.json, the same three settings as BOARD_WEBHOOK_URL, _TOKEN and _FIELDS on the Docker board.
+    webhook_url: str = ""
+    webhook_token: str = ""
+    webhook_fields: dict = field(default_factory=dict)
 
     @classmethod
     def load(cls, folder: Path) -> DesktopConfig:
@@ -56,6 +61,20 @@ class DesktopConfig:
     @property
     def ready(self) -> bool:
         return len(self.password) >= 10
+
+    def webhook_problem(self, folder: Path) -> str | None:
+        """What's wrong with the webhook settings in desktop.json, in plain words, or None."""
+        where = folder / "desktop.json"
+        url = (self.webhook_url or "").strip()
+        if url and not url.startswith(("http://", "https://")):
+            return (f"{APP} can't start: \"webhook_url\" in {where} must be a web address starting with http:// "
+                    "or https://, for example http://127.0.0.1:18789/hooks/agent. Fix it, or remove it, and start "
+                    "the board again.")
+        if not isinstance(self.webhook_fields, dict):
+            return (f"{APP} can't start: \"webhook_fields\" in {where} must be a list of names and values in "
+                    'curly brackets, for example {"channel": "telegram", "to": "12345"}. Fix it, or remove it, '
+                    "and start the board again.")
+        return None
 
 
 # --- Tailscale: the public address ---------------------------------------------------------------
@@ -301,7 +320,10 @@ def board_settings(folder: Path, cfg: DesktopConfig):
 
     return Settings(data_dir=folder, live_only=True, host="127.0.0.1", port=cfg.port,
                     public_url=(cfg.public_url or f"http://127.0.0.1:{cfg.port}").rstrip("/"),
-                    password=cfg.password, ntfy_topic=cfg.ntfy_topic or None)
+                    password=cfg.password, ntfy_topic=cfg.ntfy_topic or None,
+                    webhook_url=(cfg.webhook_url or "").strip() or None,
+                    webhook_token=(cfg.webhook_token or "").strip() or None,
+                    webhook_fields=dict(cfg.webhook_fields or {}))
 
 
 SETUP_HEALTH = "setup"
@@ -443,6 +465,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0  # the user closed setup before finishing
         cfg = saved
         time.sleep(0.5)  # let the setup page's port close
+    problem = cfg.webhook_problem(folder)
+    if problem:
+        alert(problem)
+        return 1
     run_board(folder, cfg, tray="--no-tray" not in (argv if argv is not None else sys.argv[1:]))
     return 0
 

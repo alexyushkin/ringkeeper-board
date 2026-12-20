@@ -114,6 +114,51 @@ def test_desktop_board_settings_are_live_only_and_local(tmp_path):
     assert s.public_url == f"https://{NAME}" and s.data_dir == tmp_path and s.ntfy_topic == "rb-x"
 
 
+def test_desktop_board_has_no_webhook_unless_desktop_json_sets_one(tmp_path):
+    from board import notify
+
+    cfg = DesktopConfig(password="correct horse battery", public_url=f"https://{NAME}")
+    s = desktop.board_settings(tmp_path, cfg)
+    assert s.webhook_url is None and notify.build(s, echo=False).webhook is None
+
+
+def test_desktop_board_sends_the_done_webhook_set_in_desktop_json(tmp_path):
+    from board import notify
+
+    (tmp_path / "desktop.json").write_text(json.dumps({
+        "password": "correct horse battery", "public_url": f"https://{NAME}",
+        "webhook_url": " http://127.0.0.1:18789/hooks/agent ", "webhook_token": "hook-secret",
+        "webhook_fields": {"channel": "telegram", "to": "12345"}}), encoding="utf-8")
+    cfg = DesktopConfig.load(tmp_path)
+    assert cfg.webhook_problem(tmp_path) is None
+    s = desktop.board_settings(tmp_path, cfg)
+    assert s.live_only and s.webhook_url == "http://127.0.0.1:18789/hooks/agent"
+    assert s.webhook_token == "hook-secret" and s.webhook_fields == {"channel": "telegram", "to": "12345"}
+    hook = notify.build(s, echo=False).webhook
+    assert hook is not None and hook.url == s.webhook_url
+    # Saving again (setup does) keeps the webhook settings.
+    cfg.save(tmp_path)
+    assert DesktopConfig.load(tmp_path).webhook_token == "hook-secret"
+
+
+@pytest.mark.parametrize("raw, word", [({"webhook_url": "127.0.0.1:18789/hooks/agent"}, "webhook_url"),
+                                       ({"webhook_fields": ["telegram"]}, "webhook_fields")])
+def test_bad_webhook_settings_stop_the_board_with_a_plain_message(tmp_path, monkeypatch, raw, word):
+    (tmp_path / "desktop.json").write_text(json.dumps({
+        "password": "correct horse battery", "public_url": f"https://{NAME}", "webhook_token": "hook-secret",
+        **raw}), encoding="utf-8")
+    monkeypatch.setenv("BOARD_DATA_DIR", str(tmp_path))
+    shown, started = [], []
+    monkeypatch.setattr(desktop, "alert", lambda text, wait=True: shown.append(text))
+    monkeypatch.setattr(desktop, "whats_running", lambda port: None)
+    monkeypatch.setattr(desktop, "port_free", lambda port: True)
+    monkeypatch.setattr(desktop, "run_board", lambda *a, **k: started.append(a))
+    assert desktop.main(["--no-tray"]) == 1
+    [text] = shown
+    assert word in text and "start the board again" in text and "hook-secret" not in text
+    assert not started
+
+
 def test_setup_offers_to_take_over_only_when_the_address_is_used(tmp_path):
     asked = []
 
