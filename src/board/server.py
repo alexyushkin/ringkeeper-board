@@ -77,9 +77,22 @@ VAULT_INSTRUCTIONS = (
 )
 
 
+ON_THIS_PC = (
+    "\n\nThis is the Ringkeeper Board on the user's own computer (\"Ringkeeper Board (this PC)\"). It works only while "
+    "that computer is on and the board app runs. If the user also has the online Ringkeeper Board connected, open new "
+    "debates there unless the user asks for the board on this PC. Debate ids belong to one board: a debate opened on "
+    "the online board isn't here, so look for an id there too.")
+
+
+def board_name(s: Settings) -> str:
+    """The board's name for the chat apps and its pages, with its label when it has one: "Ringkeeper Board (this PC)"."""
+    return f"Ringkeeper Board ({s.board_label})" if s.board_label else "Ringkeeper Board"
+
+
 def instructions(s: Settings) -> str:
     """What the board tells the chats about itself, with the handoff checklist when it is switched on."""
     return (INSTRUCTIONS.replace("%HANDOFF%", "" if s.live_only else HANDOFF_NOTE)
+            + (ON_THIS_PC if s.on_this_pc else "")
             + (VAULT_INSTRUCTIONS if s.vault_dir else "")
             + ("\n\n" + CHECKLIST if s.checklist else ""))
 
@@ -183,7 +196,7 @@ def _run_tool(fn, *args, **kwargs) -> str:
 
 def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | None = None) -> MCPServer:
     mcp = MCPServer(
-        name="Ringkeeper Board",
+        name=board_name(s),
         instructions=instructions(s),
         website_url=s.public_url,
         icons=[Icon(src=f"{s.public_url}/static/icon-512.png", mime_type="image/png", sizes=["512x512"]),
@@ -1416,6 +1429,7 @@ def build_app(store: Store, s: Settings, runner: Runner):
     if not s.password or len(s.password) < 10:
         raise SystemExit("Set BOARD_PASSWORD to a password of at least 10 characters before starting the board.")
     oauth = BoardOAuth(s.db_path, s.public_url)
+    web.LABEL = s.board_label  # every page shows which board this is
     sessions = Sessions(s.data_dir / "session.key")
     mcp = build_mcp(store, s, oauth, runner)
     add_web_routes(mcp, store, s, oauth, sessions, runner)

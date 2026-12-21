@@ -155,8 +155,17 @@ const OPEN_HELP =
 
 /** What the board tells the chats about itself, with the handoff checklist (docs/HANDOFF-CHECKLIST.md) unless the
  * CHECKLIST setting is "off". */
+/** The board's name for the chat apps and its pages: the online one, always on. */
+export const BOARD_NAME = "Ringkeeper Board (online)";
+const ONLINE =
+  "\n\nThis is the online Ringkeeper Board (\"Ringkeeper Board (online)\"): it is always on. If the user also has a " +
+  "Ringkeeper Board on their own computer connected (\"Ringkeeper Board (this PC)\"), open new debates here unless the " +
+  "user asks for the board on their PC. Debate ids belong to one board: a debate opened on the user's PC isn't here, " +
+  "so look for an id there too.";
+
 export function instructions(checklist: string | undefined): string {
-  return ["0", "false", "no", "off"].includes((checklist ?? "").trim().toLowerCase()) ? INSTRUCTIONS : `${INSTRUCTIONS}\n\n${CHECKLIST}`;
+  const base = INSTRUCTIONS + ONLINE;
+  return ["0", "false", "no", "off"].includes((checklist ?? "").trim().toLowerCase()) ? base : `${base}\n\n${CHECKLIST}`;
 }
 
 /** A file read as tool content: the text, then each image as an image the chat actually sees. */
@@ -265,7 +274,7 @@ const AS_ME = obj<{ debate_id: string; handle?: string; words: string; to?: stri
 
 export function createServer(base: string, board: () => Board) {
   const setting = (env as unknown as Record<string, string | undefined>).CHECKLIST;
-  const server = new McpServer({ name: "Ringkeeper Board", version: "0.4.0" }, { instructions: instructions(setting) });
+  const server = new McpServer({ name: BOARD_NAME, version: "0.4.0" }, { instructions: instructions(setting) });
 
   server.registerTool("open_debate", { description: OPEN_HELP, inputSchema: OPEN, annotations: WRITE }, async (a: OpenIn) =>
     run(() => board().openDebate(caller(), {

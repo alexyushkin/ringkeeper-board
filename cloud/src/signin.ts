@@ -2,6 +2,7 @@ import { AuthorizationError, CimdFetchError } from "@cloudflare/workers-oauth-pr
 import type { ConsentDescription, OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import { formOf, samePassword } from "./session";
 import { appOf } from "./tools";
+import { ICON_LINKS } from "./web";
 
 /** The only scope the board grants: use the board's tools. */
 export const SCOPE = "board";
@@ -18,11 +19,11 @@ export function page(title: string, body: string, status = 200, headers = new He
   headers.set("Content-Type", "text/html; charset=utf-8");
   // No form-action rule: browsers apply it to the redirect after the form too, which would block
   // the hop back to the app (claude.ai, chatgpt.com) after a successful sign-in.
-  headers.set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'");
+  headers.set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'");
   headers.set("X-Frame-Options", "DENY");
   return new Response(
     `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
-      `<title>${escape(title)}</title><style>${STYLE}</style>${body}`,
+      `<title>${escape(title)}</title>${ICON_LINKS}<style>${STYLE}</style>${body}`,
     { status, headers },
   );
 }
@@ -35,7 +36,7 @@ function signInForm(details: ConsentDescription, handle: string, error = ""): st
   const local = details.redirectIsLoopback
     ? `<p class="error">This sends access to a program on your computer. Continue only if you just started connecting from it.</p>`
     : "";
-  return `<h1>Connect ${who} to your Ringkeeper Board?</h1>
+  return `<h1>Connect ${who} to your online Ringkeeper Board?</h1>
 <p><strong>${who}</strong> wants to use your board. ${origin} Access goes to <strong>${escape(details.redirectHost)}</strong>.</p>
 ${local}${error ? `<p class="error">${escape(error)}</p>` : ""}
 <form method="post">

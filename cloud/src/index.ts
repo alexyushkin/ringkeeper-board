@@ -7,6 +7,7 @@ import { boardPages } from "./pages";
 import type { BoardApi } from "./pages";
 import { AGENT_PATH, agentMcp } from "./agent";
 import type { AgentBoard } from "./agent";
+import { APPLE_TOUCH_ICON, FAVICON_ICO, FAVICON_SVG } from "./icons";
 
 export { Board } from "./board";
 
@@ -45,6 +46,12 @@ function providerFor(origin: string): OAuthProvider<Env> {
 }
 
 const board = (env: Env) => env.BOARD.getByName("main");
+/** The board's icon, for browser tabs and phone home screens. */
+const ICONS: Record<string, [() => string | Uint8Array, string]> = {
+  "/favicon.svg": [() => FAVICON_SVG, "image/svg+xml"],
+  "/favicon.ico": [FAVICON_ICO, "image/x-icon"],
+  "/apple-touch-icon.png": [APPLE_TOUCH_ICON, "image/png"],
+};
 const passwordSet = (env: Env) => !!env.BOARD_PASSWORD && env.BOARD_PASSWORD.length >= 10;
 
 /** Everything that isn't the chat tools: the sign-in page for apps, and the board page. */
@@ -54,6 +61,8 @@ async function site(request: Request, env: Ctx["env"]): Promise<Response> {
   if (path === "/authorize") return authorize(request, env);
   if (path === "/healthz") return new Response("ok", { headers: { "Content-Type": "text/plain" } });
   if (path === "/app.js") return new Response(APP_JS, { headers: { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "max-age=300" } });
+  const icon = ICONS[path];
+  if (icon) return new Response(icon[0](), { headers: { "Content-Type": icon[1], "Cache-Control": "public, max-age=86400" } });
   if (path === "/robots.txt") return new Response("User-agent: *\nDisallow: /\n", { headers: { "Content-Type": "text/plain" } });
 
   if (!passwordSet(env)) {

@@ -140,6 +140,12 @@ class Settings:
     webhook_token: str | None = None  # sent as "Authorization: Bearer ..."; never logged
     webhook_fields: dict = field(default_factory=dict)  # extra JSON fields, e.g. {"channel": "telegram", "to": "..."}
 
+    # Which board this is, for someone (or a chat) with more than one: shown after the name, e.g. "Ringkeeper Board
+    # (this PC)" on the desktop app. BOARD_LABEL on Docker; none by default. on_this_pc also tells the chats this board
+    # works only while the computer is on, so they use an online board when the user has one.
+    board_label: str = ""
+    on_this_pc: bool = False
+
     # Shared files and images (share_file, the session page's Files panel): each image at most this many MB, and all
     # files on the board together at most this many. Text files are at most 1 MB each.
     max_image_mb: float = 5
@@ -213,6 +219,7 @@ class Settings:
             webhook_url=os.environ.get("BOARD_WEBHOOK_URL", "").strip() or None,
             webhook_token=os.environ.get("BOARD_WEBHOOK_TOKEN", "").strip() or None,
             webhook_fields=_json_object("BOARD_WEBHOOK_FIELDS"),
+            board_label=" ".join(os.environ.get("BOARD_LABEL", "").split())[:30],
             max_image_mb=_mb("MAX_IMAGE_MB", 5),
             max_files_mb=_mb("MAX_FILES_MB", 1024),
             max_seats=_seats(),

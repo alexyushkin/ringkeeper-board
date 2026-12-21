@@ -323,7 +323,7 @@ def board_settings(folder: Path, cfg: DesktopConfig):
                     password=cfg.password, ntfy_topic=cfg.ntfy_topic or None,
                     webhook_url=(cfg.webhook_url or "").strip() or None,
                     webhook_token=(cfg.webhook_token or "").strip() or None,
-                    webhook_fields=dict(cfg.webhook_fields or {}))
+                    webhook_fields=dict(cfg.webhook_fields or {}), board_label="this PC", on_this_pc=True)
 
 
 SETUP_HEALTH = "setup"

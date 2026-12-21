@@ -29,6 +29,9 @@ button[disabled]{opacity:.45;cursor:not-allowed}
 .files{display:grid;grid-template-columns:repeat(auto-fill,minmax(11rem,1fr));gap:.75rem;margin:.5rem 0}.file{border:1px solid var(--line);border-radius:10px;padding:.5rem}
 .file img{display:block;width:100%;height:9rem;object-fit:contain;background:#fff;border-radius:6px}.drop{border:2px dashed var(--line);border-radius:10px;padding:.75rem;margin:.5rem 0}.drop.over{border-color:var(--accent)}ul.list{list-style:none;padding:0;margin:0}ul.list li{padding:.6rem 0;border-bottom:1px solid var(--line)}`;
 
+/** The board's icon in the browser tab and on a phone's home screen (served by index.ts). */
+export const ICON_LINKS = `<link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="icon" href="/favicon.ico" sizes="any"><link rel="apple-touch-icon" href="/apple-touch-icon.png">`;
+
 export function html(title: string, body: string, opts: { signedIn?: boolean; status?: number; headers?: Headers; owner?: boolean } = {}): Response {
   const headers = opts.headers ?? new Headers();
   headers.set("Content-Type", "text/html; charset=utf-8");
@@ -40,8 +43,8 @@ export function html(title: string, body: string, opts: { signedIn?: boolean; st
   const nav = opts.signedIn ? `<a href="/">Debates</a><a href="/approvals">Approvals</a><a href="/contexts">Saved contexts</a>${team}<a href="/me">Settings</a><a class="muted" href="/signout">Sign out</a>` : "";
   return new Response(
     `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
-      `<title>${escape(title)} · Ringkeeper Board</title><style>${STYLE}</style><script src="/app.js" defer></script></head><body>` +
-      `<header><a href="/">Ringkeeper Board</a><span class="sp"></span>${nav}</header><main>${body}</main></body></html>`,
+      `<title>${escape(title)} · Ringkeeper Board (online)</title>${ICON_LINKS}<style>${STYLE}</style><script src="/app.js" defer></script></head><body>` +
+      `<header><a href="/">Ringkeeper Board</a> <span class="pill">online</span><span class="sp"></span>${nav}</header><main>${body}</main></body></html>`,
     { status: opts.status ?? 200, headers },
   );
 }
