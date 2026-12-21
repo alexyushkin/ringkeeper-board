@@ -410,12 +410,51 @@ export function teamPage(v: { client: { id: number; name: string; connectId: str
 <div class="card"><form method="post" action="/team/${c.id}/rename" class="row"><input name="name" value="${escape(c.name)}" maxlength="120"><button class="secondary">Rename the client</button></form></div>`, { signedIn: true, status });
 }
 
-export function settingsPage(me: { email: string; notify: string }, owner: boolean, notice = ""): Response {
+export type AgentsView = {
+  keys: { id: number; name: string; side: string; createdAt: number; lastUsedAt: number | null }[];
+  webhook: { on: boolean; host: string; problem: string };
+  last: { subject: string; queuedAt: number; sentAt: number | null; error: string } | null;
+};
+const SIDES: Record<string, string> = { claude: "Claude", gpt: "ChatGPT" };
+
+/** Keys for always-on agents (OpenClaw and other MCP clients that can't open the chat apps' sign-in page), and how
+ * the done webhook stands. The Owner's Settings page only. */
+export function agentsCard(v: AgentsView, base: string, newKey = "", newSide = "", error = ""): string {
+  let shown = "";
+  if (newKey) {
+    const snippet = `{\n  "mcp": {\n    "servers": {\n      "ringkeeper-board": {\n        "url": "${base}/agent/mcp",\n        "transport": "streamable-http",\n` +
+      `        "headers": { "Authorization": "Bearer ${newKey}" },\n        "requestTimeoutMs": 120000\n      }\n    }\n  }\n}`;
+    shown = `<p><strong>The new key</strong> (shown only now; copy it before you leave this page):</p><p><code>${escape(newKey)}</code></p>` +
+      `<p>It plays the <strong>${escape(SIDES[newSide] ?? newSide)}</strong> side. Give your agent this address and the key:</p><p><code>${escape(base)}/agent/mcp</code></p>` +
+      `<details><summary>For OpenClaw: add this to <code>openclaw.json</code></summary><pre style="white-space:pre-wrap">${escape(snippet)}</pre></details>`;
+  }
+  const rows = v.keys.map((k) => `<li>${escape(k.name)} <span class="muted">(${escape(SIDES[k.side] ?? k.side)} side, made ${time(k.createdAt)}${k.lastUsedAt ? `, last used ${time(k.lastUsedAt)}` : ", not used yet"})</span> ` +
+    `<form method="post" action="/me/agent-keys/${k.id}/revoke" style="display:inline"><button class="secondary">Revoke</button></form></li>`).join("");
+  const w = v.webhook;
+  const last = v.last;
+  const lastLine = !last ? "Nothing sent yet." : last.sentAt != null && !last.error ? `Last one, for "${escape(last.subject)}", went out ${time(last.sentAt)}.`
+    : last.sentAt != null ? `Last one, for "${escape(last.subject)}", wasn't sent: ${escape(last.error)}`
+    : last.error ? `Last one, for "${escape(last.subject)}", is being tried again: ${escape(last.error)}` : `Last one, for "${escape(last.subject)}", is waiting to go out.`;
+  const hook = !w.on
+    ? `<p class="muted">The done webhook is off. To have your agent tell you when a debate is done, add the secrets BOARD_WEBHOOK_URL (an https:// address), BOARD_WEBHOOK_TOKEN and, if your agent needs them, BOARD_WEBHOOK_FIELDS in Cloudflare: Workers &amp; Pages › your board › Settings › Variables and Secrets.</p>`
+    : w.problem ? `<p class="error">${escape(w.problem)}</p>`
+    : `<p>The done webhook goes to <strong>${escape(w.host)}</strong> when a debate or task session is done. It carries the title, status, id and link, never the conclusion. ${lastLine}</p>`;
+  return `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Agent keys</h2>
+<p class="muted">For an always-on agent, such as OpenClaw, that takes part in debates without a chat window. Each key plays one side and can do what your Claude and ChatGPT chats can do on this board, so keep it private. Revoke a key you no longer use.</p>
+${error ? `<p class="error">${escape(error)}</p>` : ""}${shown}${rows ? `<ul>${rows}</ul>` : `<p class="muted">No agent keys yet.</p>`}
+<form method="post" action="/me/agent-keys" class="row"><input name="name" placeholder="Name, e.g. OpenClaw" maxlength="60" required>
+<select name="side"><option value="claude">Claude side</option><option value="gpt">ChatGPT side</option></select>
+<button>Make a key</button></form>
+<h3 style="font-size:1rem">When a debate is done</h3>${hook}</div>`;
+}
+
+export function settingsPage(me: { email: string; notify: string }, owner: boolean, notice = "", agents = "", status = 200): Response {
   const opts: [string, string][] = [["all", "Everything: mentions, approvals waiting (Approvers), sessions done"], ["mentions", "Only when someone @mentions me"], ["none", "No email"]];
   return html("Settings", `<h1 style="font-size:1.4rem">Settings</h1>${flash("", notice)}<div class="card"><form method="post" action="/me">
 <p><strong>Email from the board</strong>${me.email ? "" : ` <span class="muted">(${owner ? "add your email on the Team page first" : "no email on file"})</span>`}</p>
 ${opts.map(([k, label]) => `<p style="margin:.25rem 0"><label><input type="radio" name="notify" value="${k}"${(me.notify || "all") === k ? " checked" : ""}> ${escape(label)}</label></p>`).join("")}
-<p class="muted">Emails only say what happened and link here. They never quote a comment or a session.</p><p><button>Save</button></p></form></div>`, { signedIn: true, owner });
+<p class="muted">Emails only say what happened and link here. They never quote a comment or a session.</p><p><button>Save</button></p></form></div>${agents}`,
+    { signedIn: true, owner, status });
 }
 
 export type { Role };

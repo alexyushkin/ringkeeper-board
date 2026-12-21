@@ -5,6 +5,8 @@ import { APP_JS, html } from "./web";
 import { sameOrigin } from "./session";
 import { boardPages } from "./pages";
 import type { BoardApi } from "./pages";
+import { AGENT_PATH, agentMcp } from "./agent";
+import type { AgentBoard } from "./agent";
 
 export { Board } from "./board";
 
@@ -116,6 +118,9 @@ async function reportResult(request: Request, env: Ctx["env"], url: URL, checkId
 
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext) {
-    return providerFor(new URL(request.url).origin).fetch(request, env, ctx);
+    const url = new URL(request.url);
+    // Before the sign-in part: an agent signs in with its agent key, not the chat apps' sign-in.
+    if (url.pathname === AGENT_PATH) return agentMcp(request, passwordSet(env), board(env) as unknown as AgentBoard, url.origin);
+    return providerFor(url.origin).fetch(request, env, ctx);
   },
 } satisfies ExportedHandler<Env>;

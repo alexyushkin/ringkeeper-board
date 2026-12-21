@@ -7,7 +7,7 @@
 import { inviteEmail, signInEmail } from "./team";
 import type { PageResult } from "./result";
 import {
-  approvalsPage, contextsPage, debatePage, html, linkPage, listPage, messagePage, settingsPage, signInPage, teamHome, teamPage,
+  agentsCard, approvalsPage, contextsPage, debatePage, html, linkPage, listPage, messagePage, settingsPage, signInPage, teamHome, teamPage,
   teammateList, thread,
 } from "./web";
 import { COOKIE, clearCookie, cookieValue, formOf, makeSession, makeTeammateSession, safeNext, samePassword, sessionUser, setCookie } from "./session";
@@ -18,7 +18,8 @@ export type BoardApi = {
   [K in "signInLocked" | "wrongPassword" | "rightPassword" | "sessionOk" | "isTeammate" | "myClients" | "listView" | "topic" | "sendTest"
     | "contextsView" | "deleteContextAs" | "grantsViewAs" | "newCheckKey" | "decideWriteAs" | "revokeAs" | "debateView" | "comment"
     | "control" | "decideSteps" | "person" | "clients" | "teamView" | "addClient" | "renameClient" | "invite" | "setRole" | "remove"
-    | "signInFor" | "signInLink" | "linkInfo" | "useLink" | "updatePerson" | "email" | "fileForPage" | "shareFileFromForm" | "deleteDebateAs" | "setSeatAs" | "undoJobAs" | "acceptAnywayAs" | "sendBackAs" | "checkAs"]: (...args: any[]) => Maybe<any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+    | "signInFor" | "signInLink" | "linkInfo" | "useLink" | "updatePerson" | "email" | "fileForPage" | "shareFileFromForm" | "deleteDebateAs" | "setSeatAs" | "undoJobAs" | "acceptAnywayAs" | "sendBackAs" | "checkAs"
+    | "agentsView" | "makeAgentKey" | "revokeAgentKey"]: (...args: any[]) => Maybe<any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 };
 
 const redirect = (to: string, headers = new Headers()) => {
@@ -120,6 +121,22 @@ export async function boardPages(request: Request, b: BoardApi, password: string
     return r.ok ? redirect(back) : failed(r, owner, back);
   }
 
+  // Agent keys: the Owner's only (a teammate's access is per client).
+  const settings = async (notice = "", newKey = "", newSide = "", error = "") => settingsPage((await b.person(uid)) ?? { email: "", notify: "all" }, owner, notice,
+    owner ? agentsCard(await b.agentsView(), base, newKey, newSide, error) : "", error ? 400 : 200);
+  if (path === "/me/agent-keys" && request.method === "POST") {
+    if (!owner) return notFound(owner);
+    const form = await formOf(request);
+    const side = String(form.get("side") ?? "");
+    const r: PageResult<string> = await b.makeAgentKey(String(form.get("name") ?? ""), side);
+    return r.ok ? settings("", r.value, side) : settings("", "", "", r.message);
+  }
+  const revoke = path.match(/^\/me\/agent-keys\/(\d+)\/revoke$/);
+  if (revoke && request.method === "POST") {
+    if (!owner || !(await b.revokeAgentKey(Number(revoke[1])))) return notFound(owner);
+    return redirect("/me");
+  }
+
   if (path === "/me") {
     if (request.method === "POST") {
       const form = await formOf(request);
@@ -131,9 +148,9 @@ export async function boardPages(request: Request, b: BoardApi, password: string
       }
       const r: PageResult = await b.updatePerson(uid, change);
       if (owner && form.get("owner")) return teamHome(await b.clients(), (await b.person(uid)) ?? { name: "", email: "" }, r.ok ? "" : r.message, r.ok ? "Saved." : "", r.ok ? 200 : 400);
-      return settingsPage((await b.person(uid)) ?? { email: "", notify: "all" }, owner, r.ok ? "Saved." : r.message);
+      return settings(r.ok ? "Saved." : r.message);
     }
-    return settingsPage((await b.person(uid)) ?? { email: "", notify: "all" }, owner);
+    return settings();
   }
 
   if (path === "/team" || path.startsWith("/team/")) {
