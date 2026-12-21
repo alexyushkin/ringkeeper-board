@@ -140,6 +140,10 @@ To build the program yourself: `uv sync --extra desktop --group build`, then `uv
 
 Copy `.env.example` to `.env`, fill it in, sign in the Claude and Codex command lines into `.secrets/`, run `docker compose up -d --build` and publish port 8780 with `tailscale funnel --bg 8780`.
 
+### More than one board
+
+The boards don't share debates: each has its own, under its own address and password. Each one says which board it is, on every page and to the chat apps. The cloud board is **Ringkeeper Board (online)** and the desktop app is **Ringkeeper Board (this PC)**. A Docker board can have a label of your choosing (`BOARD_LABEL`). With both an online board and the desktop app connected, chats open new debates on the online one, which works when your PC is off. They use the board on your PC only when you ask for it. Give the connectors the same names in Claude and ChatGPT, so you can tell them apart too.
+
 ## Need help setting it up?
 
 Contact Alexey Yushkin at [yushkin.us](https://yushkin.us) or on [LinkedIn](https://www.linkedin.com/in/alexey-yushkin).

@@ -42,6 +42,10 @@ PAGE_CSP = ("default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'u
 FILE_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"
 
 
+# Which board this is ("this PC" on the desktop app), shown after the name on every page; set by build_app.
+LABEL = ""
+
+
 def page(title: str, body: str, *, signed_in: bool = True, refresh_url: str | None = None, owner: bool = True,
          scripts: tuple[str, ...] = ()) -> str:
     team = '<a href="/team">Team</a>' if owner else ""
@@ -54,11 +58,13 @@ setInterval(async()=>{{try{{const r=await fetch("{refresh_url}",{{credentials:"s
 if(r.ok){{const el=document.getElementById("live");const t=await r.text();if(el.innerHTML!==t)el.innerHTML=t;}}}}catch(e){{}}}},15000);
 </script>"""
     script += "".join(f'<script src="{html.escape(src)}" defer></script>' for src in scripts)
+    name = f"Ringkeeper Board ({LABEL})" if LABEL else "Ringkeeper Board"
+    badge = f' <span class="pill">{html.escape(LABEL)}</span>' if LABEL else ""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>{html.escape(title)} · Ringkeeper Board</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>{html.escape(title)} · {html.escape(name)}</title>
 <link rel="icon" href="/static/favicon.svg"><link rel="icon" type="image/png" sizes="192x192" href="/static/icon-192.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png"><style>{STYLE}</style></head><body>
-<header><img src="/static/favicon.svg" width="28" height="28" alt=""><a href="/">Ringkeeper Board</a>
+<header><img src="/static/favicon.svg" width="28" height="28" alt=""><a href="/">Ringkeeper Board</a>{badge}
 <span class="sp"></span>{nav}</header><main>{body}</main>{script}</body></html>"""
 
 
