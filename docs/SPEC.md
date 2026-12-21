@@ -237,3 +237,13 @@ Production deploys of the cloud board (`ringkeeper-board` on Cloudflare), newest
   3. Keep the logged `undo` bookmark: restoring to it undoes the restore.
   4. Deploy `84e2fdae` again: `npx wrangler rollback 84e2fdae-bfa8-4c6f-8f92-a1d9d4cf2c8c`.
 - **Desktop app (this PC):** rebuilt from `b9c8442` and restarted at 15:43 UTC; its board file went from version 4 to 8 (copy kept as `board.before-v8-20261220-104337.db` in `%LOCALAPPDATA%\Ringkeeper Board`; 8 seats, 18 turns linked). The previous program is kept as `dist\RingkeeperBoard.previous.exe`.
+
+### 2026-12-21: agent keys, the done webhook, "online" labels and the icon (PRs 16 and 17), board version stays 6
+
+- **Live before:** Worker version `1b9d637f-8980-4fb0-8a75-b56051b36761`, deployed 2026-12-20 15:41 UTC, board version 6.
+- **Deployed:** `main` at `c5fd923`, at 2026-12-21T12:22:33Z, as Worker version `b701e1ac-0ba1-4e28-8843-adb640921a33`.
+- **Checked first:** all four CI checks on PR 17 passed; on the merged code, the type check, the 919 cloud tests and a trial build passed.
+- **Data:** no migration. One new table, `agent_keys`; existing tables are unchanged.
+- **Checks after the deploy:** the smoke suite's checks without sign-in all passed; `/agent/mcp` refused a call with no key and one with a made-up key (401); the three icons load; the sign-in page title says "(online)"; the existing debate is still listed; no errors in the log during the checks. Not checked live: making an agent key on the Settings page, and the webhook (its secrets are not set, so it is off).
+- **Roll back the code:** `npx wrangler rollback 1b9d637f-8980-4fb0-8a75-b56051b36761` (in `cloud/`). The old code ignores the `agent_keys` table, so the data does not need restoring; agent keys stop working until the new code is back.
+- **Desktop app (this PC):** not rebuilt, so it does not show its "this PC" label yet.
