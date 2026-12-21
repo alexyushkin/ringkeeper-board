@@ -6,6 +6,7 @@ import { DEFAULT_IMAGE_MB, DEFAULT_TOTAL_MB, MB } from "./files";
 import { createServer } from "./tools";
 import { requestInfo } from "./request";
 import { asResult, asResultAsync } from "./result";
+import { WEBHOOK_GIVE_UP, sendWebhook, webhookSettings } from "./webhook";
 export type { PageResult } from "./result";
 import type { CheckRequest } from "./grants";
 import type { App } from "./rules";
@@ -72,6 +73,23 @@ export class Board extends DurableObject<Env> {
     this.core = new BoardCore(sql, Date.now, (fn) => ctx.storage.transactionSync(fn));
     const most = Number((env as unknown as Record<string, string | undefined>).MAX_SEATS);
     if (most >= 2) this.core.maxSeats = Math.min(most, 12);
+    // Queued whenever a URL is set, even a wrong one, so the Settings page can say what's wrong with it.
+    this.core.webhookOn = webhookSettings(env) !== null;
+  }
+
+  /** A queued done webhook: sent, retried with the outbox's back-off, or dropped with the reason. */
+  private async sendHook(item: OutboxItem, off: boolean): Promise<void> {
+    const s = webhookSettings(this.env);
+    if (off) return this.core.outboxSkipped(item, "Not sent (NTFY_OFF).");
+    if (!s) return this.core.outboxSkipped(item, "No webhook sent: BOARD_WEBHOOK_URL isn't set any more.");
+    if ("problem" in s) return this.core.outboxSkipped(item, s.problem);
+    const problem = await sendWebhook(s, item);
+    if (!problem) this.core.outboxSent(item);
+    else if (item.attempts + 1 >= WEBHOOK_GIVE_UP) this.core.outboxSkipped(item, `Gave up on the webhook after ${WEBHOOK_GIVE_UP} tries: ${problem}`);
+    else {
+      console.log(`The done webhook for ${item.debateId} didn't go out: ${problem}`);
+      this.core.outboxFailed(item, problem);
+    }
   }
 
   private mcp?: { origin: string; handle: (request: Request, env: Env, ctx: ExecutionContext) => Promise<Response> };
@@ -111,6 +129,10 @@ export class Board extends DurableObject<Env> {
       for (const item of due) {
         if (item.channel === "email") {
           await this.sendQueued(item, off);
+          continue;
+        }
+        if (item.channel === "webhook") {
+          await this.sendHook(item, off);
           continue;
         }
         if (off || (await push(topic, item))) this.core.outboxSent(item);
@@ -265,6 +287,17 @@ export class Board extends DurableObject<Env> {
     this.core.useBase(base);
     return push(this.core.topic(), { subject: "Ringkeeper Board test", body: "Phone notifications work. You'll get a message when a debate finishes or needs you.", link: base, urgent: false });
   }
+
+  // --- always-on agents (the Owner's Settings page, and /agent/mcp) ---
+  /** The Settings page's agent keys card: the keys, and how the done webhook stands (never its token). */
+  agentsView() {
+    const s = webhookSettings(this.env);
+    const webhook = !s ? { on: false, host: "", problem: "" } : "problem" in s ? { on: true, host: "", problem: s.problem } : { on: true, host: new URL(s.url).host, problem: "" };
+    return { keys: this.core.agentKeys(), webhook, last: this.core.lastWebhook() };
+  }
+  makeAgentKey(name: string, side: string) { return asResultAsync(() => this.core.makeAgentKey(name, side)); }
+  revokeAgentKey(id: number) { return this.core.revokeAgentKey(id); }
+  agentKeyFor(key: string) { return this.core.agentKeyFor(key); }
 
   // --- sign-in ---
   signInLocked() { return this.core.signInLocked(); }

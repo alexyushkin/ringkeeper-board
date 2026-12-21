@@ -36,7 +36,13 @@ export type Sql = (query: string, ...args: Value[]) => Row[];
 /** Runs `fn` in one transaction (Cloudflare: storage.transactionSync). */
 export type Tx = <T>(fn: () => T) => T;
 export type Message = { subject: string; body: string; link: string; urgent: boolean };
-export type OutboxItem = Message & { id: number; debateId: string; key: string; resultId: string; attempts: number; channel: "phone" | "email"; to: string };
+export type OutboxItem = Message & { id: number; debateId: string; key: string; resultId: string; attempts: number; channel: "phone" | "email" | "webhook"; to: string };
+/** An always-on agent's key, as the Settings page lists it (never the key itself). */
+export type AgentKey = { id: number; name: string; side: App; createdAt: number; lastUsedAt: number | null };
+export const AGENT_KEY_PREFIX = "rbk_";
+export const AGENT_SIDES: App[] = ["claude", "gpt"];
+/** How often a key's "last used" time is written. */
+const AGENT_USED_EVERY = 60_000;
 
 export const DEFAULT_ROUNDS = 3;
 export const ROUNDS_CAP = 4;
@@ -224,6 +230,9 @@ const SCHEMA = [
     id INTEGER PRIMARY KEY AUTOINCREMENT, token_hash TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, email TEXT NOT NULL, client_id INTEGER,
     role TEXT NOT NULL DEFAULT '', invited_by INTEGER, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER)`,
   // Shared files (version 5): each version is a row; its bytes are a blob kept in 1 MB pieces, shared by copies.
+  `CREATE TABLE IF NOT EXISTS agent_keys (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, side TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL, last_used_at INTEGER, revoked_at INTEGER)`,
   `CREATE TABLE IF NOT EXISTS file_blobs (id INTEGER PRIMARY KEY AUTOINCREMENT, size INTEGER NOT NULL, chunks INTEGER NOT NULL, created_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS file_chunks (blob_id INTEGER NOT NULL, n INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (blob_id, n))`,
   `CREATE TABLE IF NOT EXISTS files (
@@ -293,6 +302,8 @@ export class BoardCore {
   private waiters = new Set<() => void>();
   private depth = 0;
   private txFn: Tx;
+  /** Whether the done webhook is set up (BOARD_WEBHOOK_URL); without it nothing is queued for it. */
+  webhookOn = false;
   /** Called after every status change; the tests use it to check no forbidden change ever happens. */
   onTransition?: (debateId: string, from: string, to: string) => void;
 
@@ -559,6 +570,44 @@ export class BoardCore {
   checkKeyMade(): number | null {
     const v = this.meta("check_key_made");
     return v ? Number(v) : null;
+  }
+
+  // --- agent keys ------------------------------------------------------------------------------
+  // For an always-on agent (OpenClaw or any other MCP client without a browser) that can't do the chat apps' sign-in.
+  // The Owner makes one on the Settings page and picks the side it plays; the agent sends it to /agent/mcp as
+  // "Authorization: Bearer rbk_...". Only its hash is kept. A key doesn't expire; revoking it stops it at once.
+
+  /** A new key for one agent, playing `side`. Returned once; only its hash is kept. */
+  async makeAgentKey(name: string, side: string): Promise<string> {
+    const label = oneLine(name ?? "").slice(0, 60);
+    if (!label) throw new BoardError("Give the agent a name, for example OpenClaw on the office PC.");
+    if (!AGENT_SIDES.includes(side as App)) throw new BoardError("Pick the side the agent plays: Claude or ChatGPT.");
+    const key = AGENT_KEY_PREFIX + hex(32);
+    this.sql("INSERT INTO agent_keys (name, side, key_hash, created_at) VALUES (?, ?, ?, ?)", label, side, await sha256(key), this.clock());
+    return key;
+  }
+
+  /** The keys still in use, oldest first, for the Settings page. */
+  agentKeys(): AgentKey[] {
+    return this.sql("SELECT id, name, side, created_at, last_used_at FROM agent_keys WHERE revoked_at IS NULL ORDER BY id").map((r) => ({
+      id: Number(r.id), name: String(r.name), side: r.side as App, createdAt: Number(r.created_at), lastUsedAt: r.last_used_at == null ? null : Number(r.last_used_at),
+    }));
+  }
+
+  revokeAgentKey(id: number): boolean {
+    if (!this.sql("SELECT 1 FROM agent_keys WHERE id = ? AND revoked_at IS NULL", id).length) return false;
+    this.sql("UPDATE agent_keys SET revoked_at = ? WHERE id = ?", this.clock(), id);
+    return true;
+  }
+
+  /** Who a key sent to /agent/mcp belongs to, or null when it is wrong or revoked. Notes when it was last used. */
+  async agentKeyFor(key: string): Promise<AgentKey | null> {
+    if (!key.startsWith(AGENT_KEY_PREFIX)) return null;
+    const r = this.sql("SELECT id, name, side, created_at, last_used_at FROM agent_keys WHERE key_hash = ? AND revoked_at IS NULL", await sha256(key))[0];
+    if (!r) return null;
+    const now = this.clock();
+    if (r.last_used_at == null || now - Number(r.last_used_at) >= AGENT_USED_EVERY) this.sql("UPDATE agent_keys SET last_used_at = ? WHERE id = ?", now, Number(r.id));
+    return { id: Number(r.id), name: String(r.name), side: r.side as App, createdAt: Number(r.created_at), lastUsedAt: now };
   }
 
   async checkKeyMatches(key: string): Promise<boolean> {
@@ -1324,12 +1373,30 @@ export class BoardCore {
               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, debateId, key, resultId, subject, body, link, urgent ? 1 : 0, now, now);
   }
 
+  /** Queue the done webhook with the notification that marks the session done, when a webhook is set up. Like the
+   * phone message it carries the title, status, id and link, never the conclusion: an agent reads that with
+   * get_conclusion. */
+  private queueWebhook(d: Debate, key: string, subject: string, status: string): void {
+    if (!this.webhookOn) return;
+    const link = this.link(d.id);
+    const message = `Ringkeeper Board: ${subject}. ${status} Its id is ${d.id}: an agent with a board key can read the result with get_conclusion (debate_id "${d.id}"). ${link}`;
+    const now = this.clock();
+    this.sql(`INSERT OR IGNORE INTO outbox (debate_id, key, result_id, subject, body, link, urgent, created_at, next_try_at, channel)
+              VALUES (?, ?, '', ?, ?, ?, 0, ?, ?, 'webhook')`, d.id, `webhook:${key}`, subject, message, link, now, now);
+  }
+
+  /** The latest done webhook, for the Settings page: when it was queued, whether it went, and the last problem. */
+  lastWebhook(): { subject: string; queuedAt: number; sentAt: number | null; error: string } | null {
+    const r = this.sql("SELECT subject, created_at, sent_at, last_error FROM outbox WHERE channel = 'webhook' ORDER BY id DESC LIMIT 1")[0];
+    return r ? { subject: String(r.subject), queuedAt: Number(r.created_at), sentAt: r.sent_at == null ? null : Number(r.sent_at), error: String(r.last_error ?? "") } : null;
+  }
+
   /** Notifications waiting to go out (failed ones come back after a pause). */
   dueOutbox(): OutboxItem[] {
     return this.sql("SELECT * FROM outbox WHERE sent_at IS NULL AND next_try_at <= ? ORDER BY id", this.clock()).map((r) => ({
       id: Number(r.id), debateId: String(r.debate_id), key: String(r.key), resultId: String(r.result_id), subject: String(r.subject),
       body: String(r.body), link: String(r.link), urgent: Number(r.urgent) === 1, attempts: Number(r.attempts),
-      channel: r.channel === "email" ? "email" : "phone", to: r.to_user == null ? "" : this.person(Number(r.to_user))?.email ?? "",
+      channel: r.channel === "email" || r.channel === "webhook" ? r.channel : "phone", to: r.to_user == null ? "" : this.person(Number(r.to_user))?.email ?? "",
     }));
   }
 
@@ -1857,6 +1924,7 @@ export class BoardCore {
       : statusText(`done, ${this.name(d.id, signoff.author)} ${signoff.sections.Verdict !== "sign-off" ? "dissented" : "signed off with open points"}`,
         "The conclusion is on the board page. To let them keep going, ask your chat to extend the debate.");
     this.enqueue(d.id, `done:${d.id}:${signoff.id}`, `Debate done: ${d.title}`, body, this.link(d.id), false, resultIdFor(signoff));
+    this.queueWebhook(d, `done:${d.id}:${signoff.id}`, `Debate done: ${d.title}`, body);
     this.notifyDone(d, `done:${d.id}:${signoff.id}`);
   }
 
@@ -1896,6 +1964,7 @@ export class BoardCore {
       this.transition(d.id, "tasks_ended", { outcome, waitReason: "" });
       const words = ({ accepted: "the lead accepted the last result", stopped: "the lead stopped", task_limit: "it reached the task limit" } as Record<string, string>)[outcome] ?? "it ended";
       this.enqueue(d.id, `tasks_done:${d.id}:${turn.id}`, `Tasks done: ${d.title}`, statusText(`done, ${words}`, "The results are on the board page."), this.link(d.id), false, `outcome:${turn.id}`);
+      this.queueWebhook(d, `tasks_done:${d.id}:${turn.id}`, `Tasks done: ${d.title}`, statusText(`done, ${words}`, "The results are on the board page."));
       this.notifyDone(d, `tasks_done:${d.id}:${turn.id}`);
       return "Posted. The collaboration is finished.\n\n" + taskSummary(turns, running);
     }

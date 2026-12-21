@@ -1,5 +1,14 @@
 # Changelog
 
+## Always-on agents on the cloud board (December 2026)
+
+The cloud board catches up with the Python board's always-on agents.
+
+- **Agent keys** under Settings › Agent keys (the Owner only): each plays one side, is shown once, is kept only as a hash and works until revoked.
+- **`/agent/mcp`**: the same tools, signed in with an agent key instead of the chat apps' sign-in. `/mcp` is unchanged.
+- **Done webhook**: the secrets `BOARD_WEBHOOK_URL` (an `https://` address), `BOARD_WEBHOOK_TOKEN` and `BOARD_WEBHOOK_FIELDS`, in the same shape as the Python board's. Title, status, id and link only; tried again for about a day. The Settings page shows where it goes and how the last one went, never the token.
+- No board version change: the keys get a new table, and nothing existing moves.
+
 ## Seats with jobs in your words (December 2026)
 
 Both boards (the cloud board first, then the Python board, the desktop app included).
