@@ -27,6 +27,7 @@ build = [
 ]
 dev = [
     "pytest>=8",
+    "pytest-xdist>=3.6",
 ]
 
 [build-system]

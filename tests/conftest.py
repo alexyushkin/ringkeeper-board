@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -9,6 +10,23 @@ from board.config import Settings
 from board.notify import LogNotifier
 from board.runner import Runner
 from board.store import Store
+
+_connect = sqlite3.connect
+
+
+def _connect_without_disk_waits(*args, **kwargs):
+    """The board opens a connection for every step, and each close waits for the disk. That wait only guards against
+    a power cut, which no test simulates, and on GitHub's Windows machines it is slow enough to reach the job's time
+    limit. Transactions, locking and WAL mode work as they do on a real board."""
+    conn = _connect(*args, **kwargs)
+    try:
+        conn.execute("PRAGMA synchronous=OFF")
+    except sqlite3.DatabaseError:
+        pass  # not a readable board file: let the code under test find that out
+    return conn
+
+
+sqlite3.connect = _connect_without_disk_waits
 
 FAKE = Path(__file__).parent / "fakes" / "fake_cli.py"
 
