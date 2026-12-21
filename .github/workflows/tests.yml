@@ -32,7 +32,7 @@ jobs:
       - name: Install
         run: uv sync --frozen
       - name: Tests (including the handoff scenarios, 20 runs each)
-        run: uv run pytest -p no:cacheprovider -rfE
+        run: uv run pytest -p no:cacheprovider -rfE -n auto --durations=10
 
   cloud:
     name: Cloud board (${{ matrix.os }})
