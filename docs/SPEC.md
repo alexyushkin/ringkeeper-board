@@ -279,3 +279,14 @@ Production deploys of the cloud board (`ringkeeper-board` on Cloudflare), newest
 - **Checks after the deploy:** the smoke suite's checks without sign-in all passed; the live page styles `::file-selector-button`; a made-up agent key was refused (401).
 - **Roll back the code:** `npx wrangler rollback 46724d35-77a6-47bd-ac39-0b1aaa26827a` (in `cloud/`).
 - **Desktop app (this PC):** not rebuilt; it gets the button style at the next rebuild.
+
+### 2026-12-22: the cloud board asks before deleting, and the check key is on Settings (PR 23), board version stays 7
+
+- **Live before:** Worker version `ff4836b7-8982-44b8-8101-db39b6bea986`, board version 7.
+- **Deployed:** `main` at `4bf59c3`, at 2026-12-22T23:01Z, after PR 23 was merged, as Worker version `fa5f59d5-8e35-4e2d-b730-e6a682398ad1`.
+- **Checked first:** PR 23 was merged by auto-merge with the four required CI checks; on the merged code the type check and 1,127 cloud tests passed. On a local board, Cancel kept a finished session and OK deleted it, and a check key made on Settings was accepted by `/grants/check`.
+- **Data:** no migration. The four secrets are still set.
+- **Checks after the deploy:** the smoke suite's checks without sign-in all passed; the live `app.js` asks before a delete; a made-up check key was refused (401) with a message that points to Settings; a made-up agent key was refused (401). `list_debates` through the real connector answered "No debates yet": the board's one old debate was last listed at 14:00 UTC, before this deploy. Nothing in this deploy changes stored data; only the page's Delete button removes a debate.
+- **Not checked live:** pressing Delete or opening Settings on the live board (both need the owner's sign-in).
+- **Roll back the code:** `npx wrangler rollback ff4836b7-8982-44b8-8101-db39b6bea986` (in `cloud/`).
+- **Desktop app (this PC):** not rebuilt; it gets the moved card at the next rebuild.
