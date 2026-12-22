@@ -83,7 +83,7 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 /** POST /grants/check from Ringkeeper Connect, before every write in board_grant mode. A wrong key or a broken
  * request is refused, so Connect blocks the write (it fails closed). */
 const bearer = (request: Request) => (request.headers.get("Authorization") ?? "").replace(/^Bearer\s+/i, "").trim();
-const WRONG_KEY = "The check key is wrong or was replaced. Make a new one on the board's Approvals page and put it in Ringkeeper Connect.";
+const WRONG_KEY = "The check key is wrong or was replaced. Make a new one on the board's Settings page and put it in Ringkeeper Connect.";
 
 async function jsonBody(request: Request): Promise<Record<string, unknown> | null> {
   try {

@@ -51,7 +51,8 @@ export function html(title: string, body: string, opts: { signedIn?: boolean; st
 }
 
 /** Shows times in the reader's own time zone, and keeps a debate page up to date. */
-export const APP_JS = `var drop=document.getElementById("drop");
+export const APP_JS = `document.addEventListener("submit",function(ev){var b=ev.submitter,q=b&&b.getAttribute("data-confirm")||ev.target.getAttribute("data-confirm");if(q&&!window.confirm(q))ev.preventDefault();});
+var drop=document.getElementById("drop");
 if(drop){var inp=drop.querySelector("input[type=file]"),frm=drop.closest("form");var put=function(files){if(!files||!files.length)return;var dt=new DataTransfer();dt.items.add(files[0]);inp.files=dt.files;frm.submit();};
 ["dragenter","dragover"].forEach(function(e){drop.addEventListener(e,function(ev){ev.preventDefault();drop.classList.add("over");});});
 ["dragleave","drop"].forEach(function(e){drop.addEventListener(e,function(ev){ev.preventDefault();drop.classList.remove("over");});});
@@ -125,7 +126,7 @@ export function contextsPage(items: SavedContext[], notice = "", owner = true): 
 <details><summary>Show</summary><div class="turn">${escape(c.summary)}</div>
 ${[["Key points", c.keyPoints], ["Decisions so far", c.decisions], ["Open questions", c.openQuestions]].filter(([, xs]) => (xs as string[]).length).map(([t, xs]) => `<h3 style="font-size:1rem">${t}</h3><ul>${(xs as string[]).map((x) => `<li>${escape(x)}</li>`).join("")}</ul>`).join("")}
 ${c.documents.map((d) => `<h3 style="font-size:1rem">${escape(d.name)}</h3><div class="turn">${escape(d.content)}</div>`).join("")}</details>
-${owner ? `<form method="post" action="/contexts/${c.id}/delete"><p style="margin-bottom:0"><button class="secondary">Delete</button></p></form>` : ""}</div>`).join("")
+${owner ? `<form method="post" action="/contexts/${c.id}/delete" data-confirm="${escape(`Delete the saved context "${c.name}" for good? Debates that already used it keep their copy.`)}"><p style="margin-bottom:0"><button class="secondary">Delete</button></p></form>` : ""}</div>`).join("")
     : `<p class="muted">Nothing saved yet. In a Claude or ChatGPT chat, say "save this chat to Ringkeeper Board".</p>`;
   return html("Saved contexts", `<h1 style="font-size:1.4rem">Saved contexts</h1>${notice ? `<p class="pill">${escape(notice)}</p>` : ""}
 <p class="muted">What your chats saved about themselves, so the other app can read it and debates can use it as background. Debates keep their own copy, so deleting here doesn't change them.</p>${list}`, { signedIn: true, owner });
@@ -284,21 +285,26 @@ function buttons(d: DebateView["debate"]): string {
   return `<p class="row" style="margin:0">${shown.map(([, action, label, cls]) => `<form method="post" action="/d/${escape(d.id)}/${action}" style="margin:0"><button class="${cls}">${label}</button></form>`).join("")}<span class="muted">Stop ends it for good; both chats are told.</span></p>`;
 }
 
-export function approvalsPage(v: { grants: Grant[]; checks: Check[]; keyMade: number | null; titles: Record<string, string>; owner?: boolean; canApprove?: number[] }, notice = "", newKey = "", error = ""): Response {
+export function approvalsPage(v: { grants: Grant[]; checks: Check[]; titles: Record<string, string>; owner?: boolean; canApprove?: number[] }, notice = "", error = ""): Response {
   const owner = v.owner !== false;
   const may = (g: Grant) => owner || (v.canApprove ?? []).includes(g.id);
   const waiting = v.grants.filter((g) => g.state === "pending");
   const rest = v.grants.filter((g) => g.state !== "pending");
-  const key = newKey
-    ? `<p><strong>Your new check key</strong> (shown only now; the old one stops working):</p><p><code>${escape(newKey)}</code></p><p class="muted">Put it in Ringkeeper Connect, with this board's address, where you turn on "Ask the board before every write".</p>`
-    : `<p class="muted">${v.keyMade ? `A check key was made ${time(v.keyMade)}. Making a new one stops the old one.` : "No check key yet. Ringkeeper Connect needs one to ask this board before a write."}</p>`;
   return html("Approvals", `<h1 style="font-size:1.4rem">Approvals</h1>${notice ? `<p class="pill">${escape(notice)}</p>` : ""}${error ? `<p class="error">${escape(error)}</p>` : ""}
-<p class="muted">Every write to a client's system needs an approval from this page or a session page. Ringkeeper Connect asks the board right before each write, and nothing a chat says counts as approval. Revoke stops an approval for every write that hasn't run yet.</p>
+<p class="muted">Every write to a client's system needs an approval from this page or a session page. Ringkeeper Connect asks the board right before each write, and nothing a chat says counts as approval. Revoke stops an approval for every write that hasn't run yet.${owner ? ` The check key for Ringkeeper Connect is in <a href="/me">Settings</a>.` : ""}</p>
 ${waiting.map((g) => requestCard(g, "/approvals", may(g))).join("")}
 <div class="card"><h2 style="font-size:1.1rem;margin-top:0">All approvals</h2>${rest.length ? `<ul class="list">${rest.map((g) => grantRow(g, "/approvals", v.titles[g.debateId] ?? "", may(g))).join("")}</ul>` : `<p class="muted">None yet.</p>`}</div>
-<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Recent checks</h2>${v.checks.length ? v.checks.map((c) => checkEvent(c).html).join("") : `<p class="muted">No writes checked yet.</p>`}</div>
-${owner ? `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Ringkeeper Connect's check key</h2>${key}<form method="post" action="/approvals/key"><button class="secondary">Make a new key</button></form></div>` : ""}`, { signedIn: true, owner });
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Recent checks</h2>${v.checks.length ? v.checks.map((c) => checkEvent(c).html).join("") : `<p class="muted">No writes checked yet.</p>`}</div>`, { signedIn: true, owner });
 }
+
+/** The key Ringkeeper Connect uses to ask this board before a write. The Owner's Settings page only. */
+export function checkKeyCard(keyMade: number | null, newKey = ""): string {
+  const key = newKey
+    ? `<p><strong>Your new check key</strong> (shown only now; the old one stops working):</p><p><code>${escape(newKey)}</code></p><p class="muted">Put it in Ringkeeper Connect, with this board's address, where you turn on "Ask the board before every write".</p>`
+    : `<p class="muted">${keyMade ? `A check key was made ${time(keyMade)}. Making a new one stops the old one.` : "No check key yet. Ringkeeper Connect needs one to ask this board before a write."}</p>`;
+  return `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Ringkeeper Connect's check key</h2>${key}<form method="post" action="/me/check-key"><button class="secondary">Make a new key</button></form></div>`;
+}
+
 
 /** The session's Files panel: the latest version of each file, its older versions, and a place to drop or paste a new one. */
 export function filesPanel(id: string, files: SharedFile[], canAdd: boolean): string {
@@ -379,7 +385,7 @@ ${filesPanel(d.id, v.files ?? [], CAN.comment.includes(v.role))}
 <h3 style="font-size:1rem">Goal</h3><div class="turn">${escape(b.goal)}</div><h3 style="font-size:1rem">Decisions so far</h3>${list(b.decisions_so_far)}
 <h3 style="font-size:1rem">Open questions</h3>${list(b.open_questions)}<h3 style="font-size:1rem">Constraints</h3>${list(b.constraints)}
 ${d.focus ? `<h3 style="font-size:1rem">Focus</h3><div class="turn">${escape(d.focus)}</div>` : ""}</details>${docs}</div>
-${ended && v.role === "Owner" ? `<form method="post" action="/d/${escape(d.id)}/delete"><p><button class="secondary">Delete this session</button> <span class="muted">Deletes its turns, comments, documents and files. Approvals stay on record.</span></p></form>` : ""}`, { signedIn: true, owner: v.role === "Owner" });
+${ended && v.role === "Owner" ? `<form method="post" action="/d/${escape(d.id)}/delete" data-confirm="${escape(`Delete "${d.title}" for good, with its files? Approvals stay on record.`)}"><p><button class="secondary">Delete this session</button> <span class="muted">Deletes its turns, comments, documents and files. Approvals stay on record.</span></p></form>` : ""}`, { signedIn: true, owner: v.role === "Owner" });
 }
 
 const ROLE_HELP: Record<string, string> = {
@@ -412,7 +418,7 @@ export function teamPage(v: { client: { id: number; name: string; connectId: str
   const people = v.members.map((m) => `<li><strong>${escape(m.name || m.email)}</strong> <span class="muted">${escape(m.email)} · ${escape(m.role)}</span>
 <form method="post" action="/team/${c.id}/people/${m.userId}" class="row" style="margin:.25rem 0"><select name="role">${select(m.role)}</select>
 <button class="secondary" name="do" value="role">Change role</button><button class="secondary" name="do" value="signin">Sign-in link</button>
-<button class="secondary" name="do" value="remove">Remove</button></form></li>`).join("") || `<li class="muted">Nobody yet.</li>`;
+<button class="secondary" name="do" value="remove" data-confirm="${escape(`Remove ${m.name || m.email}? They are signed out at once, and approvals they gave for this client stop working.`)}">Remove</button></form></li>`).join("") || `<li class="muted">Nobody yet.</li>`;
   const waiting = v.invites.map((i) => `<li>${escape(i.email)} · ${escape(i.role)} <span class="muted">· invited, link valid until ${time(i.expiresAt)}</span></li>`).join("");
   const connect = c.connectId ? `<p class="muted">Ringkeeper Connect calls this client <code>${escape(c.connectId)}</code>. That only labels it: access comes from this team list alone.</p>` : "";
   const how = emailOn ? "The board emails the link (on the free plan, only to addresses verified in Email Routing), and shows it here too." : "This board has no email set up, so copy the link and send it yourself.";
@@ -463,12 +469,12 @@ ${error ? `<p class="error">${escape(error)}</p>` : ""}${shown}${rows ? `<ul>${r
 <h3 style="font-size:1rem">When a debate is done</h3>${hook}</div>`;
 }
 
-export function settingsPage(me: { email: string; notify: string }, owner: boolean, notice = "", agents = "", status = 200): Response {
+export function settingsPage(me: { email: string; notify: string }, owner: boolean, notice = "", keys = "", status = 200): Response {
   const opts: [string, string][] = [["all", "Everything: mentions, approvals waiting (Approvers), sessions done"], ["mentions", "Only when someone @mentions me"], ["none", "No email"]];
   return html("Settings", `<h1 style="font-size:1.4rem">Settings</h1>${flash("", notice)}<div class="card"><form method="post" action="/me">
 <p><strong>Email from the board</strong>${me.email ? "" : ` <span class="muted">(${owner ? "add your email on the Team page first" : "no email on file"})</span>`}</p>
 ${opts.map(([k, label]) => `<p style="margin:.25rem 0"><label><input type="radio" name="notify" value="${k}"${(me.notify || "all") === k ? " checked" : ""}> ${escape(label)}</label></p>`).join("")}
-<p class="muted">Emails only say what happened and link here. They never quote a comment or a session.</p><p><button>Save</button></p></form></div>${agents}`,
+<p class="muted">Emails only say what happened and link here. They never quote a comment or a session.</p><p><button>Save</button></p></form></div>${keys}`,
     { signedIn: true, owner, status });
 }
 

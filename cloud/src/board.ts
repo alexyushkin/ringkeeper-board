@@ -280,6 +280,7 @@ export class Board extends DurableObject<Env> {
   }
   grantsView() { return this.core.grantsView(); }
   newCheckKey() { return this.core.newCheckKey(); }
+  checkKeyMade() { return this.core.checkKeyMade(); }
   decideWrite(id: number, approve: boolean, scope: string, note: string, base: string) { return this.run(base, () => this.core.decideWrite(id, approve, scope, note)); }
   revokeGrant(id: number, base: string) { return this.run(base, () => this.core.revokeGrant(id)); }
   topic() { return this.core.topic(); }

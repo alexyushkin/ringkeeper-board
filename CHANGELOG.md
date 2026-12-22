@@ -9,6 +9,8 @@ All boards.
 - The cloud board has the board's icon in the browser tab and on a phone's home screen, like the Python board.
 - The cloud board's drop-downs (the agent key's side, people's roles on the Team page) now look like its other fields instead of the browser's default.
 - The Choose File button on the Files card looks like the board's other buttons, on the cloud and desktop boards.
+- The cloud board asks before it deletes a session or a saved context, or removes a person from a team, like the desktop and Docker boards.
+- The check key for Ringkeeper Connect moved from the Approvals page to Settings, next to the agent keys. Your current key keeps working.
 
 ## Always-on agents on the cloud board (December 2026)
 

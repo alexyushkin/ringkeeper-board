@@ -269,11 +269,26 @@ def _check_card(x) -> str:
             f'{e(x.id)}</span><div class="muted" style="white-space:pre-wrap">{e(x.message)}</div></div>')
 
 
-def approvals_page(grants, checks, key_made, titles, new_key: str = "", error: str = "", owner: bool = True,
-                   can_approve=lambda g: True) -> str:
+def approvals_page(grants, checks, titles, error: str = "", owner: bool = True, can_approve=lambda g: True) -> str:
     e = html.escape
     waiting = [g for g in grants if g.state == "pending"]
     rest = [g for g in grants if g.state != "pending"]
+    rows = ("<ul>" + "".join(grant_row(g, "/approvals", titles.get(g.debate_id, ""), can_approve(g)) for g in rest)
+            + "</ul>" if rest else '<p class="muted">None yet.</p>')
+    recent = "".join(_check_card(x) for x in checks) or '<p class="muted">No writes checked yet.</p>'
+    err = f'<p class="error">{e(error)}</p>' if error else ""
+    where = ' The check key for Ringkeeper Connect is in <a href="/me">Settings</a>.' if owner else ""
+    return page("Approvals", f"""<h1>Approvals</h1>{err}
+<p class="muted">Every write to a client's system needs an approval from this page or a session page. Ringkeeper Connect
+asks the board right before each write, and nothing a chat or a comment says counts as approval. Revoke stops an approval
+for every write that hasn't run yet.{where}</p>{"".join(request_card(g, "/approvals", can_approve(g)) for g in waiting)}
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">All approvals</h2>{rows}</div>
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Recent checks</h2>{recent}</div>""", owner=owner)
+
+
+def check_key_card(key_made, new_key: str = "") -> str:
+    """The key Ringkeeper Connect uses to ask this board before a write, on the Settings page."""
+    e = html.escape
     if new_key:
         key = (f"<p><strong>Your new check key</strong> (shown only now; the old one stops working):</p>"
                f"<p><code>{e(new_key)}</code></p><p class=\"muted\">Put it in Ringkeeper Connect, with this board's "
@@ -282,22 +297,8 @@ def approvals_page(grants, checks, key_made, titles, new_key: str = "", error: s
         key = f'<p class="muted">A check key was made {e(stamp(key_made))}. Making a new one stops the old one.</p>'
     else:
         key = '<p class="muted">No check key yet. Ringkeeper Connect needs one to ask this board before a write.</p>'
-    rows = ("<ul>" + "".join(grant_row(g, "/approvals", titles.get(g.debate_id, ""), can_approve(g)) for g in rest)
-            + "</ul>" if rest else '<p class="muted">None yet.</p>')
-    recent = "".join(_check_card(x) for x in checks) or '<p class="muted">No writes checked yet.</p>'
-    err = f'<p class="error">{e(error)}</p>' if error else ""
-    return page("Approvals", f"""<h1>Approvals</h1>{err}
-<p class="muted">Every write to a client's system needs an approval from this page or a session page. Ringkeeper Connect
-asks the board right before each write, and nothing a chat or a comment says counts as approval. Revoke stops an approval
-for every write that hasn't run yet.</p>{"".join(request_card(g, "/approvals", can_approve(g)) for g in waiting)}
-<div class="card"><h2 style="font-size:1.1rem;margin-top:0">All approvals</h2>{rows}</div>
-<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Recent checks</h2>{recent}</div>
-{key_card(key) if owner else ""}""", owner=owner)
-
-
-def key_card(key: str) -> str:
     return f"""<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Ringkeeper Connect's check key</h2>{key}
-<form method="post" action="/approvals/key"><button class="secondary">Make a new key</button></form></div>"""
+<form method="post" action="/me/check-key"><button class="secondary">Make a new key</button></form></div>"""
 
 
 def files_panel(debate_id: str, files, can_add: bool, image_mb: float = 5) -> str:
@@ -601,7 +602,7 @@ longer use.</p>{err}{shown}{listed}
 <button>Make a key</button></form></div>"""
 
 
-def settings_page(me: dict, owner: bool, notice: str = "", agents: str = "") -> str:
+def settings_page(me: dict, owner: bool, notice: str = "", keys: str = "") -> str:
     e = html.escape
     ok = f'<p class="pill">{e(notice)}</p>' if notice else ""
     opts = {"all": "Everything: mentions, approvals waiting (Approvers), sessions done",
@@ -611,7 +612,7 @@ def settings_page(me: dict, owner: bool, notice: str = "", agents: str = "") -> 
     return page("Settings", f"""<h1>Settings</h1>{ok}<div class="card"><form method="post" action="/me">
 <p><strong>Email from the board</strong>{'' if me.get('email') else ' <span class="muted">(add your email on the Team page first)</span>'}</p>
 {radios}<p class="muted">Emails only say what happened and link here. They never quote a comment or a session.</p>
-<p><button>Save</button></p></form></div>{agents}""", owner=owner)
+<p><button>Save</button></p></form></div>{keys}""", owner=owner)
 
 
 def link_page(info: dict, action: str, error: str = "") -> str:

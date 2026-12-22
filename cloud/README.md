@@ -57,7 +57,7 @@ Once a day the board removes old copies it made of itself before a version chang
 
 ## Approving writes to your clients' systems
 
-With Ringkeeper Connect's "Ask the board before every write" mode on, a chat's write to a client's system runs only if you approved it on this board. Open **Approvals**, make a check key and put it in Ringkeeper Connect with this board's address. A blocked write shows up there and on its session page with the client, connection, environment and action; Approve it once (that exact call only) or until you revoke it (that action on that connection, whatever the details), or Decline it. If a connection's environment changes (production to staging, say), its writes are blocked until you approve again. Revoke stops an approval for every write that hasn't run yet. Nothing a chat says counts as approval.
+With Ringkeeper Connect's "Ask the board before every write" mode on, a chat's write to a client's system runs only if you approved it on this board. Open **Settings**, make a check key and put it in Ringkeeper Connect with this board's address. A blocked write shows up on the **Approvals** page and on its session page with the client, connection, environment and action; Approve it once (that exact call only) or until you revoke it (that action on that connection, whatever the details), or Decline it. If a connection's environment changes (production to staging, say), its writes are blocked until you approve again. Revoke stops an approval for every write that hasn't run yet. Nothing a chat says counts as approval.
 
 ## For developers
 
