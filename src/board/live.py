@@ -430,9 +430,10 @@ async def wait_for_turn(store: Store, s: Settings, caller_app: str | None, debat
             who = seat_label(seats.get(st.author), st.author) if st else "the board"
             news, ids = waiting_block(d, me, store.comments(d.id))
             store.mark_shown(d.id, me, ids)
+            versions = ("\n" + tasks.version_line(d, store.turns(d.id))) if d.mode == "tasks" and d.status == "in_review" else ""
             return (f"Still {who}'s turn in debate {d.id}. Call wait_for_turn again now with debate_id "
                     f"\"{d.id}\"; keep the loop going without asking the user."
-                    + (f"\n\n{news}" if news else "") + tail)
+                    + versions + (f"\n\n{news}" if news else "") + tail)
         await asyncio.sleep(poll)
 
 
@@ -453,6 +454,12 @@ def post_turn(store: Store, s: Settings, runner, caller_app: str | None, debate_
         raise LiveError(f"This chat hasn't joined debate {d.id}. Call join_debate first.")
     me = seat.key
     tail = handle_line(d, seat) if seat.handle else ""
+    # A seat that must pass results only ever posts verdicts, each tied to the version it checked.
+    if d.mode == "tasks" and seat.must_pass and d.status not in ("done", "stopped", "failed", "paused"):
+        message = tasks.post_check(store, s, d, seat, content)
+        runner.flush_outbox()
+        runner.safe_transcript(d.id)
+        return message + tail
     if _awaiting(d):
         return "Nothing was posted. " + tasks.approval_wait_text(d) + tail
     if d.status in ("done", "stopped", "failed", "paused"):
@@ -606,9 +613,16 @@ def status_line(store: Store, d: Debate, st: Step | None) -> str | None:
     if d.mode == "tasks" and d.status == "in_review":
         from board.engine import pending_checkers
 
-        left = pending_checkers(d, store.turns(d.id))
+        from board.engine import current_result
+        from board.revision import short_rev
+
+        turns = store.turns(d.id)
+        left = pending_checkers(d, turns)
+        res = current_result(turns)
+        which = f" version {short_rev(res.revision)} ({res.revision})" if res is not None and res.revision else ""
         waits = [seats[k].wait_reason for k in left if k in seats and seats[k].wait_reason]
-        words = f"Being checked: waiting for {' and '.join(d.name(k) for k in left)}." if left else "Being checked."
+        words = (f"Being checked:{which} waits for {' and '.join(d.name(k) for k in left)}." if left
+                 else f"Being checked:{which}.")
         return words + (" " + " ".join(waits) if waits else "")
     if st is None:
         return None

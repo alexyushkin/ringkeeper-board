@@ -6,6 +6,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from board.models import USER_KEY, Debate, Turn, opposite, partner_of
+from board.revision import content_of
 
 
 @dataclass(frozen=True)
@@ -211,36 +212,115 @@ def task_step(debate: Debate, turns: list[Turn]) -> Step | None:
 MAX_FIX_ROUNDS = 3
 
 
+def _boundary(t: Turn) -> bool:
+    return t.kind in ("task", "review")
+
+
 def _latest_result(turns: list[Turn]) -> int:
     """Index of the latest result in the current task, or -1."""
     for i in range(len(turns) - 1, -1, -1):
+        if turns[i].stale:
+            continue
         if turns[i].kind == "result":
             return i
-        if turns[i].kind in ("task", "review"):
+        if _boundary(turns[i]):
             return -1
     return -1
 
 
-def required_checkers(debate: Debate, turns: list[Turn], r: int | None = None) -> list[str]:
-    """Which checkers must check the result at index r: all of them for a first version or one after the lead's
-    revise; after checkers' fixes, only those that asked (or flagged) and those that see every version."""
+def _chain_to(turns: list[Turn], r: int) -> list[int]:
+    """The versions checked one after another up to the result at r: back to the task or the lead's review before it."""
+    out = [r]
+    for i in range(r - 1, -1, -1):
+        if turns[i].stale:
+            continue
+        if turns[i].kind == "result":
+            out.insert(0, i)
+        elif _boundary(turns[i]):
+            break
+    return out
+
+
+def _checks_on(turns: list[Turn], r: int) -> list[Turn]:
+    """The checks that count for the result at r: after it and before the next result, on its revision."""
+    rev = turns[r].revision
+    out = []
+    for t in turns[r + 1:]:
+        if t.stale:
+            continue
+        if t.kind == "result" or _boundary(t):
+            break
+        if t.kind == "check" and (not rev or not t.revision or t.revision == rev):
+            out.append(t)
+    return out
+
+
+def _newest_by_author(checks: list[Turn]) -> dict[str, Turn]:
+    """Each author's newest check (the newest counts; earlier ones stay on record)."""
+    out: dict[str, Turn] = {}
+    for t in checks:
+        out.pop(t.author, None)
+        out[t.author] = t
+    return out
+
+
+def _same_content(a: Turn, b: Turn) -> bool:
+    return bool(a.revision and b.revision and content_of(a.revision) == content_of(b.revision))
+
+
+@dataclass(frozen=True)
+class CheckerState:
+    """Where one checker stands on a result version:
+    - checked: it posted a verdict on this exact version (its newest counts);
+    - identical: the version has the same text and files as the one before, so its pass there carries over;
+    - kept: "Must see every version" is off, it passed the version before, and that one went back for other
+      checkers' fixes (not the user's), so its pass is kept;
+    - none: it still has to check this version.
+    `from_rev` is the version the pass was given on."""
+
+    key: str
+    verdict: str  # "" | pass | fix | flag
+    how: str  # checked | identical | kept | none
+    from_rev: str = ""
+    turn: Turn | None = None
+
+
+def checker_states(debate: Debate, turns: list[Turn], r: int | None = None) -> list[CheckerState]:
+    """The one place that decides whose verdict counts for which version (see CheckerState)."""
     r = _latest_result(turns) if r is None else r
     checkers = list(debate.checkers or [])
     if not checkers or r < 0:
         return []
-    prev = -1
-    for i in range(r - 1, -1, -1):
-        if turns[i].kind == "result":
-            prev = i
-            break
-        if turns[i].kind in ("task", "review"):
-            break
-    if prev < 0:
-        return [k for k, _ in checkers]
-    askers = {t.author for t in turns[prev + 1:r] if t.kind == "check" and t.sections.get("Verdict") in ("fix", "flag")}
-    if USER_KEY in askers:
-        return [k for k, _ in checkers]
-    return [k for k, every in checkers if k in askers or every]
+    prev: dict[str, CheckerState] | None = None
+    prev_idx = -1
+    states: list[CheckerState] = []
+    for i in _chain_to(turns, r):
+        own = _newest_by_author(_checks_on(turns, i))
+        user_asked_before = prev_idx >= 0 and any(t.author == USER_KEY for t in _checks_on(turns, prev_idx))
+        identical = prev_idx >= 0 and _same_content(turns[prev_idx], turns[i])
+        states = []
+        for key, every in checkers:
+            t = own.get(key)
+            if t is not None:
+                states.append(CheckerState(key, t.sections.get("Verdict", ""), "checked", turns[i].revision, t))
+                continue
+            before = prev.get(key) if prev else None
+            if before is not None and before.verdict == "pass":
+                if identical:
+                    states.append(CheckerState(key, "pass", "identical", before.from_rev))
+                    continue
+                if not every and not user_asked_before:
+                    states.append(CheckerState(key, "pass", "kept", before.from_rev))
+                    continue
+            states.append(CheckerState(key, "", "none"))
+        prev = {s.key: s for s in states}
+        prev_idx = i
+    return states
+
+
+def required_checkers(debate: Debate, turns: list[Turn], r: int | None = None) -> list[str]:
+    """Which checkers must check the result at index r: every checker whose pass doesn't carry over to it."""
+    return [s.key for s in checker_states(debate, turns, r) if s.how in ("checked", "none")]
 
 
 def review_state(debate: Debate, turns: list[Turn]) -> str:
@@ -248,63 +328,69 @@ def review_state(debate: Debate, turns: list[Turn]) -> str:
     r = _latest_result(turns)
     if r < 0:
         return "none"
-    checks = [t for t in turns[r + 1:] if t.kind == "check"]
-    by_user = next((t for t in reversed(checks) if t.author == USER_KEY), None)
+    by_user = next((t for t in reversed(_checks_on(turns, r)) if t.author == USER_KEY), None)
     if by_user is not None:
         return "override" if by_user.sections.get("Verdict") == "pass" else "fix"
-    required = required_checkers(debate, turns, r)
-    if not required:
+    states = checker_states(debate, turns, r)
+    if not states:
         return "none"
-    latest_by: dict[str, str] = {}
-    for t in checks:
-        latest_by[t.author] = t.sections.get("Verdict", "")
-    if "flag" in latest_by.values():
+    counted = [s for s in states if s.how == "checked"]
+    if any(s.verdict == "flag" for s in counted):
         return "flag"
-    if any(k not in latest_by for k in required):
+    if any(s.how == "none" for s in states):
         return "pending"
-    return "fix" if "fix" in latest_by.values() else "passed"
+    return "fix" if any(s.verdict == "fix" for s in counted) else "passed"
 
 
 def pending_checkers(debate: Debate, turns: list[Turn]) -> list[str]:
     """The checkers still to answer on the latest result."""
-    r = _latest_result(turns)
-    if r < 0:
-        return []
-    done = {t.author for t in turns[r + 1:] if t.kind == "check"}
-    return [k for k in required_checkers(debate, turns, r) if k not in done]
+    return [s.key for s in checker_states(debate, turns) if s.how == "none"]
 
 
 def fix_rounds(turns: list[Turn]) -> int:
-    """How many times the current task's result went back to the worker because of checkers."""
-    n = 0
+    """How many times the current task's result went back to the worker because of checkers (or the user's Send back)."""
+    results: list[int] = []
     for i in range(len(turns) - 1, -1, -1):
         t = turns[i]
-        if t.kind == "task" or (t.kind == "review" and t.sections.get("Verdict") == "accept"):
+        if t.stale:
+            continue
+        if t.kind == "task" or _is_accept(t):
             break
-        if t.kind == "result" and i > 0:
-            j = i - 1
-            while j >= 0 and turns[j].kind == "check":
-                j -= 1
-            if j < i - 1 and any(c.sections.get("Verdict") in ("fix", "flag") for c in turns[j + 1:i]):
-                n += 1
+        if t.kind == "result":
+            results.insert(0, i)
+    n = 0
+    for p, i in zip(results, results[1:]):
+        if any(_boundary(t) for t in turns[p + 1:i] if not t.stale):
+            continue  # the lead sent it back, not a checker
+        if any(c.sections.get("Verdict") in ("fix", "flag") for c in _newest_by_author(_checks_on(turns, p)).values()):
+            n += 1
     return n
 
 
 def latest_checks(turns: list[Turn]) -> list[Turn]:
-    """The checks on the latest result (for the worker's fix text and the lead's review text)."""
+    """The checks that count on the latest result, each author's newest (for the worker's fix text and the lead's
+    review text)."""
     r = _latest_result(turns)
-    return [] if r < 0 else [t for t in turns[r + 1:] if t.kind == "check"]
+    return [] if r < 0 else sorted(_newest_by_author(_checks_on(turns, r)).values(), key=lambda t: t.id or 0)
 
 
 def result_version(turns: list[Turn]) -> int:
-    """Which version of the current task's result is the latest (1 for the first)."""
+    """Which version of the current task's result is the latest (1 for the first; 0 before any)."""
     v = 0
     for t in reversed(turns):
-        if t.kind == "task" or (t.kind == "review" and t.sections.get("Verdict") == "accept"):
+        if t.stale:
+            continue
+        if t.kind == "task" or _is_accept(t):
             break
         if t.kind == "result":
             v += 1
     return v
+
+
+def current_result(turns: list[Turn]) -> Turn | None:
+    """The latest result of the current task (the version being checked or reviewed), if any."""
+    r = _latest_result(turns)
+    return None if r < 0 else turns[r]
 
 
 def open_steps(debate: Debate, turns: list[Turn], now: float | None = None) -> list[Step]:

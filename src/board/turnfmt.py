@@ -6,6 +6,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from board.revision import REVISION_RE
+
 TURN_SECTIONS = ["Position", "Evidence", "Objections", "Alternatives", "Open issues", "Agree"]
 CONCLUSION_SECTIONS = ["Decision", "Reasoning", "Tradeoffs", "Unresolved disagreements", "Next steps"]
 SIGNOFF_SECTIONS = ["Verdict", "Notes"]
@@ -32,6 +34,7 @@ class Parsed:
     agree: bool | None = None
     open_issues: list[str] = field(default_factory=list)
     verdict: str | None = None  # sign-off | dissent
+    revision: str = ""  # a check: the version id it names in "Checked" ("" when it names none)
 
 
 def _clean(text: str) -> str:
@@ -191,7 +194,7 @@ def parse_review(text: str) -> Parsed:
 
 # --- the review flow: a seat that must pass results checks each result before the lead sees it ---------------
 
-CHECK_SECTIONS = ["Verdict", "Notes", "Changes"]
+CHECK_SECTIONS = ["Checked", "Verdict", "Notes", "Changes"]
 CHECK_VERDICTS = ("pass", "fix", "flag")
 
 
@@ -205,6 +208,13 @@ def parse_check(text: str) -> Parsed:
         verdict = "flag" if v.startswith("flag") else (v.split() or [""])[0].strip(".:")
         if verdict not in CHECK_VERDICTS:
             problems.append("'Verdict' must be pass, fix or flag")
+    revision = ""
+    if sections.get("Checked", "").strip():
+        m = REVISION_RE.search(sections["Checked"])
+        if m:
+            revision = m.group(0)
+        else:
+            problems.append("'Checked' must be the version id the board gave you, like v2-1a2b3c4d5e6f")
     if len(sections.get("Notes", "").strip()) < 10:
         problems.append("'Notes' must say what you checked and found")
     changes = bullets(sections.get("Changes", ""))
@@ -212,8 +222,9 @@ def parse_check(text: str) -> Parsed:
         problems.append("a 'fix' verdict needs 'Changes' with at least one exact change, one per line")
     if problems:
         raise FormatError(problems)
+    sections.pop("Checked", None)
     return Parsed(sections={**sections, "Verdict": verdict}, verdict=verdict,
-                  open_issues=changes if verdict == "fix" else [])
+                  open_issues=changes if verdict == "fix" else [], revision=revision)
 
 
 def text_of(sections: dict[str, str], names: list[str]) -> str:

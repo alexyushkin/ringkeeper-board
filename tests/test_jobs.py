@@ -86,12 +86,12 @@ class Board:
         debate_id, lead = id_of(opened), handle_of(opened)
         worker = handle_of(self.join("claude", debate_id, "repo"))
         self.add_seat(debate_id, lead, app="chatgpt", label="Fact-checker", job="fact-check every claim with real sources",
-                      switches={"must_pass": True},
+                      switches={"must_pass": True, "sees_every_version": False},
                       users_words="Bring in a ChatGPT fact-checker: fact-check every claim with real sources, and it "
                                   "must pass every result.")
         self.add_seat(debate_id, lead, app="claude", label="Reviewer", job="review every result against the spec",
-                      switches={"must_pass": True}, users_words="And a Claude reviewer: review every result against "
-                                                                "the spec.")
+                      switches={"must_pass": True, "sees_every_version": False},
+                      users_words="And a Claude reviewer: review every result against the spec.")
         fact = handle_of(self.join("gpt", debate_id, "Fact-check chat", "Fact-checker"))
         rev = handle_of(self.join("claude", debate_id, "Reviewer chat", "Reviewer"))
         self.wait("claude", debate_id, lead)

@@ -125,7 +125,7 @@ def test_a_version_7_board_moves_to_seats_with_ids_and_the_session_runs_on(env, 
     store = Store(path, clock=env.clock)
     env.store, env.runner.store = store, store
     note = store.migration_note()
-    assert note["from"] == 7 and note["to"] == SCHEMA_VERSION and "before-v8" in note["backup"]
+    assert note["from"] == 7 and note["to"] == SCHEMA_VERSION and f"before-v{SCHEMA_VERSION}" in note["backup"]
     assert note["after"] == {"seats": 2, "turns_with_seat": 1, "comment_reads": 1}
     seats = list(store.seats(debate_id).values())
     assert [(x.key, x.label, x.gives_work, x.chat) for x in seats] == \

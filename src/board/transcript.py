@@ -7,7 +7,9 @@ import html
 from datetime import datetime
 
 from board.brief import Brief
-from board.models import Comment, Debate, ToolCall, Turn
+from board.engine import current_result
+from board.models import USER_KEY, Comment, Debate, ToolCall, Turn
+from board.revision import short_rev
 from board.transitions import STATUS_WORDS  # one list of status words, shared with the cloud board
 
 
@@ -41,6 +43,8 @@ def render(debate: Debate, turns: list[Turn], comments: list[Comment], calls: li
     out.append("## Brief\n\n" + brief.to_markdown())
 
     events: list[tuple[float, str]] = []
+    res = current_result([t for t in turns if not t.stale]) if debate.mode == "tasks" else None
+    current = res.revision if res is not None else ""
     for t in turns:
         if t.kind == "turn":
             head = f"## Round {t.round}: {t.who} ({t.role})"
@@ -51,9 +55,16 @@ def render(debate: Debate, turns: list[Turn], comments: list[Comment], calls: li
         elif t.kind == "task":
             head = f"## Task {t.round}, from {t.who}"
         elif t.kind == "result":
-            head = f"## {t.who}'s result for task {t.round}"
+            head = (f"## {t.who}'s result for task {t.round}" + (f", version {short_rev(t.revision)}" if t.revision else "")
+                    + (" (not current)" if t.revision and current and t.revision != current else ""))
         elif t.kind == "check":
-            head = f"## {t.who}'s check of task {t.round}: {t.sections.get('Verdict', '')}"
+            verdict = t.sections.get("Verdict", "")
+            what = ({"pass": "accepted", "fix": "sent back"}.get(verdict, verdict) if t.author == USER_KEY
+                    else {"pass": "passed", "fix": "fix on", "flag": "flagged"}.get(verdict, verdict))
+            head = (f"## {t.who}: {what}" + (f" {short_rev(t.revision)}" if t.revision else "")
+                    + (" anyway" if t.author == USER_KEY and verdict == "pass" else "")
+                    + (" (not current)" if t.revision and current and t.revision != current else "")
+                    + (" · checked an older version, so it doesn't count" if t.stale else ""))
         else:
             head = f"## {t.who}'s review of task {t.round}: {t.sections.get('Verdict', '')}"
         if t.superseded:

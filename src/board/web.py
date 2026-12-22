@@ -342,7 +342,8 @@ maxlength="120"><input name="note" placeholder="Note (optional)" maxlength="500"
 
 def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4, turns=None, requests=(),
                 grants=(), role: str = "Owner", files=(), image_mb: float = 5, error: str = "", seats=(),
-                pending_checks=(), viewer_id: int | None = None, headless_reason: str = "") -> str:
+                pending_checks=(), viewer_id: int | None = None, headless_reason: str = "", revision: str = "",
+                version_lines=()) -> str:
     from board.engine import waiting_for_approval
     from board.team import CAN, COMMENT_HINT
 
@@ -352,7 +353,7 @@ def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4, tu
     can_approve, can_control, can_comment = role in CAN["approve"], role in CAN["control"], role in CAN["comment"]
     controls = "".join(request_card(g, back, can_approve) for g in requests)
     if d.mode == "tasks" and d.status in ("in_review", "flagged"):
-        controls += review_card(d, list(seats), list(pending_checks), viewer_id, can_approve)
+        controls += review_card(d, list(seats), list(pending_checks), viewer_id, can_approve, revision, list(version_lines))
     pending = waiting_for_approval(d, turns or []) if d.mode == "tasks" and d.status == "waiting_approval" else None
     if pending is not None and not can_approve:
         items = "".join(f"<li>{html.escape(x)}</li>" for x in pending.open_issues)
@@ -414,31 +415,39 @@ SWITCH_LABELS = [("gives_work", "gives_out_work", "Gives out work"), ("must_pass
                  ("runs_headless", "runs_on_its_own", "Runs on its own")]
 
 
-def review_card(d, seats, pending: list[str], viewer_id: int | None, can_approve: bool) -> str:
-    """A result being checked, or flagged for the user: Accept anyway, Send back, and a person seat's own check."""
+def review_card(d, seats, pending: list[str], viewer_id: int | None, can_approve: bool, revision: str = "",
+                version_lines: list[str] | None = None) -> str:
+    """A result being checked, or flagged for the user: Accept anyway, Send back, and a person seat's own check. Each
+    button names the version it was pressed on; the board refuses it if a newer version arrived meanwhile."""
+    from board.revision import short_rev
+
     e = html.escape
+    which = f" · version {e(short_rev(revision))}" if revision else ""
+    rev = f'<input type="hidden" name="revision" value="{e(revision)}">'
+    lines = ('<ul class="muted" style="font-size:.9rem">' + "".join(f"<li>{e(x)}</li>" for x in version_lines)
+             + "</ul>") if version_lines else ""
     flagged = d.status == "flagged"
     mine = next((x for x in seats if x.kind == "person" and x.user_id == viewer_id and x.key in pending), None)
     names = " and ".join(d.name(k) for k in pending) or "the checkers"
     head = (f"Waiting for you: {e((d.wait_reason or 'a checker wants you to look at the latest result').rstrip('.'))}"
-            if flagged else f"Being checked by {e(names)}")
+            if flagged else f"Being checked by {e(names)}") + which
     buttons = ""
     if can_approve:
         back = (f' <button class="secondary" formaction="/d/{d.id}/send-back">Send back</button>' if flagged else "")
-        buttons = (f'<form method="post" action="/d/{d.id}/accept-anyway"><label>Optional note<textarea name="note" '
+        buttons = (f'<form method="post" action="/d/{d.id}/accept-anyway">{rev}<label>Optional note<textarea name="note" '
                    f'maxlength="1000"></textarea></label><p class="row"><button>Accept anyway</button>{back}</p></form>'
                    '<p class="muted" style="font-size:.85rem">Accept anyway gives the result to the lead now and is '
                    'logged. Send back returns it to the worker with your note. Stop is below.</p>')
     check = ""
     if mine is not None:
-        check = (f'<form method="post" action="/d/{d.id}/check"><h3 style="font-size:1rem">Your check, as '
-                 f'{e(mine.label)}</h3><p class="row"><label><input type="radio" name="verdict" value="pass" required> '
+        check = (f'<form method="post" action="/d/{d.id}/check">{rev}<h3 style="font-size:1rem">Your check, as '
+                 f'{e(mine.label)}{which}</h3><p class="row"><label><input type="radio" name="verdict" value="pass" required> '
                  'Pass</label><label><input type="radio" name="verdict" value="fix"> Fix</label><label><input '
                  'type="radio" name="verdict" value="flag"> Flag for me later</label></p><label>Notes<textarea '
                  'name="notes" required maxlength="4000"></textarea></label><label>Changes (for fix, one per line)'
                  '<textarea name="changes" maxlength="4000"></textarea></label><p><button>Post my check</button></p>'
                  '</form>')
-    return (f'<div class="card" style="border-color:var(--accent)"><strong>{head}</strong>{buttons}{check}</div>')
+    return (f'<div class="card" style="border-color:var(--accent)"><strong>{head}</strong>{lines}{buttons}{check}</div>')
 
 
 def seats_panel(d, seats, owner: bool, headless_reason: str = "") -> str:

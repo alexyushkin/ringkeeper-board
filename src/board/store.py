@@ -22,7 +22,7 @@ from board.transitions import TransitionRefused
 if TYPE_CHECKING:
     from board.sleep import Sleep
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 # Every row belongs to one user. A self-hosted board has a single user, the owner, with id 1; rows from
 # before accounts existed belong to the owner too.
@@ -568,6 +568,44 @@ def _add_v8(conn: sqlite3.Connection, now: float, upgrading: bool) -> dict | Non
     return {"before": before, "after": after}
 
 
+_V9_COLUMNS = {
+    "turns": [("revision", "TEXT NOT NULL DEFAULT ''"), ("files_json", "TEXT NOT NULL DEFAULT '[]'"),
+              ("stale", "INTEGER NOT NULL DEFAULT 0")],
+    "files": [("sha256", "TEXT NOT NULL DEFAULT ''")],
+    "session_seats": [("handed_revision", "TEXT NOT NULL DEFAULT ''")],
+}
+
+
+def _add_v9(conn: sqlite3.Connection, upgrading: bool) -> dict | None:
+    """Files from schema version 8 and older: every verdict is tied to the exact version it checked. Each result
+    gets its version id (from its text; results from before name no files), and each check the id of the result it
+    followed, so sessions from before read the same. File hashes are filled in when they are first needed."""
+    from board.revision import revision_hash, revision_id
+
+    for table, cols in _V9_COLUMNS.items():
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for name, kind in cols:
+            if name not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+    if not upgrading:
+        return None
+    for (debate_id,) in conn.execute("SELECT id FROM debates WHERE mode = 'tasks'").fetchall():
+        version, last = 0, ""
+        for tid, kind, content, sections in conn.execute(
+                "SELECT id, kind, content, sections_json FROM turns WHERE debate_id = ? ORDER BY id", (debate_id,)).fetchall():
+            if kind == "task" or (kind == "review" and json.loads(sections).get("Verdict") == "accept"):
+                version = 0
+            if kind == "result":
+                version += 1
+                last = revision_id(version, revision_hash(content, []))
+                conn.execute("UPDATE turns SET revision = ?, files_json = '[]' WHERE id = ?", (last, tid))
+            elif kind == "check" and last:
+                conn.execute("UPDATE turns SET revision = ? WHERE id = ?", (last, tid))
+    count = lambda q: conn.execute(q).fetchone()[0]  # noqa: E731
+    return {"results_with_revision": count("SELECT COUNT(*) FROM turns WHERE kind = 'result' AND revision != ''"),
+            "checks_with_revision": count("SELECT COUNT(*) FROM turns WHERE kind = 'check' AND revision != ''")}
+
+
 def stored_version(path: Path) -> int | None:
     """The schema version a board file was written with: None for a new or empty file, 0 for one older than
     the version marker."""
@@ -638,9 +676,11 @@ class Store:
                 _add_v5(conn)
             _add_v6(conn, clock(), version is not None and version < 6)
             moved = _add_v8(conn, clock(), version is not None and version < 8)
-            if moved is not None:
+            revisions = _add_v9(conn, version is not None and version < 9)
+            if moved is not None or revisions is not None:
                 note = {"from": version, "to": SCHEMA_VERSION, "at": clock(),
-                        "backup": str(self.backup) if self.backup else "", **moved}
+                        "backup": str(self.backup) if self.backup else "", **(moved or {}),
+                        "revisions": revisions or {}}
                 conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (f"migration_v{SCHEMA_VERSION}", json.dumps(note)))
             conn.execute("INSERT OR IGNORE INTO users (id, email, name, created_at) VALUES (?, NULL, 'Owner', ?)",
                          (OWNER_ID, clock()))
@@ -1028,8 +1068,9 @@ class Store:
             return target
 
     def turn_count(self, debate_id: str, c: sqlite3.Connection | None = None) -> int:
+        """The turns that count (verdicts on versions that were no longer current are left out, as in turns())."""
         with self._use(c) as c:
-            return c.execute("SELECT COUNT(*) FROM turns WHERE debate_id = ?", (debate_id,)).fetchone()[0]
+            return c.execute("SELECT COUNT(*) FROM turns WHERE debate_id = ? AND stale = 0", (debate_id,)).fetchone()[0]
 
     def status_of(self, debate_id: str, c: sqlite3.Connection | None = None) -> str | None:
         with self._use(c) as c:
@@ -1176,19 +1217,27 @@ class Store:
             self._guard(c, turn.debate_id)
             cur = c.execute(
                 """INSERT INTO turns (debate_id, round, author, role, kind, content, agree,
-                   open_issues_json, sections_json, tool_log_json, log_path, started_at, finished_at, seat_id)
+                   open_issues_json, sections_json, tool_log_json, log_path, started_at, finished_at, seat_id,
+                   revision, files_json, stale)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,
-                   COALESCE(?, (SELECT id FROM session_seats WHERE debate_id = ? AND key = ?)))""",
+                   COALESCE(?, (SELECT id FROM session_seats WHERE debate_id = ? AND key = ?)),?,?,?)""",
                 (turn.debate_id, turn.round, turn.author, turn.role, turn.kind, turn.content,
                  None if turn.agree is None else int(turn.agree), json.dumps(turn.open_issues),
                  json.dumps(turn.sections), json.dumps(turn.tool_log), turn.log_path,
-                 turn.started_at, turn.finished_at, turn.seat_id, turn.debate_id, turn.author),
+                 turn.started_at, turn.finished_at, turn.seat_id, turn.debate_id, turn.author,
+                 turn.revision, json.dumps([f.as_dict() for f in turn.files]), int(turn.stale)),
             )
             turn.id = cur.lastrowid
         return turn
 
     def turns(self, debate_id: str, c: sqlite3.Connection | None = None) -> list[Turn]:
+        """A session's turns, without the verdicts on versions that were no longer current (all_turns has those)."""
+        return [t for t in self.all_turns(debate_id, c=c) if not t.stale]
+
+    def all_turns(self, debate_id: str, c: sqlite3.Connection | None = None) -> list[Turn]:
+        """Every turn, with the verdicts on versions that were no longer current (kept and shown, never counted)."""
         from board.models import USER_KEY
+        from board.revision import FileRef
 
         with self._use(c) as c:
             self._guard(c, debate_id)
@@ -1204,7 +1253,9 @@ class Store:
                  tool_log=json.loads(r["tool_log_json"]), log_path=r["log_path"],
                  started_at=r["started_at"], finished_at=r["finished_at"], id=r["id"],
                  superseded=bool(r["superseded"]), seat_id=r["seat_id"],
-                 name=owner if r["author"] == USER_KEY else (r["seat_label"] or ""))
+                 name=owner if r["author"] == USER_KEY else (r["seat_label"] or ""),
+                 revision=r["revision"] or "", files=[FileRef(**f) for f in json.loads(r["files_json"] or "[]")],
+                 stale=bool(r["stale"]))
             for r in rows
         ]
 
@@ -1532,12 +1583,30 @@ class Store:
         return SharedFile(id=r["id"], owner_kind=r["owner_kind"], owner_id=r["owner_id"], name=r["name"],
                           version=r["version"], kind=r["kind"], mime=r["mime"], size=r["size"], url=r["url"],
                           created_by=r["created_by"], created_at=r["created_at"], note=r["note"],
-                          from_context=r["from_context"])
+                          from_context=r["from_context"], sha256=r["sha256"] or "")
 
-    def files_of(self, kind: str, owner_id: str) -> list[SharedFile]:
+    def file_sha(self, f: SharedFile, c: sqlite3.Connection | None = None) -> str:
+        """A file version's content hash; a file from before version 9 gets it now, once."""
+        from board.revision import sha256_hex
+
+        if f.sha256:
+            return f.sha256
+        with self._use(c) as c:
+            if f.kind == "link":
+                data: bytes | str = f.url
+            else:
+                row = c.execute("SELECT blob_id FROM files WHERE id = ?", (f.id,)).fetchone()
+                parts = c.execute("SELECT data FROM file_chunks WHERE blob_id = ? ORDER BY n",
+                                  (row["blob_id"],)).fetchall() if row and row["blob_id"] is not None else []
+                data = b"".join(bytes(p["data"]) for p in parts)
+            f.sha256 = sha256_hex(data)
+            c.execute("UPDATE files SET sha256 = ? WHERE id = ?", (f.sha256, f.id))
+        return f.sha256
+
+    def files_of(self, kind: str, owner_id: str, c: sqlite3.Connection | None = None) -> list[SharedFile]:
         """Every version of the files of one session or saved context, newest version of each name first. The
         caller has already checked that this user may see that session or context."""
-        with self._conn() as c:
+        with self._use(c) as c:
             rows = c.execute("SELECT * FROM files WHERE owner_kind = ? AND owner_id = ? ORDER BY key, version DESC",
                              (kind, str(owner_id))).fetchall()
         return [self._file(r) for r in rows]
@@ -1574,6 +1643,8 @@ class Store:
     def add_file(self, kind: str, owner_id: str, name: str, key: str, file_kind: str, mime: str, data: bytes | None,
                  url: str, by: str, note: str) -> int:
         """Stores a file as the next version of its name, in one transaction. Returns the version."""
+        from board.revision import sha256_hex
+
         now = self.clock()
         with self._conn() as c:
             version = c.execute("SELECT COALESCE(MAX(version), 0) FROM files WHERE owner_kind = ? AND owner_id = ? "
@@ -1585,19 +1656,20 @@ class Store:
                                  (len(data), n, now)).lastrowid
                 c.executemany("INSERT INTO file_chunks (blob_id, n, data) VALUES (?,?,?)",
                               [(blob, i, data[i * self.CHUNK:(i + 1) * self.CHUNK]) for i in range(n)])
+            # The content hash ties a result version to exactly these bytes (a link: its address). Hashed once, here.
             c.execute("""INSERT INTO files (owner_kind, owner_id, name, key, version, kind, mime, size, blob_id, url,
-                         created_by, created_at, note) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                         created_by, created_at, note, sha256) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                       (kind, str(owner_id), name, key, version, file_kind, mime, len(data) if data is not None else 0,
-                       blob, url, by[:200], now, note))
+                       blob, url, by[:200], now, note, sha256_hex(data if data is not None else url)))
         return version
 
     def copy_context_files(self, debate_id: str, context_id: int, context_name: str) -> int:
         """Gives a session copies of a saved context's files. The copies share the stored bytes."""
         with self._conn() as c:
             return c.execute("""INSERT OR IGNORE INTO files (owner_kind, owner_id, name, key, version, kind, mime, size,
-                                blob_id, url, created_by, created_at, note, from_context)
+                                blob_id, url, created_by, created_at, note, from_context, sha256)
                                 SELECT 'debate', ?, name, key, version, kind, mime, size, blob_id, url, created_by,
-                                created_at, note, ? FROM files WHERE owner_kind = 'context' AND owner_id = ?""",
+                                created_at, note, ?, sha256 FROM files WHERE owner_kind = 'context' AND owner_id = ?""",
                              (debate_id, context_name, str(context_id))).rowcount
 
     def delete_files_of(self, kind: str, owner_id: str, c: sqlite3.Connection | None = None) -> int:
@@ -1656,6 +1728,18 @@ class Store:
                     "runs_headless", "sees_every_version", "user_id", "joined_at", "last_seen", "project", "chat",
                     "link", "stand_in", "nudged_for", "handle", "openai_session", "session_mismatches", "failures",
                     "limit_waits", "next_try_at", "wait_reason"}
+
+    def set_handed_revision(self, debate_id: str, key: str, revision: str, c: sqlite3.Connection | None = None) -> None:
+        """The version id a checker seat was last shown to check: a verdict that names none counts for it."""
+        with self._use(c) as c:
+            c.execute("UPDATE session_seats SET handed_revision = ? WHERE debate_id = ? AND key = ?",
+                      (revision, debate_id, key))
+
+    def handed_revision(self, debate_id: str, key: str, c: sqlite3.Connection | None = None) -> str:
+        with self._use(c) as c:
+            row = c.execute("SELECT handed_revision FROM session_seats WHERE debate_id = ? AND key = ?",
+                            (debate_id, key)).fetchone()
+        return (row["handed_revision"] or "") if row else ""
 
     def set_seat(self, debate_id: str, key: str, c: sqlite3.Connection | None = None, **fields) -> None:
         """Make a seat (if there isn't one with this key) and change its fields."""
