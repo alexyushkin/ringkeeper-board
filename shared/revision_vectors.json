@@ -1,0 +1,102 @@
+{
+  "about": "Revision ids: the same result text and files must give the same id on both boards. Each case gives the text, the files (key, name, version, sha256), the exact text that is hashed (payload), its SHA-256 and the id. Tested by tests/test_revision.py (Python board) and cloud/test/revision.test.ts (cloud board).",
+  "cases": [
+    {
+      "name": "a result with no files",
+      "version": 1,
+      "text": "## Result\nThree ways: a click-to-call button ($0), a faster page ($200) and a business profile ($0).\n\n## Evidence\n- Checked the site and the price pages\n\n## Needs approval\n- none\n",
+      "files": [],
+      "payload": "rk-rev-1\n178:## Result\nThree ways: a click-to-call button ($0), a faster page ($200) and a business profile ($0).\n\n## Evidence\n- Checked the site and the price pages\n\n## Needs approval\n- none\n",
+      "hash": "22a2930a0995c894ab0a29071c711934b2b405f7d001433e2d4ab5cb1fc6d947",
+      "id": "v1-22a2930a0995"
+    },
+    {
+      "name": "the same result with Windows line endings and spaces around it gives the same id",
+      "version": 1,
+      "text": "  \r\n## Result\r\nThree ways: a click-to-call button ($0), a faster page ($200) and a business profile ($0).\r\n\r\n## Evidence\r\n- Checked the site and the price pages\r\n\r\n## Needs approval\r\n- none\r\n\t\n",
+      "files": [],
+      "payload": "rk-rev-1\n178:## Result\nThree ways: a click-to-call button ($0), a faster page ($200) and a business profile ($0).\n\n## Evidence\n- Checked the site and the price pages\n\n## Needs approval\n- none\n",
+      "hash": "22a2930a0995c894ab0a29071c711934b2b405f7d001433e2d4ab5cb1fc6d947",
+      "id": "v1-22a2930a0995"
+    },
+    {
+      "name": "a later version of the same text keeps the hash and changes only the number",
+      "version": 3,
+      "text": "## Result\nThree ways: a click-to-call button ($0), a faster page ($200) and a business profile ($0).\n\n## Evidence\n- Checked the site and the price pages\n\n## Needs approval\n- none\n",
+      "files": [],
+      "payload": "rk-rev-1\n178:## Result\nThree ways: a click-to-call button ($0), a faster page ($200) and a business profile ($0).\n\n## Evidence\n- Checked the site and the price pages\n\n## Needs approval\n- none\n",
+      "hash": "22a2930a0995c894ab0a29071c711934b2b405f7d001433e2d4ab5cb1fc6d947",
+      "id": "v3-22a2930a0995"
+    },
+    {
+      "name": "a result with one file",
+      "version": 1,
+      "text": "## Result\nA FizzBuzz script for 1 to 15, shared on the board as fizzbuzz.py.\n\n## Evidence\n- Ran it for 1 to 15\n\n## Artifacts\n- fizzbuzz.py\n\n## Needs approval\n- none\n",
+      "files": [
+        {
+          "key": "fizzbuzz.py",
+          "name": "fizzbuzz.py",
+          "version": 1,
+          "sha256": "85b138d38845e9c488d3afd5a439880c3634aa531a3f4820c761c974edb2203f"
+        }
+      ],
+      "payload": "rk-rev-1\n164:## Result\nA FizzBuzz script for 1 to 15, shared on the board as fizzbuzz.py.\n\n## Evidence\n- Ran it for 1 to 15\n\n## Artifacts\n- fizzbuzz.py\n\n## Needs approval\n- none\n11:fizzbuzz.py\n11:fizzbuzz.py\n1:1\n64:85b138d38845e9c488d3afd5a439880c3634aa531a3f4820c761c974edb2203f\n",
+      "hash": "a62ce4a305519b65d30ed67310b0e79b7a9283c4dff8175add25d09dc04a8a24",
+      "id": "v1-a62ce4a30551"
+    },
+    {
+      "name": "the same text with a changed file",
+      "version": 2,
+      "text": "## Result\nA FizzBuzz script for 1 to 15, shared on the board as fizzbuzz.py.\n\n## Evidence\n- Ran it for 1 to 15\n\n## Artifacts\n- fizzbuzz.py\n\n## Needs approval\n- none\n",
+      "files": [
+        {
+          "key": "fizzbuzz.py",
+          "name": "fizzbuzz.py",
+          "version": 2,
+          "sha256": "5474f6ffe3bde65266760b477d5e91fdc548699868bab97e295ada1e0b0a1d90"
+        }
+      ],
+      "payload": "rk-rev-1\n164:## Result\nA FizzBuzz script for 1 to 15, shared on the board as fizzbuzz.py.\n\n## Evidence\n- Ran it for 1 to 15\n\n## Artifacts\n- fizzbuzz.py\n\n## Needs approval\n- none\n11:fizzbuzz.py\n11:fizzbuzz.py\n1:2\n64:5474f6ffe3bde65266760b477d5e91fdc548699868bab97e295ada1e0b0a1d90\n",
+      "hash": "3ae0c48bc2d64546d33cb4d2d5e40de120cf93eb7ddffb418771a62752ca007d",
+      "id": "v2-3ae0c48bc2d6"
+    },
+    {
+      "name": "files are sorted by key, so their order doesn't matter",
+      "version": 1,
+      "text": "Two files: Logo.png and a menu.",
+      "files": [
+        {
+          "key": "menu.md",
+          "name": "menu.md",
+          "version": 1,
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "key": "logo.png",
+          "name": "Logo.png",
+          "version": 3,
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+      ],
+      "payload": "rk-rev-1\n31:Two files: Logo.png and a menu.\n8:logo.png\n8:Logo.png\n1:3\n64:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n7:menu.md\n7:menu.md\n1:1\n64:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+      "hash": "a829d1258f0f46fb288c4a751a29f25bbd2336358c5b3397f174fb9ba367d940",
+      "id": "v1-a829d1258f0f"
+    },
+    {
+      "name": "text outside English is counted in UTF-8 bytes",
+      "version": 2,
+      "text": "Меню: круассан 3,50 €, café crème 2 € 🥐",
+      "files": [
+        {
+          "key": "café.txt",
+          "name": "Café.txt",
+          "version": 1,
+          "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        }
+      ],
+      "payload": "rk-rev-1\n60:Меню: круассан 3,50 €, café crème 2 € 🥐\n9:café.txt\n9:Café.txt\n1:1\n64:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\n",
+      "hash": "acc3e61be8bb3a093b7350a33c2dda9d256cf21ef9e302947e89d77797267c93",
+      "id": "v2-acc3e61be8bb"
+    }
+  ]
+}

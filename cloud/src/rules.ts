@@ -1,5 +1,7 @@
 // The debate rules, ported from the Python board (brief.py, turnfmt.py, engine.py, context.py).
 // Pure functions with no storage, so they can be tested on their own.
+import { REVISION_RE, contentOf } from "./revision";
+import type { FileRef } from "./revision";
 
 export type App = "claude" | "gpt";
 export const APPS: App[] = ["claude", "gpt"];
@@ -442,6 +444,12 @@ export type Turn = {
   finishedAt: number;
   /** An earlier conclusion or sign-off, replaced when the user extended the debate. */
   superseded?: boolean;
+  /** A result: its version id. A check: the version it checked. */
+  revision?: string;
+  /** A result: the files its version covers, as they were when it was posted. */
+  files?: FileRef[];
+  /** A check on a version that was no longer current: kept and shown, never counted. */
+  stale?: boolean;
 };
 
 export type Step = { kind: Kind; author: SeatKey; round: number; role: "proposer" | "critic" | "writer" | "reviewer" | "lead" | "worker" | "checker" };
@@ -763,10 +771,14 @@ export function taskSummary(turns: Turn[], d?: DebateInfo): string {
 // see every version) check the new version. A result goes back for fixes at most MAX_FIX_ROUNDS times.
 
 export const MAX_FIX_ROUNDS = 3;
-export const CHECK_SECTIONS = ["Verdict", "Notes", "Changes"];
+export const CHECK_SECTIONS = ["Checked", "Verdict", "Notes", "Changes"];
 const CHECK_VERDICTS = ["pass", "fix", "flag"];
 
-export const CHECK_FORMAT = `## Verdict
+/** The verdict format; the board puts the id of the version it hands out in "Checked". */
+export const checkFormat = (revision: string) => `## Checked
+${revision || "(the version id the board gave you, like v2-1a2b3c4d5e6f)"}
+
+## Verdict
 pass, fix or flag
 
 ## Notes
@@ -775,8 +787,10 @@ pass, fix or flag
 ## Changes
 - (only for fix: each exact change the worker must make, one per line)
 `;
+export const CHECK_FORMAT = checkFormat("");
 
-export function parseCheck(text: string): Parsed {
+/** A parsed check; `revision` is the version id it names in "Checked" ("" when it names none). */
+export function parseCheck(text: string): Parsed & { revision: string } {
   const sections = splitSections(text, CHECK_SECTIONS);
   const problems = missing(sections, ["Verdict", "Notes"]);
   let verdict = "";
@@ -785,35 +799,108 @@ export function parseCheck(text: string): Parsed {
     verdict = /^flag/.test(v) ? "flag" : (v.split(/\s+/)[0] ?? "").replace(/^[.:]+|[.:]+$/g, "");
     if (!CHECK_VERDICTS.includes(verdict)) problems.push("'Verdict' must be pass, fix or flag");
   }
+  let revision = "";
+  if ((sections.Checked ?? "").trim()) {
+    const m = REVISION_RE.exec(sections.Checked);
+    if (m) revision = m[0];
+    else problems.push("'Checked' must be the version id the board gave you, like v2-1a2b3c4d5e6f");
+  }
   if ((sections.Notes ?? "").trim().length < 10) problems.push("'Notes' must say what you checked and found");
   if (verdict === "fix" && !bullets(sections.Changes ?? "").length) problems.push("a 'fix' verdict needs 'Changes' with at least one exact change, one per line");
   if (problems.length) throw new FormatError(problems);
-  return { sections: { ...sections, Verdict: verdict }, openIssues: verdict === "fix" ? bullets(sections.Changes ?? "") : [] };
+  const { Checked: _c, ...rest } = sections;
+  void _c;
+  return { sections: { ...rest, Verdict: verdict }, openIssues: verdict === "fix" ? bullets(sections.Changes ?? "") : [], revision };
 }
+
+const isBoundary = (t: Turn) => t.kind === "task" || t.kind === "review";
+const flowTurns = (turns: Turn[]) => turns.filter((t) => !t.stale);
 
 /** Index of the latest result in the current task, or -1. */
 function latestResult(turns: Turn[]): number {
   for (let i = turns.length - 1; i >= 0; i--) {
+    if (turns[i].stale) continue;
     if (turns[i].kind === "result") return i;
-    if (turns[i].kind === "task" || turns[i].kind === "review") return -1;
+    if (isBoundary(turns[i])) return -1;
   }
   return -1;
 }
 
-/** Which checkers must check the result at index r: all of them for a first version or one after the lead's
- * revise; after checkers' fixes, only those that asked (or flagged) and those that see every version. */
-export function requiredCheckers(d: DebateInfo, turns: Turn[], r = latestResult(turns)): SeatKey[] {
-  const all = d.checkers ?? [];
-  if (!all.length || r < 0) return [];
-  let prev = -1;
+/** The versions checked one after another up to the result at r: back to the task or the lead's review before it. */
+function chainTo(turns: Turn[], r: number): number[] {
+  const out = [r];
   for (let i = r - 1; i >= 0; i--) {
-    if (turns[i].kind === "result") { prev = i; break; }
-    if (turns[i].kind === "task" || turns[i].kind === "review") break;
+    if (turns[i].stale) continue;
+    if (turns[i].kind === "result") out.unshift(i);
+    else if (isBoundary(turns[i])) break;
   }
-  if (prev < 0) return all.map((c) => c.key);
-  const askers = new Set(turns.slice(prev + 1, r).filter((t) => t.kind === "check" && ["fix", "flag"].includes(t.sections.Verdict)).map((t) => t.author));
-  if (askers.has(USER_KEY)) return all.map((c) => c.key);
-  return all.filter((c) => askers.has(c.key) || c.everyVersion).map((c) => c.key);
+  return out;
+}
+
+/** The checks that count for the result at r: after it and before the next result, on its revision. */
+function checksOn(turns: Turn[], r: number): Turn[] {
+  const out: Turn[] = [];
+  const rev = turns[r].revision ?? "";
+  for (let i = r + 1; i < turns.length; i++) {
+    const t = turns[i];
+    if (t.stale) continue;
+    if (t.kind === "result" || isBoundary(t)) break;
+    if (t.kind === "check" && (!rev || !t.revision || t.revision === rev)) out.push(t);
+  }
+  return out;
+}
+
+/** Each author's newest check (the newest counts; earlier ones stay on record). */
+function newestByAuthor(checks: Turn[]): Map<SeatKey, Turn> {
+  const m = new Map<SeatKey, Turn>();
+  for (const t of checks) m.set(t.author, t);
+  return m;
+}
+
+/** Same text and files: the content part of the two revision ids matches. */
+const sameContent = (a: Turn, b: Turn) => !!a.revision && !!b.revision && contentOf(a.revision) === contentOf(b.revision);
+
+/**
+ * Where one checker stands on a result version:
+ * - checked: it posted a verdict on this exact version (its newest counts);
+ * - identical: the version has the same text and files as the one before, so its pass there carries over;
+ * - kept: "Must see every version" is off, it passed the version before, and that one went back for other checkers'
+ *   fixes (not the user's), so its pass is kept;
+ * - none: it still has to check this version.
+ * `from` is the version the pass was given on.
+ */
+export type CheckerState = { key: SeatKey; verdict: "" | "pass" | "fix" | "flag"; how: "checked" | "identical" | "kept" | "none"; from: string; turn?: Turn };
+
+/** The one place that decides whose verdict counts for which version (see CheckerState). */
+export function checkerStates(d: DebateInfo, turns: Turn[], r = latestResult(turns)): CheckerState[] {
+  const checkers = d.checkers ?? [];
+  if (!checkers.length || r < 0) return [];
+  let prev: Map<SeatKey, CheckerState> | null = null;
+  let prevIdx = -1;
+  let states: CheckerState[] = [];
+  for (const i of chainTo(turns, r)) {
+    const own = newestByAuthor(checksOn(turns, i));
+    const userAskedBefore = prevIdx >= 0 && checksOn(turns, prevIdx).some((t) => t.author === USER_KEY);
+    const identical = prevIdx >= 0 && sameContent(turns[prevIdx], turns[i]);
+    states = checkers.map((c): CheckerState => {
+      const t = own.get(c.key);
+      if (t) return { key: c.key, verdict: t.sections.Verdict as CheckerState["verdict"], how: "checked", from: turns[i].revision ?? "", turn: t };
+      const before = prev?.get(c.key);
+      if (before?.verdict === "pass") {
+        if (identical) return { key: c.key, verdict: "pass", how: "identical", from: before.from };
+        if (!c.everyVersion && !userAskedBefore) return { key: c.key, verdict: "pass", how: "kept", from: before.from };
+      }
+      return { key: c.key, verdict: "", how: "none", from: "" };
+    });
+    prev = new Map(states.map((s) => [s.key, s]));
+    prevIdx = i;
+  }
+  return states;
+}
+
+/** Which checkers must check the result at index r: every checker whose pass doesn't carry over to it. */
+export function requiredCheckers(d: DebateInfo, turns: Turn[], r = latestResult(turns)): SeatKey[] {
+  return checkerStates(d, turns, r).filter((s) => s.how === "checked" || s.how === "none").map((s) => s.key);
 }
 
 export type ReviewState = "none" | "pending" | "passed" | "fix" | "flag" | "override";
@@ -822,46 +909,62 @@ export type ReviewState = "none" | "pending" | "passed" | "fix" | "flag" | "over
 export function reviewState(d: DebateInfo, turns: Turn[]): ReviewState {
   const r = latestResult(turns);
   if (r < 0) return "none";
-  const checks = turns.slice(r + 1).filter((t) => t.kind === "check");
-  const byUser = [...checks].reverse().find((t) => t.author === USER_KEY);
+  const byUser = checksOn(turns, r).filter((t) => t.author === USER_KEY).pop();
   if (byUser) return byUser.sections.Verdict === "pass" ? "override" : "fix";
-  const required = requiredCheckers(d, turns, r);
-  if (!required.length) return "none";
-  const latestBy = new Map<SeatKey, string>();
-  for (const t of checks) latestBy.set(t.author, t.sections.Verdict);
-  if ([...latestBy.values()].includes("flag")) return "flag";
-  if (required.some((k) => !latestBy.has(k))) return "pending";
-  return [...latestBy.values()].includes("fix") ? "fix" : "passed";
+  const states = checkerStates(d, turns, r);
+  if (!states.length) return "none";
+  const counted = states.filter((s) => s.how === "checked");
+  if (counted.some((s) => s.verdict === "flag")) return "flag";
+  if (states.some((s) => s.how === "none")) return "pending";
+  return counted.some((s) => s.verdict === "fix") ? "fix" : "passed";
 }
 
 /** The checkers still to answer on the latest result. */
 export function pendingCheckers(d: DebateInfo, turns: Turn[]): SeatKey[] {
-  const r = latestResult(turns);
-  if (r < 0) return [];
-  const done = new Set(turns.slice(r + 1).filter((t) => t.kind === "check").map((t) => t.author));
-  return requiredCheckers(d, turns, r).filter((k) => !done.has(k));
+  return checkerStates(d, turns).filter((s) => s.how === "none").map((s) => s.key);
 }
 
-/** How many times the current task's result went back to the worker because of checkers. */
+/** How many times the current task's result went back to the worker because of checkers (or the user's Send back). */
 export function fixRounds(turns: Turn[]): number {
-  let n = 0;
+  const results: number[] = [];
   for (let i = turns.length - 1; i >= 0; i--) {
     const t = turns[i];
-    if (t.kind === "task" || (t.kind === "review" && t.sections.Verdict === "accept")) break;
-    if (t.kind === "result" && i > 0) {
-      const before = turns.slice(0, i);
-      let j = before.length - 1;
-      while (j >= 0 && before[j].kind === "check") j--;
-      if (j < i - 1 && before.slice(j + 1).some((c) => ["fix", "flag"].includes(c.sections.Verdict))) n++;
-    }
+    if (t.stale) continue;
+    if (t.kind === "task" || isAccept(t)) break;
+    if (t.kind === "result") results.unshift(i);
+  }
+  let n = 0;
+  for (let k = 1; k < results.length; k++) {
+    const p = results[k - 1];
+    const between = flowTurns(turns.slice(p + 1, results[k]));
+    if (between.some(isBoundary)) continue; // the lead sent it back, not a checker
+    if ([...newestByAuthor(checksOn(turns, p)).values()].some((c) => ["fix", "flag"].includes(c.sections.Verdict))) n++;
   }
   return n;
 }
 
-/** The checks on the latest result (for the worker's fix text and the lead's review text). */
+/** The checks that count on the latest result, each author's newest (for the worker's fix text and the lead's review text). */
 export function latestChecks(turns: Turn[]): Turn[] {
   const r = latestResult(turns);
-  return r < 0 ? [] : turns.slice(r + 1).filter((t) => t.kind === "check");
+  return r < 0 ? [] : [...newestByAuthor(checksOn(turns, r)).values()].sort((a, b) => a.id - b.id);
+}
+
+/** Which version of the current task's result is the latest (1 for the first; 0 before any). */
+export function resultVersion(turns: Turn[]): number {
+  let v = 0;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const t = turns[i];
+    if (t.stale) continue;
+    if (t.kind === "task" || isAccept(t)) break;
+    if (t.kind === "result") v++;
+  }
+  return v;
+}
+
+/** The latest result of the current task (the version being checked or reviewed), if any. */
+export function currentResult(turns: Turn[]): Turn | undefined {
+  const r = latestResult(turns);
+  return r < 0 ? undefined : turns[r];
 }
 
 /** Every step open right now: several checkers can work on one result at once. */

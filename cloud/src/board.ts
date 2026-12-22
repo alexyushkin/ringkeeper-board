@@ -237,9 +237,9 @@ export class Board extends DurableObject<Env> {
   deleteDebateAs(userId: number, id: string) { return asResult(() => this.core.pageDeleteDebate(userId, id)); }
   setSeatAs(userId: number, id: string, key: string, job: string, sw: Switches, base: string) { return this.run(base, () => asResult(() => this.core.pageSetSeat(userId, id, key, job, sw))); }
   undoJobAs(userId: number, id: string, key: string, base: string) { return this.run(base, () => asResult(() => this.core.pageUndoJob(userId, id, key))); }
-  acceptAnywayAs(userId: number, id: string, note: string, base: string) { return this.run(base, () => asResult(() => this.core.pageAcceptAnyway(userId, id, note))); }
-  sendBackAs(userId: number, id: string, note: string, base: string) { return this.run(base, () => asResult(() => this.core.pageSendBack(userId, id, note))); }
-  checkAs(userId: number, id: string, verdict: string, notes: string, changes: string, base: string) { return this.run(base, () => asResult(() => this.core.pageCheckAs(userId, id, verdict, notes, changes))); }
+  acceptAnywayAs(userId: number, id: string, note: string, base: string, revision = "") { return this.run(base, () => asResult(() => this.core.pageAcceptAnyway(userId, id, note, revision))); }
+  sendBackAs(userId: number, id: string, note: string, base: string, revision = "") { return this.run(base, () => asResult(() => this.core.pageSendBack(userId, id, note, revision))); }
+  checkAs(userId: number, id: string, verdict: string, notes: string, changes: string, base: string, revision = "") { return this.run(base, () => asResult(() => this.core.pageCheckAs(userId, id, verdict, notes, changes, revision))); }
   grantsViewAs(userId: number) { return this.core.grantsView(userId); }
 
   // --- team rooms ---

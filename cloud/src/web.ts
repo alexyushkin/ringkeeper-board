@@ -1,4 +1,5 @@
 import { DISPLAY } from "./rules";
+import { shortRev } from "./revision";
 import { ENDED, STATUS_WORDS, offered } from "./transitions";
 import type { DebateView, SavedContext } from "./board";
 import type { SharedFile } from "./core";
@@ -130,14 +131,20 @@ ${owner ? `<form method="post" action="/contexts/${c.id}/delete"><p style="margi
 <p class="muted">What your chats saved about themselves, so the other app can read it and debates can use it as background. Debates keep their own copy, so deleting here doesn't change them.</p>${list}`, { signedIn: true, owner });
 }
 
-function heading(t: { kind: string; round: number; author: string; role: string; agree: boolean | null; sections: Record<string, string> }, name: (k: string) => string): string {
+function heading(t: { kind: string; round: number; author: string; role: string; agree: boolean | null; sections: Record<string, string>; revision?: string }, name: (k: string) => string, current = ""): string {
   const who = name(t.author);
+  const v = t.revision ? shortRev(t.revision) : "";
   switch (t.kind) {
+    case "check": {
+      const verdict = t.sections.Verdict ?? "";
+      const what = t.author === "user" ? (verdict === "pass" ? "accepted" : "sent back") : ({ pass: "passed", fix: "fix on", flag: "flagged" } as Record<string, string>)[verdict] ?? verdict;
+      return `${who}: ${what}${v ? ` ${v}` : ""}${t.author === "user" && verdict === "pass" ? " anyway" : ""}${t.revision && current && t.revision !== current ? " (not current)" : ""}`;
+    }
     case "turn": return `Round ${t.round}: ${who} (${t.role})${t.agree ? " · agrees" : ""}`;
     case "conclusion": return `Conclusion, written by ${who}`;
     case "signoff": return `${who}'s sign-off: ${t.sections.Verdict ?? ""}`;
     case "task": return `Task ${t.round}, from ${who}`;
-    case "result": return `${who}'s result for task ${t.round}`;
+    case "result": return `${who}'s result for task ${t.round}${v ? `, version ${v}` : ""}${t.revision && current && t.revision !== current ? " (not current)" : ""}`;
     default: return `${who}'s review of task ${t.round}: ${t.sections.Verdict ?? ""}`;
   }
 }
@@ -208,14 +215,18 @@ function reviewCard(v: DebateView, name: (k: string) => string, canApprove: bool
   const id = escape(d.id);
   const flagged = d.status === "flagged";
   const mine = v.seats.find((s) => s.kind === "person" && s.userId === v.viewerId && v.pendingChecks.includes(s.key));
-  const head = flagged ? `Waiting for you: ${escape(d.waitReason || "a checker wants you to look at the latest result")}` : `Being checked by ${escape(v.pendingChecks.map(name).join(" and ") || "the checkers")}`;
-  const buttons = canApprove ? `<form method="post" action="/d/${id}/accept-anyway"><label>Optional note<textarea name="note" maxlength="1000"></textarea></label>
+  const which = v.revision ? ` · version ${escape(shortRev(v.revision))}` : "";
+  const head = (flagged ? `Waiting for you: ${escape(d.waitReason || "a checker wants you to look at the latest result")}` : `Being checked by ${escape(v.pendingChecks.map(name).join(" and ") || "the checkers")}`) + which;
+  const lines = v.versionLines.length ? `<ul class="muted" style="font-size:.9rem">${v.versionLines.map((l) => `<li>${escape(l)}</li>`).join("")}</ul>` : "";
+  // Each button names the version it was pressed on; the board refuses it if a newer version arrived meanwhile.
+  const rev = `<input type="hidden" name="revision" value="${escape(v.revision)}">`;
+  const buttons = canApprove ? `<form method="post" action="/d/${id}/accept-anyway">${rev}<label>Optional note<textarea name="note" maxlength="1000"></textarea></label>
 <p class="row"><button>Accept anyway</button>${flagged ? ` <button class="secondary" formaction="/d/${id}/send-back">Send back</button>` : ""}</p></form>
 <p class="muted" style="font-size:.85rem">Accept anyway gives the result to the lead now and is logged. Send back returns it to the worker with your note. Stop is below.</p>` : "";
-  const check = mine ? `<form method="post" action="/d/${id}/check"><h3 style="font-size:1rem">Your check, as ${escape(mine.label)}</h3>
+  const check = mine ? `<form method="post" action="/d/${id}/check">${rev}<h3 style="font-size:1rem">Your check, as ${escape(mine.label)}${which}</h3>
 <p class="row"><label><input type="radio" name="verdict" value="pass" required> Pass</label><label><input type="radio" name="verdict" value="fix"> Fix</label><label><input type="radio" name="verdict" value="flag"> Flag for me later</label></p>
 <label>Notes<textarea name="notes" required maxlength="4000"></textarea></label><label>Changes (for fix, one per line)<textarea name="changes" maxlength="4000"></textarea></label><p><button>Post my check</button></p></form>` : "";
-  return `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">${head}</h2>${buttons}${check}</div>`;
+  return `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">${head}</h2>${lines}${buttons}${check}</div>`;
 }
 
 /** The part of a debate page that refreshes itself. */
@@ -224,7 +235,8 @@ export function thread(v: DebateView): string {
   const byKey = new Map(v.seats.map((s) => [s.key, s.label]));
   const name = (k: string) => byKey.get(k) || (DISPLAY as Record<string, string>)[k] || k;
   const turns = v.turns.map((t) => {
-    const head = heading(t, name) + (t.superseded ? " (superseded: the debate was extended after it)" : "");
+    const head = heading(t, name, v.revision) + (t.superseded ? " (superseded: the debate was extended after it)" : "") +
+      (t.stale ? " · checked an older version, so it doesn't count" : "");
     return { at: t.finishedAt, html: `<div class="card"><h2 style="font-size:1.05rem;margin-top:0">${escape(head)} <span class="muted" style="font-weight:normal">· ${time(t.finishedAt)}</span></h2><div class="turn">${body(t.content)}</div></div>` };
   });
   const notes = v.comments.map((c) => ({
