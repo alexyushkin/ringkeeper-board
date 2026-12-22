@@ -23,7 +23,7 @@ main{max-width:56rem;margin:0 auto;padding:1.5rem}
 .muted{color:var(--muted)}.pill{display:inline-block;padding:.1rem .6rem;border-radius:99px;background:var(--line);font-size:.85rem}
 a{color:var(--cyan)}table{border-collapse:collapse}td,th{border:1px solid var(--line);padding:.3rem .5rem}
 input,select,textarea,button{font:inherit;border-radius:8px;border:1px solid var(--line);padding:.5rem .7rem;background:var(--bg);color:var(--text)}
-button{background:var(--accent);border:0;color:#fff;cursor:pointer}button.secondary{background:var(--line);color:var(--text)}
+button{background:var(--accent);border:0;color:#fff;cursor:pointer}button.secondary{background:var(--line);color:var(--text)}input[type=file]::file-selector-button{font:inherit;background:var(--line);color:var(--text);border:0;border-radius:6px;padding:.3rem .7rem;margin-right:.6rem;cursor:pointer}
 textarea{width:100%;min-height:4.5rem}.row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}
 .what{display:grid;grid-template-columns:max-content 1fr;gap:.2rem 1rem;margin:.5rem 0}.what dt{color:var(--muted)}.what dd{margin:0}
 button[disabled]{opacity:.45;cursor:not-allowed}.error{color:#f87171}
