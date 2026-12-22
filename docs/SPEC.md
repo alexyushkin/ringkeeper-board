@@ -249,3 +249,13 @@ Production deploys of the cloud board (`ringkeeper-board` on Cloudflare), newest
 - **Checks after the deploy:** the smoke suite's checks without sign-in all passed; `/agent/mcp` refused a call with no key and one with a made-up key (401); the three icons load; the sign-in page title says "(online)"; the existing debate is still listed; no errors in the log during the checks. Not checked live: making an agent key on the Settings page, and the webhook (its secrets are not set, so it is off).
 - **Roll back the code:** `npx wrangler rollback 1b9d637f-8980-4fb0-8a75-b56051b36761` (in `cloud/`). The old code ignores the `agent_keys` table, so the data does not need restoring; agent keys stop working until the new code is back.
 - **Desktop app (this PC):** not rebuilt, so it does not show its "this PC" label yet.
+
+### 2026-12-22: every verdict tied to the exact version it checked (PRs 19 and 20), board version 6 to 7 (cloud) and 8 to 9 (Python)
+
+- **Live before:** Worker version `b701e1ac-0ba1-4e28-8843-adb640921a33`, board version 6.
+- **Deployed:** `main` at `81ad7c2`, on 2026-12-22, as Worker version `a5d57278-122a-4b3e-86ca-d06a52c6749e`.
+- **Checked first:** all four CI checks on PRs 19 and 20 passed; on the merged code the 1,121 cloud tests passed. On a temporary copy (`ringkeeper-board-bench`, deleted afterwards with its sign-in storage), a 4.66 MB page upload took 29 and 40 ms of the board's CPU against 19 and 28 ms before (the file's hash is taken when it is shared); the Worker part stayed at 1 ms; posting a result that names the file took 4 ms. The probe's whole task session (result, check with its version id, the lead's review, get_status) worked there.
+- **Counts on first start** (from `board_migrated`, 16 ms of CPU once, with the board starting up): from 6 to 7; before, 1 debate, 4 turns, 0 saved contexts; after, 0 files, 2 seats, 0 results and 0 checks given a version id (the only debate is a live one). The copy is in `backup_v6_*`.
+- **Checks after the deploy:** `list_debates` through the real connector answered with the existing debate.
+- **Roll back the code:** `npx wrangler rollback b701e1ac-0ba1-4e28-8843-adb640921a33` (in `cloud/`). The old code ignores the new columns, so the data does not need restoring.
+- **Desktop app (this PC):** rebuilt from `81ad7c2` as `dist\RingkeeperBoard.exe` (the previous program is kept as `dist\RingkeeperBoard.previous.exe`), and not started: it stays off until the user starts it. Its board file moves from version 8 to 9 on its next start; run on a copy of that file, the move gave 2 results their version ids and kept a copy of the file first.
