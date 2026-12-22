@@ -27,3 +27,10 @@ describe("the page style", () => {
     expect(text).toMatch(/input,select,textarea,button\{[^}]*border-radius:8px/);
   });
 });
+
+describe("the file picker", () => {
+  it("styles the Choose File button like the board's other buttons", async () => {
+    const text = await html("Debate", "<input type=file>", { signedIn: true }).text();
+    expect(text).toMatch(/input\[type=file\]::file-selector-button\{[^}]*background:var\(--line\)/);
+  });
+});

@@ -1,5 +1,6 @@
 """Which board is which: the desktop app calls itself "Ringkeeper Board (this PC)" and tells the chats to use the
 online board when the user has one; Docker has no label unless BOARD_LABEL sets one."""
+import re
 
 from board import desktop, server, web
 from board.config import Settings
@@ -35,3 +36,7 @@ def test_every_page_shows_the_label(monkeypatch):
     assert "&lt;b&gt;" in web.page("Debates", "") and "<b>" not in web.page("Debates", "").split("<main>")[0].split("</style>")[1]
     monkeypatch.setattr(web, "LABEL", "")
     assert 'class="pill"' not in web.page("Debates", "").split("<main>")[0]
+
+
+def test_file_picker_button_matches_the_board():
+    assert re.search(r"input\[type=file\]::file-selector-button\{[^}]*background:var\(--line\)", web.page("Debate", ""))
