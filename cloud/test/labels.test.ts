@@ -20,3 +20,10 @@ describe("the online board's label", () => {
     expect([...APPLE_TOUCH_ICON().slice(1, 4)].map((c) => String.fromCharCode(c)).join("")).toBe("PNG");
   });
 });
+
+describe("the page style", () => {
+  it("styles drop-downs like the other fields", async () => {
+    const text = await html("Settings", "<select><option>x</option></select>", { signedIn: true }).text();
+    expect(text).toMatch(/input,select,textarea,button\{[^}]*border-radius:8px/);
+  });
+});
