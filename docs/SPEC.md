@@ -268,3 +268,14 @@ Production deploys of the cloud board (`ringkeeper-board` on Cloudflare), newest
 - **Data:** no change; only the page style changed.
 - **Checks after the deploy:** the smoke suite's checks without sign-in all passed; the live page's style rule includes `select`; a made-up agent key was refused (401).
 - **Roll back the code:** `npx wrangler rollback a5d57278-122a-4b3e-86ca-d06a52c6749e` (in `cloud/`).
+
+### 2026-12-22: Choose File button styled like the other buttons (PR 22), board version stays 7
+
+- **Live before:** Worker version `46724d35-77a6-47bd-ac39-0b1aaa26827a`, made at 18:31 UTC when the `BOARD_WEBHOOK_TOKEN` secret was saved (same code as `9ccf922c`), board version 7.
+- **Mistake on the way:** at 18:58 UTC, before PR 22 was merged, `main` at `7264b18` (the same code as the live version) was deployed as `642c82cd-db7e-4ea1-aece-a0e69da8028f`. `46724d35` was restored 13 seconds later with `npx wrangler rollback`. The public checks passed during that window. Check that the PR is merged before deploying.
+- **Deployed:** `main` at `54c7fc8`, at 2026-12-22T20:12:56Z, as Worker version `ff4836b7-8982-44b8-8101-db39b6bea986`.
+- **Checked first:** all four CI checks on PR 22 passed; on the branch, 1,123 cloud tests, the Python label tests and a trial build passed.
+- **Data:** no change; only the page style changed. The four secrets (password and the three webhook settings) are still set.
+- **Checks after the deploy:** the smoke suite's checks without sign-in all passed; the live page styles `::file-selector-button`; a made-up agent key was refused (401).
+- **Roll back the code:** `npx wrangler rollback 46724d35-77a6-47bd-ac39-0b1aaa26827a` (in `cloud/`).
+- **Desktop app (this PC):** not rebuilt; it gets the button style at the next rebuild.
