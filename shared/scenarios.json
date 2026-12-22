@@ -748,31 +748,6 @@
       ]
     },
     {
-      "name": "seats, the reviewer asks for a fix: the worker posts version 2 and only the reviewer checks it again",
-      "boards": ["python"], "repeat": 20,
-      "steps": [
-        {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "other_app": "claude", "other_label": "Claude Code", "expect": "it assigns tasks to Claude Code"},
-        {"join": "W", "app": "claude", "debate": "A", "chat": "Claude Code in the repo", "expect": "is the worker"},
-        {"add_seat": "A", "app": "chatgpt", "label": "Fact-checker", "job": "fact-check every claim with real sources", "switches": {"must_pass_results": true}, "users_words": "Bring in a ChatGPT fact-checker: fact-check every claim with real sources, and it must pass every result."},
-        {"add_seat": "A", "app": "claude", "label": "Reviewer", "job": "review every result against the task", "switches": {"must_pass_results": true}, "users_words": "And a reviewer: review every result against the task, and it must pass results."},
-        {"join": "F", "app": "gpt", "debate": "A", "seat": "Fact-checker", "chat": "Fact-check chat"},
-        {"join": "R", "app": "claude", "debate": "A", "seat": "Reviewer", "chat": "Review chat"},
-        {"wait": "A", "expect": "Write task 1"},
-        {"post": "A", "text": "task"},
-        {"wait": "W", "expect": "Task 1 from the Claude chat"},
-        {"post": "W", "text": "result"},
-        {"parallel": [{"post": "F", "text": "check_pass"}, {"post": "R", "text": "check_fix"}]},
-        {"expect": {"debate": "A", "status": "running", "check_verdicts_sorted": ["fix", "pass"]}},
-        {"wait": "W", "expect": "From Reviewer (fix)", "expect_also": ["Make the faster page $250"]},
-        {"post": "W", "text": "result", "expect": "Reviewer must pass it"},
-        {"expect": {"debate": "A", "status": "in_review", "pending_checks": ["Reviewer"]}},
-        {"wait": "F", "expect": "Still"},
-        {"post": "F", "text": "check_pass", "expect": "It isn't this chat's turn"},
-        {"post": "R", "text": "check_pass", "expect": "Every checker passed it"},
-        {"wait": "A", "expect": "checked and passed by Reviewer"}
-      ]
-    },
-    {
       "name": "seats, the fact-checker flags a result for the user: paused, the user is told, and nothing moves",
       "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
@@ -907,31 +882,8 @@
       ]
     },
     {
-      "name": "seats, Accept anyway: the result goes to the lead and the override is logged",
-      "boards": ["python"], "repeat": 20,
-      "steps": [
-        {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "other_app": "claude", "other_label": "Claude Code", "expect": "it assigns tasks to Claude Code"},
-        {"join": "W", "app": "claude", "debate": "A", "chat": "Claude Code in the repo", "expect": "is the worker"},
-        {"add_seat": "A", "app": "chatgpt", "label": "Fact-checker", "job": "fact-check every claim with real sources", "switches": {"must_pass_results": true}, "users_words": "Bring in a ChatGPT fact-checker: fact-check every claim with real sources, and it must pass every result."},
-        {"add_seat": "A", "app": "claude", "label": "Reviewer", "job": "review every result against the task", "switches": {"must_pass_results": true}, "users_words": "And a reviewer: review every result against the task, and it must pass results."},
-        {"join": "F", "app": "gpt", "debate": "A", "seat": "Fact-checker", "chat": "Fact-check chat"},
-        {"join": "R", "app": "claude", "debate": "A", "seat": "Reviewer", "chat": "Review chat"},
-        {"wait": "A", "expect": "Write task 1"},
-        {"post": "A", "text": "task"},
-        {"wait": "W", "expect": "Task 1 from the Claude chat"},
-        {"post": "W", "text": "result"},
-        {"post": "F", "text": "check_flag"},
-        {"accept_anyway": "A", "note": "I checked the business profile myself."},
-        {"expect": {"debate": "A", "status": "running", "comment_text": "accepted the result anyway"}},
-        {"wait": "A", "expect": "The user accepted it anyway on the board page", "expect_also": ["I checked the business profile myself."]},
-        {"post": "R", "text": "check_pass", "expect": "It isn't this chat's turn"},
-        {"post": "A", "text": "accept", "expect": "finished"},
-        {"expect": {"debate": "A", "status": "done", "outcome": "accepted"}}
-      ]
-    },
-    {
       "name": "seats, Must see every version off: the reviewer asks for a fix, the worker posts version 2, and only the reviewer checks it; the fact-checker's pass is kept",
-      "boards": ["cloud"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "other_app": "claude", "other_label": "Claude Code", "expect": "it assigns tasks to Claude Code"},
         {"join": "W", "app": "claude", "debate": "A", "chat": "Claude Code in the repo", "expect": "is the worker"},
@@ -956,7 +908,7 @@
     },
     {
       "name": "seats, Accept anyway: the result goes to the lead and the override is logged",
-      "boards": ["cloud"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "other_app": "claude", "other_label": "Claude Code", "expect": "it assigns tasks to Claude Code"},
         {"join": "W", "app": "claude", "debate": "A", "chat": "Claude Code in the repo", "expect": "is the worker"},
@@ -979,7 +931,7 @@
     },
     {
       "name": "versions, a pass on version 1 never lets version 2 through: the reviewer's late pass is kept but doesn't count, and version 2 waits for its own pass",
-      "boards": ["cloud"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "other_app": "claude", "other_label": "Claude Code", "expect": "it assigns tasks to Claude Code"},
         {"join": "W", "app": "claude", "debate": "A", "chat": "Claude Code in the repo", "expect": "is the worker"},
@@ -1008,7 +960,7 @@
     },
     {
       "name": "versions, a verdict naming a version that doesn't exist is refused with a plain message and nothing is stored",
-      "boards": ["cloud"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "other_app": "claude", "other_label": "Claude Code", "expect": "it assigns tasks to Claude Code"},
         {"join": "W", "app": "claude", "debate": "A", "chat": "Claude Code in the repo", "expect": "is the worker"},
@@ -1026,7 +978,7 @@
     },
     {
       "name": "versions, a fix on version 1 and a pass on version 2 from the same checker: version 2 moves on and version 1 stays sent back in the history",
-      "boards": ["cloud"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "other_app": "claude", "other_label": "Claude Code", "expect": "it assigns tasks to Claude Code"},
         {"join": "W", "app": "claude", "debate": "A", "chat": "Claude Code in the repo", "expect": "is the worker"},
@@ -1049,7 +1001,7 @@
     },
     {
       "name": "versions, Accept anyway on version 1 doesn't carry over: version 2 needs passes of its own",
-      "boards": ["cloud"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "other_app": "claude", "other_label": "Claude Code", "expect": "it assigns tasks to Claude Code"},
         {"join": "W", "app": "claude", "debate": "A", "chat": "Claude Code in the repo", "expect": "is the worker"},
@@ -1076,7 +1028,7 @@
     },
     {
       "name": "versions, a re-post with the same text and files carries every earlier pass over, and the board says why",
-      "boards": ["cloud"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "other_app": "claude", "other_label": "Claude Code", "expect": "it assigns tasks to Claude Code"},
         {"join": "W", "app": "claude", "debate": "A", "chat": "Claude Code in the repo", "expect": "is the worker"},
@@ -1098,7 +1050,7 @@
     },
     {
       "name": "versions, a shared file changes but the result text doesn't: the version id changes and no pass carries over",
-      "boards": ["cloud"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "other_app": "claude", "other_label": "Claude Code", "expect": "it assigns tasks to Claude Code"},
         {"join": "W", "app": "claude", "debate": "A", "chat": "Claude Code in the repo", "expect": "is the worker"},
@@ -1120,7 +1072,7 @@
     },
     {
       "name": "versions, the same result gets the same version id on the cloud board and the Python board",
-      "boards": ["cloud"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "other_app": "claude", "other_label": "Claude Code", "expect": "it assigns tasks to Claude Code"},
         {"join": "W", "app": "claude", "debate": "A", "chat": "Claude Code in the repo", "expect": "is the worker"},
@@ -1136,7 +1088,7 @@
     },
     {
       "name": "versions, a dummy script reviewed end to end: a fix on version 1, a pass on version 2, each verdict reported for its exact version",
-      "boards": ["cloud"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "other_app": "claude", "other_label": "Claude Code", "expect": "it assigns tasks to Claude Code"},
         {"join": "W", "app": "claude", "debate": "A", "chat": "Claude Code in the repo", "expect": "is the worker"},
@@ -1163,7 +1115,7 @@
     },
     {
       "name": "versions, Must see every version on (the default): a checker that passed checks the next version too",
-      "boards": ["cloud"], "repeat": 20,
+      "boards": ["python", "cloud"], "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "other_app": "claude", "other_label": "Claude Code", "expect": "it assigns tasks to Claude Code"},
         {"join": "W", "app": "claude", "debate": "A", "chat": "Claude Code in the repo", "expect": "is the worker"},

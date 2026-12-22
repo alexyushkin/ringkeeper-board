@@ -177,6 +177,9 @@ class Turn:
     id: int | None = None
     seat_id: int | None = None  # the seat that posted it (none for the user's own check from the board page)
     name: str = ""  # the seat's label when it was read ("Claude", "Claude Code", "Fact-checker")
+    revision: str = ""  # a result: its version id; a check: the version it checked
+    files: list = field(default_factory=list)  # a result: the files its version covers (FileRef), as posted
+    stale: bool = False  # a check on a version that was no longer current: kept and shown, never counted
 
     @property
     def who(self) -> str:
@@ -289,3 +292,4 @@ class SharedFile:
     created_at: float = 0.0
     note: str = ""
     from_context: str = ""  # copied from this saved context when the session was opened with it
+    sha256: str = ""  # of the bytes (a link: of its address); "" for a file from before version 9 until it is needed

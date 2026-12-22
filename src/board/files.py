@@ -463,12 +463,33 @@ def _images(store: Store, text: str, files: list[SharedFile]) -> FileRead:
     return out
 
 
+def _under_check(store: Store, owner) -> dict:
+    """While a result version is being checked, the file versions it covers (by key): reads default to those."""
+    from board.engine import current_result
+
+    if owner.kind != "debate":
+        return {}
+    d = store.get_debate(owner.id)
+    if d is None or d.mode != "tasks" or d.status not in ("in_review", "flagged"):
+        return {}
+    res = current_result(store.turns(owner.id))
+    return {f.key: f for f in res.files} if res is not None else {}
+
+
 def read_file(store: Store, debate_id: str = "", context: str = "", name: str = "", version: int = 0,
               offset: int = 0, part: int = 1) -> FileRead:
     """One file (text in parts, an image as an image, a link as its address), or all the images, 4 at a time."""
     owner = owner_of(store, debate_id, context)
+    pinned = _under_check(store, owner)
+    if not version and (name or "").strip() and _key(name) in pinned:
+        version = pinned[_key(name)].version
+    note = (f"{DATA_NOTE} While the result is being checked, a file it covers opens at the version it covers; pass "
+            "version for another." if pinned else DATA_NOTE)
     if not (name or "").strip():
-        images = [f for f, _ in latest_files(store, owner.kind, owner.id) if f.kind == "image"]
+        images = [(store.file_named(owner.kind, owner.id, f.name.lower(), pinned[f.name.lower()].version) or f)
+                  if f.name.lower() in pinned and pinned[f.name.lower()].version != f.version else f
+                  for f, _ in latest_files(store, owner.kind, owner.id)]
+        images = [f for f in images if f.kind == "image"]
         if not images:
             return FileRead(f"{owner.label[0].upper()}{owner.label[1:]} has no images. "
                             + list_files(store, debate_id, context))
@@ -484,7 +505,7 @@ def read_file(store: Store, debate_id: str = "", context: str = "", name: str = 
             line = f"All {len(images)} image{'s' if len(images) > 1 else ''} in {owner.label} shown."
         else:
             line = f"Images {start + 1} to {end} of {len(images)} shown."
-        return _images(store, f"{line} {DATA_NOTE}", page)
+        return _images(store, f"{line} {note}", page)
     f = store.file_named(owner.kind, owner.id, _key(name), version or None)
     if f is None:
         raise _not_found(store, owner, name, version or None)
@@ -495,12 +516,12 @@ def read_file(store: Store, debate_id: str = "", context: str = "", name: str = 
                         + ("The board doesn't copy Google files. Open it with your own Google access if you have it."
                            if google else ""))
     if f.kind == "image":
-        return _images(store, DATA_NOTE, [f])
+        return _images(store, note, [f])
     text = store.file_data(f.id).decode("utf-8", "replace")
     parts = max(1, -(-len(text) // TEXT_PART))
     p = max(1, min(int(part or 1), parts))
     piece = text[(p - 1) * TEXT_PART:p * TEXT_PART]
-    return FileRead(f'{DATA_NOTE}\n\n"{f.name}" version {f.version}{f", part {p} of {parts}" if parts > 1 else ""}, by '
+    return FileRead(f'{note}\n\n"{f.name}" version {f.version}{f", part {p} of {parts}" if parts > 1 else ""}, by '
                     f"{f.created_by or 'someone'}{f' ({f.note})' if f.note else ''}:\n\n{piece}"
                     + (f"\n\n[Part {p} of {parts}. Call read_file again with part {p + 1} for the rest.]"
                        if p < parts else ""))

@@ -180,6 +180,11 @@ def get_status(store: Store, s: Settings, debate_id: str, now: float | None = No
     lines = [f"Debate {d.id}: {d.title}", f"Status: {summary_line(d)}",
              f"Turns posted: {len(turns)} (debate turns {len(ts)} of at most {2 * d.settings.max_rounds})",
              now_line(store, d, turns, now)]
+    from board.tasks import version_line
+
+    versions = version_line(d, turns)
+    if versions and (d.status in ("in_review", "flagged") or d.checkers):
+        lines.append(versions)
     if ts:
         last = ts[-1]
         pos = " ".join(last.sections.get("Position", last.content).split())

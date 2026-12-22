@@ -358,6 +358,15 @@ class Board:
         if "set_my_job" in step:
             seat = self.seats[step["set_my_job"]]
             return seats.set_my_job(store, s, seat["app"], seat["debate"], seat["handle"], step["job"])
+        if "share" in step:
+            # share_file from the named chat: a text file, by name, into its session.
+            from board import files
+            from board.files import Limits
+
+            seat = self.seats[step["share"]]
+            return files.share_file(store, seat["app"], limits=Limits(5 * 1024 * 1024, 1024 * 1024 * 1024),
+                                    debate_id=seat["debate"], handle=seat["handle"], name=step["name"],
+                                    text=TEXTS.get(step["text"], step["text"]))
         if "accept_anyway" in step or "send_back" in step or "page_check" in step:
             debate_id = self.debates[step.get("accept_anyway") or step.get("send_back") or step.get("page_check")]
             a = team.debate_access(store, OWNER_ID, debate_id)

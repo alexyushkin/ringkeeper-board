@@ -51,7 +51,9 @@ INSTRUCTIONS = (
     "the other app's chat work to do rather than debate (\"have Claude do X and check the result\"), use mode "
     "\"tasks\": this chat leads, writing each task, reviewing each result and assigning the next, while the other "
     "chat does the work; anything that spends money, contacts anyone outside or changes production systems waits "
-    "for the user's approval on the board page.%HANDOFF%\n\n"
+    "for the user's approval on the board page. Each version of a result has an id like v2-1a2b3c4d5e6f: a seat "
+    "that must pass results keeps the \"Checked\" line the board gives it, so its verdict counts only for that "
+    "version, and when you report a result, say which version it is and who passed it.%HANDOFF%\n\n"
     "Chats can share context across the two apps. When the user asks to save this chat, project or discussion "
     "to the board, or to share it with the other model, call save_context with a thorough summary written for "
     "a reader who has not seen this chat. When the user mentions a chat, project or discussion from the other "
@@ -182,8 +184,9 @@ HANDLE = Annotated[str, Field(description="This chat's handle for the debate, fr
 GIVES_WORK = Annotated[bool | None, Field(description="This seat may give out work (change other seats' jobs, bring in "
                                                       "seats).")]
 MUST_PASS = Annotated[bool | None, Field(description="A result doesn't reach the lead until this seat passes it.")]
-EVERY_VERSION = Annotated[bool | None, Field(description="With must_pass_results: check every new version, not only "
-                                                         "those after its own fixes.")]
+EVERY_VERSION = Annotated[bool | None, Field(description="With must_pass_results (on unless the user turns it off): "
+                                                         "check every new version. Off: a pass is kept through fixes "
+                                                         "other checkers asked for.")]
 ON_ITS_OWN = Annotated[bool | None, Field(description="The board runs this seat itself (Docker board only).")]
 
 
@@ -739,7 +742,8 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         d = st.get_debate(debate_id)
         if d is None:
             return None, None, None
-        text = render(d, st.turns(d.id), st.comments(d.id), st.tool_calls(d.id), st.checks(d.id), st.sleep_notes(d.id))
+        # The page shows every verdict, also those on versions that were no longer current.
+        text = render(d, st.all_turns(d.id), st.comments(d.id), st.tool_calls(d.id), st.checks(d.id), st.sleep_notes(d.id))
         status = tools.now_line(st, d, st.turns(d.id), time.time())
         return d, text, status
 
@@ -759,7 +763,7 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         return thread_view(a, d, text, status)
 
     def thread_view(a: team.Access, d, text: str, status: str, error: str = "", code: int = 200) -> Response:
-        from board.engine import pending_checkers
+        from board.engine import current_result, pending_checkers
 
         st = a.store
         writes = st.grants(d.id, writes=True)
@@ -771,7 +775,10 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
                                             files=st.files_of("debate", d.id), image_mb=s.max_image_mb, error=error,
                                             seats=seats, viewer_id=a.user_id,
                                             pending_checks=pending_checkers(d, turns) if d.status == "in_review" else [],
-                                            headless_reason=seats_mod.headless_reason(s)),
+                                            headless_reason=seats_mod.headless_reason(s),
+                                            revision=(current_result(turns).revision if d.mode == "tasks"
+                                                      and current_result(turns) else ""),
+                                            version_lines=tasks.version_lines(d, turns)),
                             status_code=code, headers={"Content-Security-Policy": web.PAGE_CSP})
 
     @mcp.custom_route("/d/{debate_id}/live", methods=["GET"])
@@ -948,12 +955,14 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
             elif action in ("accept-anyway", "send-back"):
                 form = await request.form()
                 fn = seats_mod.page_accept_anyway if action == "accept-anyway" else seats_mod.page_send_back
-                fn(store, a, debate_id, str(form.get("note", "")))
+                # The version the page showed when the button was pressed ("" from an old page: look again).
+                fn(store, a, debate_id, str(form.get("note", "")), str(form.get("revision", "")))
                 runner.flush_outbox()
             elif action == "check":
                 form = await request.form()
                 seats_mod.page_check_as(store, s, a, debate_id, str(form.get("verdict", "")),
-                                        str(form.get("notes", "")), str(form.get("changes", "")))
+                                        str(form.get("notes", "")), str(form.get("changes", "")),
+                                        str(form.get("revision", "")))
                 runner.flush_outbox()
             elif action in actions:
                 a.need("control")

@@ -178,8 +178,11 @@ def run(runner, debate_id: str, key: str):
                 problems, parsed = e.problems, None
         now = runner.clock()
         if result is not None and result.status == "ok" and parsed is not None:
-            message = tasks.post(store, s, d, st, key, result.text, parsed, started, now, turns, shown,
-                                 seat_id=seat.id, tool_log=result.tool_uses, log_path=result.log_path)
+            # A check counts only for the version this seat was given (it may have moved on while it ran).
+            message = (tasks.post_check(store, s, d, seat, result.text, result.tool_uses, result.log_path)
+                       if st.kind == "check" else
+                       tasks.post(store, s, d, st, key, result.text, parsed, started, now, turns, shown,
+                                  seat_id=seat.id, tool_log=result.tool_uses, log_path=result.log_path))
             store.set_seat(debate_id, key, failures=0, limit_waits=0, wait_reason="", next_try_at=0.0)
             print(f"[{time.strftime('%H:%M')}] {debate_id}: {seat.label}: {message}", flush=True)
             return StepOutcome("idle" if message.startswith("Nothing was posted") else "stored", message)

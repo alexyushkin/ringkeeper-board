@@ -22,8 +22,9 @@ import shutil
 from board import live
 from board.config import Settings
 from board.debates import DebateError
-from board.engine import open_steps, pending_checkers, task_count
+from board.engine import checker_states, current_result, open_steps, pending_checkers, task_count
 from board.models import DISPLAY, USER_KEY, Debate, Seat, Turn, partner_of
+from board.revision import short_rev
 from board.store import OWNER_ID, Store
 from board.team import COMMENT_LIMIT, OWNER, Access, NotFound, TeamError
 from board.transitions import ENDED
@@ -117,6 +118,9 @@ def check_switches(s: Settings, d: Debate, seat: Seat, sw: dict) -> None:
 
 def _apply(seat: Seat, sw: dict) -> dict:
     f = {k: bool(v) for k, v in sw.items() if v is not None and k in ("gives_work", "must_pass", "sees_every_version")}
+    # Turning "Must pass results" on turns "Must see every version" on with it, unless the user said otherwise.
+    if sw.get("sees_every_version") is None and sw.get("must_pass") and not seat.must_pass:
+        f["sees_every_version"] = True
     if sw.get("runs_headless") is not None:
         f["runs_headless"] = bool(sw["runs_headless"])
         if sw["runs_headless"]:
@@ -245,7 +249,9 @@ def add_seat(store: Store, s: Settings, caller_app: str | None, debate_id: str, 
     kind = "person" if app == "person" else "headless" if sw.get("runs_headless") else "chat"
     fields = dict(app=app, kind=kind, label=label, job=job, job_by=f"the {me.label} chat, quoting {owner}" if job else "",
                   job_at=store.clock() if job else None, user_id=user_id, gives_work=sw.get("gives_work", False),
-                  must_pass=sw.get("must_pass", False), sees_every_version=sw.get("sees_every_version", False),
+                  # "Must see every version" is on by default for a seat that must pass results.
+                  must_pass=sw.get("must_pass", False),
+                  sees_every_version=sw.get("sees_every_version", sw.get("must_pass", False)),
                   runs_headless=sw.get("runs_headless", False),
                   joined_at=store.clock() if kind in ("person", "headless") else None)
     words_on = switch_words(fields)
@@ -333,20 +339,34 @@ def page_undo_job(store: Store, a: Access, debate_id: str, key: str) -> None:
                                   + (f": back to \"{before['job']}\"" if before["job"] else "") + ".", c=c)
 
 
+def _must_be_current(st: Store, d: Debate, revision: str | None, c) -> None:
+    """The page's buttons name the version they were pressed on; a newer version needs its own look first."""
+    if revision is None:
+        return
+    res = current_result(st.turns(d.id, c=c))
+    current = res.revision if res is not None else ""
+    if revision != current:
+        raise DebateError(f"The result changed since you opened the page: version {short_rev(current)} is current now. "
+                          "Look at it and press again." if current
+                          else "The result changed since you opened the page. Reload it and look again.")
+
+
 def _user_check(st: Store, d: Debate, verdict: str, notes: str, changes: list[str], c) -> Turn:
-    """The user's own check, stored as a turn so the flow (and the transcript) has it."""
+    """The user's own check, stored as a turn so the flow (and the transcript) has it, on the current version."""
     turns = st.turns(d.id, c=c)
+    res = current_result(turns)
     body = (f"## Verdict\n{verdict}\n\n## Notes\n{notes}\n"
             + ("\n## Changes\n" + "\n".join(f"- {x}" for x in changes) + "\n" if changes else ""))
     sections = {"Verdict": verdict, "Notes": notes, **({"Changes": "\n".join(f"- {x}" for x in changes)} if changes else {})}
     now = st.clock()
     return st.add_turn(Turn(debate_id=d.id, round=task_count(turns, d), author=USER_KEY, role="checker", kind="check",
                             content=body, open_issues=list(changes), sections=sections, started_at=now,
-                            finished_at=now), c=c)
+                            finished_at=now, revision=res.revision if res is not None else ""), c=c)
 
 
-def page_accept_anyway(store: Store, a: Access, debate_id: str, note: str = "") -> None:
-    """Accept anyway: the lead gets the result now, whatever the checkers said. Logged."""
+def page_accept_anyway(store: Store, a: Access, debate_id: str, note: str = "", revision: str | None = None) -> None:
+    """Accept anyway: the lead gets the result now, whatever the checkers said. Logged. It counts only for the version
+    it was pressed on (revision, from the page; None: the current one)."""
     a.need("approve")
     st = a.store
     d = st.get_debate(debate_id)
@@ -354,13 +374,14 @@ def page_accept_anyway(store: Store, a: Access, debate_id: str, note: str = "") 
         raise DebateError("There is no result waiting for checks.")
     who = st.owner_name() if a.user_id == OWNER_ID else st.display_name(a.user_id)
     with st.tx() as c:
+        _must_be_current(st, d, revision, c)
         _user_check(st, d, "pass", f"Accepted anyway by {who}." + (f" {note.strip()}" if note.strip() else ""), [], c)
         st.transition(d.id, "user_accept_anyway", c=c, wait_reason="")
         st.add_comment(d.id, f"{who[0].upper()}{who[1:]} accepted the result anyway; {d.name(d.origin)} reviews it next.",
                        c=c)
 
 
-def page_send_back(store: Store, a: Access, debate_id: str, note: str = "") -> None:
+def page_send_back(store: Store, a: Access, debate_id: str, note: str = "", revision: str | None = None) -> None:
     """Send a flagged result back to the worker with the user's note."""
     a.need("approve")
     st = a.store
@@ -370,12 +391,13 @@ def page_send_back(store: Store, a: Access, debate_id: str, note: str = "") -> N
     who = st.owner_name() if a.user_id == OWNER_ID else st.display_name(a.user_id)
     text = note.strip() or "Fix what the checkers raised."
     with st.tx() as c:
+        _must_be_current(st, d, revision, c)
         _user_check(st, d, "fix", f"Sent back by {who}.", [text], c)
         st.transition(d.id, "user_send_back", c=c, wait_reason="")
 
 
 def page_check_as(store: Store, s: Settings, a: Access, debate_id: str, verdict: str, notes: str,
-                  changes: str = "") -> str:
+                  changes: str = "", revision: str | None = None) -> str:
     """A person's check from the page, for the person seat they fill."""
     from board import tasks
 
@@ -388,18 +410,20 @@ def page_check_as(store: Store, s: Settings, a: Access, debate_id: str, verdict:
     if seat is None:
         raise TeamError("You don't fill a seat that must pass results in this session.")
     turns = st.turns(d.id)
-    if d.status != "in_review" or seat.key not in pending_checkers(d, turns):
+    _must_be_current(st, d, revision, None)
+    # A person may change their verdict while the version is being checked; the newest counts.
+    state = next((x for x in checker_states(d, turns) if x.key == seat.key), None)
+    if d.status != "in_review" or state is None or state.how not in ("none", "checked"):
         raise DebateError("There is no result waiting for your check right now.")
+    res = current_result(turns)
     lines = [x.strip().lstrip("-* ").strip() for x in (changes or "").splitlines() if x.strip()]
-    text = (f"## Verdict\n{verdict}\n\n## Notes\n{notes}\n"
+    text = (f"## Checked\n{res.revision if res is not None else ''}\n\n## Verdict\n{verdict}\n\n## Notes\n{notes}\n"
             + ("\n## Changes\n" + "\n".join(f"- {x}" for x in lines) + "\n" if lines else ""))
     try:
-        parsed = parse_check(text)
+        parse_check(text)
     except FormatError as e:
         raise DebateError("; ".join(e.problems)) from e
-    st_ = next(x for x in open_steps(d, turns) if x.author == seat.key)
-    now = st.clock()
-    return tasks.post(st, s, d, st_, seat.key, text, parsed, now, now, turns, [], seat_id=seat.id)
+    return tasks.post_check(st, s, d, seat, text)
 
 
 __all__ = ["NO_HEADLESS", "headless_reason", "headless_ok", "set_my_job", "set_seat_job", "add_seat", "post_as_me",
