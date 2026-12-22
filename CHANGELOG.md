@@ -7,6 +7,7 @@ All boards.
 - Each board says which one it is, on every page and in the name the chat apps see. The cloud board is **Ringkeeper Board (online)**, and its connect page asks to connect "your online Ringkeeper Board". The desktop app is **Ringkeeper Board (this PC)**. A Docker board takes a label from `BOARD_LABEL` and has none by default.
 - **The online board comes first.** When both are connected, the desktop app tells the chats it only works while the PC is on, so they open new debates on the online board unless you ask for the board on your PC. The online board says it is always on. Both say that debate ids belong to one board.
 - The cloud board has the board's icon in the browser tab and on a phone's home screen, like the Python board.
+- The cloud board's drop-downs (the agent key's side, people's roles on the Team page) now look like its other fields instead of the browser's default.
 
 ## Always-on agents on the cloud board (December 2026)
 
