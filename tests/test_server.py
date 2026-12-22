@@ -207,7 +207,10 @@ def test_connects_check_is_blocked_approved_and_revoked_over_http(board):
     c = httpx2.Client(timeout=10, follow_redirects=False)
     assert c.get(f"{base}/approvals").headers["location"] == "/login?next=/approvals"
     c.post(f"{base}/login", data={"password": PASSWORD})
-    key = re.search(r"rkb_[0-9a-f]{48}", c.post(f"{base}/approvals/key").text).group(0)
+    key = re.search(r"rkb_[0-9a-f]{48}", c.post(f"{base}/me/check-key").text).group(0)
+    assert key not in c.get(f"{base}/me").text  # shown once, on the page that made it
+    assert "Ringkeeper Connect's check key" in c.get(f"{base}/me").text
+    assert "Make a new key" not in c.get(f"{base}/approvals").text
     staging = {"client": {"id": "client-7f3a9c", "name": "Harbor Bakery"},
                "connection": {"id": "orders-staging", "name": "Orders (staging)", "env": "staging"},
                "action": "update_records", "args_hash": "a" * 64,

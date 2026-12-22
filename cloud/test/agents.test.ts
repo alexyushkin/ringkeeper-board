@@ -202,6 +202,8 @@ describe("the Settings page", () => {
       get: (_, name: string) => (...args: unknown[]) => {
         calls.push(`${name}:${JSON.stringify(args)}`);
         if (name === "sessionOk") return true;
+        if (name === "checkKeyMade") return null;
+        if (name === "newCheckKey") return "rkb_" + "a".repeat(48);
         if (name === "agentsView") return { keys: [], webhook: { on: false, host: "", problem: "" }, last: null };
         if (name === "makeAgentKey") return { ok: true, value: "rbk_" + "b".repeat(64) };
         if (name === "revokeAgentKey") return args[0] === 3;
@@ -224,6 +226,22 @@ describe("the Settings page", () => {
     const gone = await boardPages(post("/me/agent-keys/3/revoke", owner), fakeBoard(calls), PASSWORD, new URL(`${ORIGIN}/me/agent-keys/3/revoke`), false);
     expect(gone.status).toBe(303);
     expect((await boardPages(post("/me/agent-keys/4/revoke", owner), fakeBoard(calls), PASSWORD, new URL(`${ORIGIN}/me/agent-keys/4/revoke`), false)).status).toBe(404);
+  });
+
+  it("has Ringkeeper Connect's check key, shown once when it is made, for the Owner only", async () => {
+    const calls: string[] = [];
+    const url = new URL(`${ORIGIN}/me/check-key`);
+    const made = await (await boardPages(post("/me/check-key", await makeSession(PASSWORD)), fakeBoard(calls), PASSWORD, url, false)).text();
+    expect(made).toContain("Ringkeeper Connect's check key");
+    expect(made).toContain("rkb_" + "a".repeat(48));
+    const page = await (await boardPages(new Request(`${ORIGIN}/me`, { headers: { Cookie: `__Host-board=${await makeSession(PASSWORD)}` } }), fakeBoard(calls), PASSWORD, new URL(`${ORIGIN}/me`), false)).text();
+    expect(page).toContain("No check key yet.");
+    const before = calls.filter((c) => c.startsWith("newCheckKey")).length;
+    const mate = await makeTeammateSession(PASSWORD, 2);
+    expect((await boardPages(post("/me/check-key", mate), fakeBoard(calls), PASSWORD, url, false)).status).toBe(404);
+    const mates = await (await boardPages(new Request(`${ORIGIN}/me`, { headers: { Cookie: `__Host-board=${mate}` } }), fakeBoard(calls), PASSWORD, new URL(`${ORIGIN}/me`), false)).text();
+    expect(mates).not.toContain("check key");
+    expect(calls.filter((c) => c.startsWith("newCheckKey")).length).toBe(before);
   });
 
   it("gives a teammate no agent keys", async () => {

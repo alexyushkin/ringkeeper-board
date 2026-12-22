@@ -979,7 +979,7 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
 
     # --- approvals of writes ------------------------------------------------------------------
 
-    def approvals_view(uid: int, new_key: str = "", error: str = "") -> HTMLResponse:
+    def approvals_view(uid: int, error: str = "") -> HTMLResponse:
         if team.is_account(store, uid):
             st = store.scoped(uid)
             grants = list(reversed(st.grants(writes=True)))
@@ -987,8 +987,8 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
             for debate_id in {g.debate_id for g in grants if g.debate_id}:
                 d = st.get_debate(debate_id)
                 titles[debate_id] = d.title if d else debate_id
-            return HTMLResponse(web.approvals_page(grants, st.checks(limit=50), st.check_key_made(), titles, new_key,
-                                                   error), status_code=400 if error else 200)
+            return HTMLResponse(web.approvals_page(grants, st.checks(limit=50), titles, error),
+                                status_code=400 if error else 200)
         # A teammate sees the approvals and checks of their clients' sessions only, and approves only where they are
         # that client's Approver.
         ds = team.visible_debates(store, uid)
@@ -996,7 +996,7 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         can = {d.id for d in ds if d.client_id in mine}
         grants = sorted((g for d in ds for g in store.grants(d.id, writes=True)), key=lambda g: g.id, reverse=True)
         checks = sorted((x for d in ds for x in store.checks(d.id)), key=lambda x: x.created_at, reverse=True)[:50]
-        return HTMLResponse(web.approvals_page(grants, checks, None, {d.id: d.title for d in ds}, error=error,
+        return HTMLResponse(web.approvals_page(grants, checks, {d.id: d.title for d in ds}, error=error,
                                                owner=False, can_approve=lambda g: g.debate_id in can),
                             status_code=400 if error else 200)
 
@@ -1006,16 +1006,6 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         if uid is None:
             return to_login(request)
         return approvals_view(uid)
-
-    @mcp.custom_route("/approvals/key", methods=["POST"])
-    async def approvals_key(request: Request) -> Response:
-        uid = who(request)
-        if uid is None:
-            return RedirectResponse("/login", status_code=303)
-        if team.is_teammate(store, uid):
-            return not_found(uid)
-        st = store.scoped(uid)
-        return approvals_view(uid, new_key=approvals.new_check_key(st))
 
     @mcp.custom_route("/grants/{grant_id}/{action}", methods=["POST"])
     async def grant_action(request: Request) -> Response:
@@ -1056,7 +1046,7 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         uid = approvals.user_for_key(store, key)
         if uid is None:
             return JSONResponse({"error": "The check key is wrong or was replaced. Make a new one on the board's "
-                                          "Approvals page and put it in Ringkeeper Connect."}, status_code=401)
+                                          "Settings page and put it in Ringkeeper Connect."}, status_code=401)
         try:
             body = await request.json()
         except ValueError:
@@ -1089,7 +1079,7 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         uid = approvals.user_for_key(store, key)
         if uid is None:
             return JSONResponse({"error": "The check key is wrong or was replaced. Make a new one on the board's "
-                                          "Approvals page and put it in Ringkeeper Connect."}, status_code=401)
+                                          "Settings page and put it in Ringkeeper Connect."}, status_code=401)
         try:
             body = await request.json()
         except ValueError:
@@ -1295,11 +1285,22 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
             return team_view(uid, cid, error=str(e), code=400)
         return RedirectResponse(f"/team/{cid}", status_code=303)
 
-    def settings_view(uid: int, notice: str = "", new_key: str = "", new_side: str = "", error: str = "") -> HTMLResponse:
-        agents = (web.agent_keys_card(oauth.agent_keys(uid), s.public_url, new_key, new_side, error)
-                  if team.is_account(store, uid) else "")
-        return HTMLResponse(web.settings_page(store.user(uid) or {}, team.is_owner(uid), notice, agents),
+    def settings_view(uid: int, notice: str = "", new_key: str = "", new_side: str = "", error: str = "",
+                      check_key: str = "") -> HTMLResponse:
+        keys = (web.check_key_card(store.scoped(uid).check_key_made(), check_key)
+                + web.agent_keys_card(oauth.agent_keys(uid), s.public_url, new_key, new_side, error)
+                if team.is_account(store, uid) else "")
+        return HTMLResponse(web.settings_page(store.user(uid) or {}, team.is_owner(uid), notice, keys),
                             status_code=400 if error else 200, headers={"Cache-Control": "no-store"})
+
+    @mcp.custom_route("/me/check-key", methods=["POST"])
+    async def check_key_new(request: Request) -> Response:
+        uid = who(request)
+        if uid is None:
+            return RedirectResponse("/login", status_code=303)
+        if not team.is_account(store, uid):
+            return not_found(uid)
+        return settings_view(uid, check_key=approvals.new_check_key(store.scoped(uid)))
 
     @mcp.custom_route("/me/agent-keys", methods=["POST"])
     async def agent_key_new(request: Request) -> Response:

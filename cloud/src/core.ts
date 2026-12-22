@@ -786,12 +786,12 @@ export class BoardCore {
   }
 
   /** Every approval of a write and every blocked write waiting, newest first, for the Approvals page. */
-  grantsView(userId = OWNER_ID): { grants: Grant[]; checks: Check[]; keyMade: number | null; titles: Record<string, string>; owner: boolean; canApprove: number[] } {
+  grantsView(userId = OWNER_ID): { grants: Grant[]; checks: Check[]; titles: Record<string, string>; owner: boolean; canApprove: number[] } {
     if (userId === OWNER_ID) {
       const grants = this.writeGrants().reverse();
       const titles: Record<string, string> = {};
       for (const id of new Set(grants.map((g) => g.debateId).filter(Boolean))) titles[id] = this.debate(id)?.title ?? id;
-      return { grants, checks: this.checks("", 50), keyMade: this.checkKeyMade(), titles, owner: true, canApprove: grants.map((g) => g.id) };
+      return { grants, checks: this.checks("", 50), titles, owner: true, canApprove: grants.map((g) => g.id) };
     }
     // A teammate sees the approvals and checks of their clients' sessions only, and approves only as that client's Approver.
     const ds = this.visibleDebates(userId);
@@ -799,7 +799,7 @@ export class BoardCore {
     const grants = ds.flatMap((d) => this.grantsOf(d.id).filter((g) => g.connection)).sort((a, b) => b.id - a.id);
     const checks = ds.flatMap((d) => this.checks(d.id)).sort((a, b) => b.createdAt - a.createdAt).slice(0, 50);
     const canApprove = grants.filter((g) => approver.has(this.debate(g.debateId)?.clientId ?? -1)).map((g) => g.id);
-    return { grants, checks, keyMade: null, titles: Object.fromEntries(ds.map((d) => [d.id, d.title])), owner: false, canApprove };
+    return { grants, checks, titles: Object.fromEntries(ds.map((d) => [d.id, d.title])), owner: false, canApprove };
   }
 
   private checks(debateId: string, limit = 200): Check[] {

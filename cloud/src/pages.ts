@@ -7,7 +7,7 @@
 import { inviteEmail, signInEmail } from "./team";
 import type { PageResult } from "./result";
 import {
-  agentsCard, approvalsPage, contextsPage, debatePage, html, linkPage, listPage, messagePage, settingsPage, signInPage, teamHome, teamPage,
+  agentsCard, approvalsPage, checkKeyCard, contextsPage, debatePage, html, linkPage, listPage, messagePage, settingsPage, signInPage, teamHome, teamPage,
   teammateList, thread,
 } from "./web";
 import { COOKIE, clearCookie, cookieValue, formOf, makeSession, makeTeammateSession, safeNext, samePassword, sessionUser, setCookie } from "./session";
@@ -16,7 +16,7 @@ type Maybe<T> = T | Promise<T>;
 /** The board methods the pages use (the Durable Object stub has them all). */
 export type BoardApi = {
   [K in "signInLocked" | "wrongPassword" | "rightPassword" | "sessionOk" | "isTeammate" | "myClients" | "listView" | "topic" | "sendTest"
-    | "contextsView" | "deleteContextAs" | "grantsViewAs" | "newCheckKey" | "decideWriteAs" | "revokeAs" | "debateView" | "comment"
+    | "contextsView" | "deleteContextAs" | "grantsViewAs" | "newCheckKey" | "checkKeyMade" | "decideWriteAs" | "revokeAs" | "debateView" | "comment"
     | "control" | "decideSteps" | "person" | "clients" | "teamView" | "addClient" | "renameClient" | "invite" | "setRole" | "remove"
     | "signInFor" | "signInLink" | "linkInfo" | "useLink" | "updatePerson" | "email" | "fileForPage" | "shareFileFromForm" | "deleteDebateAs" | "setSeatAs" | "undoJobAs" | "acceptAnywayAs" | "sendBackAs" | "checkAs"
     | "agentsView" | "makeAgentKey" | "revokeAgentKey"]: (...args: any[]) => Maybe<any>; // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -106,10 +106,6 @@ export async function boardPages(request: Request, b: BoardApi, password: string
   }
 
   if (path === "/approvals" && request.method === "GET") return approvalsPage(await b.grantsViewAs(uid), notice);
-  if (path === "/approvals/key" && request.method === "POST") {
-    if (!owner) return notFound(owner);
-    return approvalsPage(await b.grantsViewAs(uid), "", await b.newCheckKey());
-  }
   const g = path.match(/^\/grants\/(\d+)\/(approve|decline|revoke)$/);
   if (g && request.method === "POST") {
     const form = await formOf(request);
@@ -117,13 +113,17 @@ export async function boardPages(request: Request, b: BoardApi, password: string
     const r: PageResult = g[2] === "revoke"
       ? await b.revokeAs(uid, Number(g[1]), base)
       : await b.decideWriteAs(uid, Number(g[1]), g[2] === "approve", String(form.get("scope") ?? "once"), String(form.get("note") ?? ""), base);
-    if (!r.ok && r.kind === "invalid") return approvalsPage(await b.grantsViewAs(uid), "", "", r.message);
+    if (!r.ok && r.kind === "invalid") return approvalsPage(await b.grantsViewAs(uid), "", r.message);
     return r.ok ? redirect(back) : failed(r, owner, back);
   }
 
-  // Agent keys: the Owner's only (a teammate's access is per client).
-  const settings = async (notice = "", newKey = "", newSide = "", error = "") => settingsPage((await b.person(uid)) ?? { email: "", notify: "all" }, owner, notice,
-    owner ? agentsCard(await b.agentsView(), base, newKey, newSide, error) : "", error ? 400 : 200);
+  // The check key and the agent keys: the Owner's only (a teammate's access is per client).
+  const settings = async (notice = "", newKey = "", newSide = "", error = "", checkKey = "") => settingsPage((await b.person(uid)) ?? { email: "", notify: "all" }, owner, notice,
+    owner ? checkKeyCard(await b.checkKeyMade(), checkKey) + agentsCard(await b.agentsView(), base, newKey, newSide, error) : "", error ? 400 : 200);
+  if (path === "/me/check-key" && request.method === "POST") {
+    if (!owner) return notFound(owner);
+    return settings("", "", "", "", await b.newCheckKey());
+  }
   if (path === "/me/agent-keys" && request.method === "POST") {
     if (!owner) return notFound(owner);
     const form = await formOf(request);
