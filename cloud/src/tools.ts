@@ -23,7 +23,9 @@ export const INSTRUCTIONS =
   'debate", call wait_for_turn again. When the user wants this chat to give the other app\'s chat work to do rather than debate ("have ' +
   'Claude do X and check the result"), use mode "tasks": this chat leads, writing each task, reviewing each result and assigning the ' +
   "next, while the other chat does the work; anything that spends money, contacts anyone outside or changes production systems waits " +
-  "for the user's approval on the board page.\n\n" +
+  "for the user's approval on the board page. Each version of a result has an id like v2-1a2b3c4d5e6f: a seat that must pass results " +
+  "keeps the \"Checked\" line the board gives it, so its verdict counts only for that version, and when you report a result, say which " +
+  "version it is and who passed it.\n\n" +
   "Chats can share context across the two apps. When the user asks to save this chat, project or discussion to the board, or to share " +
   "it with the other app, call save_context with a thorough summary written for a reader who has not seen this chat. When the user " +
   "mentions a chat, project or discussion from the other app, call list_contexts with a few of its words, then read_context, or pass " +
@@ -242,7 +244,7 @@ const COMPARE = obj<{ debate_id?: string; context?: string; name: string; from?:
 const SWITCHES = {
   gives_out_work: { type: "boolean", description: "This seat may give out work (change other seats' jobs, bring in seats)." },
   must_pass_results: { type: "boolean", description: "A result doesn't reach the lead until this seat passes it." },
-  sees_every_version: { type: "boolean", description: "With must_pass_results: check every new version, not only those after its own fixes." },
+  sees_every_version: { type: "boolean", description: "With must_pass_results (on unless the user turns it off): check every new version. Off: a pass is kept through fixes other checkers asked for." },
   runs_on_its_own: { type: "boolean", description: "The board runs this seat itself (Docker board only)." },
 };
 type SwitchIn = { gives_out_work?: boolean; must_pass_results?: boolean; sees_every_version?: boolean; runs_on_its_own?: boolean };

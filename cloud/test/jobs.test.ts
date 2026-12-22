@@ -42,10 +42,10 @@ async function team() {
   const id = idOf(opened);
   const lead = handleOf(opened);
   const worker = handleOf(core.join("claude", id, "", "repo"));
-  core.addSeat("claude", id, lead, { app: "gpt", label: "Fact-checker", job: "fact-check every claim with real sources", switches: { mustPass: true },
-    usersWords: "Bring in a ChatGPT fact-checker: fact-check every claim with real sources, and it must pass every result." });
-  core.addSeat("claude", id, lead, { app: "claude", label: "Reviewer", job: "review every result against the spec", switches: { mustPass: true },
-    usersWords: "And a Claude reviewer: review every result against the spec." });
+  core.addSeat("claude", id, lead, { app: "gpt", label: "Fact-checker", job: "fact-check every claim with real sources", switches: { mustPass: true, seesEveryVersion: false },
+    usersWords: "Bring in a ChatGPT fact-checker: fact-check every claim with real sources, and it must pass every result. It doesn't need to see every version." });
+  core.addSeat("claude", id, lead, { app: "claude", label: "Reviewer", job: "review every result against the spec", switches: { mustPass: true, seesEveryVersion: false },
+    usersWords: "And a Claude reviewer: review every result against the spec, not necessarily every version." });
   const fact = handleOf(core.join("gpt", id, "", "Fact-check chat", "", "Fact-checker"));
   const rev = handleOf(core.join("claude", id, "", "Reviewer chat", "", "Reviewer"));
   await core.waitForTurn("claude", id, 0, lead);

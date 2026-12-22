@@ -271,6 +271,11 @@ class Board {
       const seat = this.seats[step.set_my_job];
       return c.setMyJob(seat.app, seat.debate, seat.handle, step.job);
     }
+    if (step.share) {
+      // share_file from the named chat: a text file, by name, into its session.
+      const seat = this.seats[step.share];
+      return c.shareFile(seat.app, { debateId: seat.debate, name: step.name, text: TEXTS[step.text] ?? step.text, handle: seat.handle }, { imageBytes: 5 * 1024 * 1024, totalBytes: 1024 * 1024 * 1024 });
+    }
     if (step.accept_anyway) return (c.pageAcceptAnyway(OWNER_ID, id("accept_anyway"), step.note ?? ""), null);
     if (step.send_back) return (c.pageSendBack(OWNER_ID, id("send_back"), step.note ?? ""), null);
     if (step.page_check) return c.pageCheckAs(OWNER_ID, id("page_check"), step.verdict, step.notes, step.changes ?? "");

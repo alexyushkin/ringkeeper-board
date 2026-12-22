@@ -181,9 +181,11 @@ export async function boardPages(request: Request, b: BoardApi, password: string
     let r: PageResult;
     if (key && undo) r = await b.undoJobAs(uid, id, key, base);
     else if (key) r = await b.setSeatAs(uid, id, key, String(form.get("job") ?? ""), { givesWork: on("gives_out_work"), mustPass: on("must_pass"), seesEveryVersion: on("every_version"), runsOnItsOwn: on("runs_on_its_own") }, base);
-    else if (act === "accept-anyway") r = await b.acceptAnywayAs(uid, id, String(form.get("note") ?? ""), base);
-    else if (act === "send-back") r = await b.sendBackAs(uid, id, String(form.get("note") ?? ""), base);
-    else r = await b.checkAs(uid, id, String(form.get("verdict") ?? ""), String(form.get("notes") ?? ""), String(form.get("changes") ?? ""), base);
+    // The version the page showed when the button was pressed ("" from an old page: the board asks for a fresh look).
+    const rev = String(form.get("revision") ?? "");
+    if (act === "accept-anyway") r = await b.acceptAnywayAs(uid, id, String(form.get("note") ?? ""), base, rev);
+    else if (act === "send-back") r = await b.sendBackAs(uid, id, String(form.get("note") ?? ""), base, rev);
+    else r = await b.checkAs(uid, id, String(form.get("verdict") ?? ""), String(form.get("notes") ?? ""), String(form.get("changes") ?? ""), base, rev);
     if (!r.ok) {
       if (r.kind !== "invalid") return failed(r, owner, `/d/${id}`);
       const view = await b.debateView(id, uid);
