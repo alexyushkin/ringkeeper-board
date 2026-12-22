@@ -259,3 +259,12 @@ Production deploys of the cloud board (`ringkeeper-board` on Cloudflare), newest
 - **Checks after the deploy:** `list_debates` through the real connector answered with the existing debate.
 - **Roll back the code:** `npx wrangler rollback b701e1ac-0ba1-4e28-8843-adb640921a33` (in `cloud/`). The old code ignores the new columns, so the data does not need restoring.
 - **Desktop app (this PC):** rebuilt from `81ad7c2` as `dist\RingkeeperBoard.exe` (the previous program is kept as `dist\RingkeeperBoard.previous.exe`), and not started: it stays off until the user starts it. Its board file moves from version 8 to 9 on its next start; run on a copy of that file, the move gave 2 results their version ids and kept a copy of the file first.
+
+### 2026-12-22: drop-downs styled like the other fields (PR 21), board version stays 7
+
+- **Live before:** Worker version `a5d57278-122a-4b3e-86ca-d06a52c6749e`, board version 7.
+- **Deployed:** `main` at `d0fc90e`, at 2026-12-22T18:14Z, as Worker version `9ccf922c-60b9-4e33-bc5e-955d39494c5f`.
+- **Checked first:** all four CI checks on PR 21 passed; 1,122 cloud tests and a trial build passed on the branch.
+- **Data:** no change; only the page style changed.
+- **Checks after the deploy:** the smoke suite's checks without sign-in all passed; the live page's style rule includes `select`; a made-up agent key was refused (401).
+- **Roll back the code:** `npx wrangler rollback a5d57278-122a-4b3e-86ca-d06a52c6749e` (in `cloud/`).
