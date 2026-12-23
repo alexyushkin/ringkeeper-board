@@ -28,7 +28,7 @@ export const CAN: Record<"read" | "comment" | "approve" | "control", Role[]> = {
   control: ["Owner"], // pause, resume, stop, finalize, extend, delete a saved context, the check key
 };
 
-export const COMMENT_HINT = "Start with @claude or @gpt to send it to one side, or @bots for both (no tag also means both). @name tells a teammate. A comment is never an approval.";
+export const COMMENT_HINT = "Tag a seat by its name to send it to that one, like @claude, @gpt or @code for Claude Code. @bots or no tag means every seat. @name tells a teammate. Each seat only gets messages from people who can direct it. A comment is never an approval.";
 
 /** Nothing here for this person: it doesn't exist, or it belongs to a client they weren't invited to. */
 export class NotFound extends Error {}

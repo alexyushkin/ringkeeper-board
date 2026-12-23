@@ -2,8 +2,9 @@
 import { describe, expect, it } from "vitest";
 import {
   BoardError, FormatError, agreed, briefFrom, briefProblems, converged, nextStep, outcomeLine, parseConclusion,
-  parseSignoff, parseTurn, stopReason, validateBrief, checkReplies, mustAnswer, parseTags, repliesIn, visibleTo,
+  parseSignoff, parseTurn, stopReason, validateBrief, checkReplies, mustAnswer, repliesIn, visibleTo,
 } from "../src/rules";
+import { readTags } from "../src/direct";
 import type { App, DebateInfo, Kind, Status, Step, Turn } from "../src/rules";
 
 function debate(origin: App = "claude", rounds = 3, status: Status = "running", hours: number | null = null, createdAt = 0): DebateInfo {
@@ -228,13 +229,14 @@ describe("brief", () => {
 
 describe("team comments", () => {
   const people = [{ userId: 2, name: "Dana Lee" }, { userId: 3, name: "Erin" }, { userId: 4, name: "Dan Ito" }];
+  const sides = [{ key: "claude", label: "Claude" }, { key: "gpt", label: "ChatGPT" }];
   it("tags pick the side and the people, like the Python board", () => {
-    expect(parseTags("@gpt budget is $2k", people)).toEqual({ to: "gpt", mentions: [] });
-    expect(parseTags("@chatgpt and @erin, look", people)).toEqual({ to: "gpt", mentions: [3] });
-    expect(parseTags("@claude @gpt both of you", people)).toEqual({ to: "both", mentions: [] });
-    expect(parseTags("@bots and @danalee", people)).toEqual({ to: "both", mentions: [2] });
-    expect(parseTags("mail me at dana@example.com", people)).toEqual({ to: "both", mentions: [] });
-    expect(parseTags("@dan", people)).toEqual({ to: "both", mentions: [4] });
+    expect(readTags("@gpt budget is $2k", people, sides)).toEqual({ to: "gpt", mentions: [], problem: "" });
+    expect(readTags("@chatgpt and @erin, look", people, sides)).toEqual({ to: "gpt", mentions: [3], problem: "" });
+    expect(readTags("@claude @gpt both of you", people, sides)).toEqual({ to: "both", mentions: [], problem: "" });
+    expect(readTags("@bots and @danalee", people, sides)).toEqual({ to: "both", mentions: [2], problem: "" });
+    expect(readTags("mail me at dana@example.com", people, sides)).toEqual({ to: "both", mentions: [], problem: "" });
+    expect(readTags("@dan", people, sides)).toEqual({ to: "both", mentions: [4], problem: "" });
   });
 
   it("reads one reply line per comment and names what's missing", () => {
@@ -248,5 +250,10 @@ describe("team comments", () => {
     const cs = [c(1, "gpt"), c(2, "claude"), c(3, "both")];
     expect(visibleTo(d, "claude", cs).map((x) => x.id)).toEqual([2, 3]);
     expect(mustAnswer(d, "gpt", cs).map((x) => x.id)).toEqual([1, 3]);
+    // Held for a seat: not shown and not to be answered there, until someone sends it on. The lead is no exception.
+    const held = cs.map((x) => ({ ...x, held: { gpt: 5 } }));
+    expect(visibleTo(d, "gpt", held)).toEqual([]);
+    expect(mustAnswer(d, "claude", held).map((x) => x.id)).toEqual([2, 3]);
+    expect(mustAnswer(d, "gpt", held.map((x) => ({ ...x, sentOn: { gpt: { by: 1, name: "Alexey", at: 6 } } }))).map((x) => x.id)).toEqual([1, 3]);
   });
 });
