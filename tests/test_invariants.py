@@ -111,6 +111,7 @@ class Board:
         self.sent: list[tuple[str, str]] = []  # every notification that went out, across restarts
         self.status_changes: list[tuple[str, str, str]] = []
         self.seats: dict[str, dict] = {}
+        self.workers: dict[str, dict] = {}  # the worker program: its key and the step it was last given
         self.debates: dict[str, str] = {}  # opening seat label -> debate id
         self.down = False
         self.transcript_failures = 0
@@ -358,6 +359,26 @@ class Board:
         if "set_my_job" in step:
             seat = self.seats[step["set_my_job"]]
             return seats.set_my_job(store, s, seat["app"], seat["debate"], seat["handle"], step["job"])
+        if "worker_key" in step:
+            from board import worker_seats
+
+            debate_id = self.debates[step["debate"]]
+            seat = next(x for x in store.seats(debate_id).values() if x.label == step["seat"])
+            key = worker_seats.make_key(team.debate_access(store, OWNER_ID, debate_id), debate_id, seat.key)
+            self.workers[step["worker_key"]] = {"key": key, "step": ""}
+            return None
+        if "worker_next" in step or "worker_post" in step:
+            from board import worker_seats
+
+            w = self.workers[step.get("worker_next") or step.get("worker_post")]
+            st, row = worker_seats.for_key(store, w["key"])
+            if "worker_next" in step:
+                got = worker_seats.worker_next(st, row, step["pc"], {"state": step.get("state"),
+                                                                     "have": w["step"] if step.get("have") else ""})
+                w["step"] = got.get("step") or w["step"]
+                return f"{got['state']}: {got.get('reason') or got.get('turn') or ''}"
+            got = worker_seats.worker_post(st, s, self.runner, row, step["pc"], w["step"], TEXTS[step["text"]])
+            return f"{got['status']}: {got['message']}"
         if "share" in step:
             # share_file from the named chat: a text file, by name, into its session.
             from board import files

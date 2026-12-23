@@ -1,5 +1,5 @@
 {
-  "about": "Handoff invariants, run by tests/test_invariants.py (Python board) and cloud/test/invariants.test.ts (cloud board). Each scenario runs `repeat` times with random timing in its parallel groups. Seats are named chats (A, B, ...); a debate is named by the seat that opened it. Invariants checked after every scenario: a result reaches each seat at most once, the done notification goes out at most once, and a debate that was paused, waiting or stopped never shows as done. With writes: no write is ever allowed without a grant that was live at the check and matches its client id, connection id, environment and action (and, for a once-only grant, the call's arguments); a once-only grant allows one write; a connection only writes in the environment the board first saw for it, until the user approves a change; and every block quotes each approval of that action for the client, with its revocation. Write steps go through a fake Ringkeeper Connect: it sends the hash of the step's args ({} when there are none), an allowed check is a write that ran, and it then reports ok (or failed, with the step's fails text). Steps marked boards: [\"python\"] need the background runner and fake CLIs, which the cloud board doesn't have. Team rooms: steps named invite, accept, comment and web drive the board's web routes as the Owner or a teammate (people are named by label, with the email label@example.com); every grant decision must come from the Owner or an Approver of the session's client, and no email may quote a comment or a turn. Multi-seat steps: open takes other_app and other_label; join takes seat (a seat's name); add_seat, set_seat_job and set_my_job act from the named chat, quoting users_words, with switches named as the chat tools name them (gives_out_work, must_pass_results, sees_every_version, runs_on_its_own); accept_anyway, send_back and page_check are the Owner's buttons on the session page; board: live_only makes the Python board the desktop app (the cloud board is always one that can't run seats on its own); migrate turns the board file back into the version before multi-seat and starts the board again. Checks name seats by label (pending_checks), and check_verdicts lists every check's verdict in order.",
+  "about": "Handoff invariants, run by tests/test_invariants.py (Python board) and cloud/test/invariants.test.ts (cloud board). Each scenario runs `repeat` times with random timing in its parallel groups. Seats are named chats (A, B, ...); a debate is named by the seat that opened it. Invariants checked after every scenario: a result reaches each seat at most once, the done notification goes out at most once, and a debate that was paused, waiting or stopped never shows as done. With writes: no write is ever allowed without a grant that was live at the check and matches its client id, connection id, environment and action (and, for a once-only grant, the call's arguments); a once-only grant allows one write; a connection only writes in the environment the board first saw for it, until the user approves a change; and every block quotes each approval of that action for the client, with its revocation. Write steps go through a fake Ringkeeper Connect: it sends the hash of the step's args ({} when there are none), an allowed check is a write that ran, and it then reports ok (or failed, with the step's fails text). Steps marked boards: [\"python\"] need the background runner and fake CLIs, which the cloud board doesn't have. Team rooms: steps named invite, accept, comment and web drive the board's web routes as the Owner or a teammate (people are named by label, with the email label@example.com); every grant decision must come from the Owner or an Approver of the session's client, and no email may quote a comment or a turn. Multi-seat steps: open takes other_app and other_label; join takes seat (a seat's name); add_seat, set_seat_job and set_my_job act from the named chat, quoting users_words, with switches named as the chat tools name them (gives_out_work, must_pass_results, sees_every_version, runs_on_its_own); accept_anyway, send_back and page_check are the Owner's buttons on the session page; board: live_only makes the Python board the desktop app (the cloud board is always one that can't run seats on its own); migrate turns the board file back into the version before multi-seat and starts the board again. Checks name seats by label (pending_checks), and check_verdicts lists every check's verdict in order. Worker steps: worker_key gives a seat (by name) to the worker program; worker_next asks for work from the computer named in pc (have: it already holds that step) and worker_post sends the named text as the answer to the last step it was given.",
   "client": {"id": "client-7f3a9c", "name": "Harbor Bakery"},
   "connections": {"orders-staging": "Orders (staging)", "orders-prod": "Orders (production)", "orders-main": "Orders"},
   "texts": {
@@ -1170,6 +1170,87 @@
         {"post": "F", "text": "check_pass", "expect": "Every checker passed it"},
         {"post": "A", "text": "accept", "expect": "finished"},
         {"expect": {"debate": "A", "status": "done", "outcome": "accepted"}}
+      ]
+    },
+    {
+      "name": "worker, the same work handed out twice and the same answer sent twice at once: one result reaches the lead",
+      "boards": ["python", "cloud"], "repeat": 20,
+      "steps": [
+        {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "other_app": "claude", "other_label": "Site code"},
+        {"worker_key": "W", "debate": "A", "seat": "Site code"},
+        {"worker_next": "W", "pc": "pc-1", "expect": "wait: Nothing to do yet"},
+        {"wait": "A", "expect": "Write task 1"},
+        {"post": "A", "text": "task"},
+        {"worker_next": "W", "pc": "pc-1", "expect": "Your last message is posted to the board"},
+        {"worker_next": "W", "pc": "pc-1", "expect": "work: "},
+        {"parallel": [{"worker_post": "W", "pc": "pc-1", "text": "result"}, {"worker_post": "W", "pc": "pc-1", "text": "result"}]},
+        {"worker_post": "W", "pc": "pc-1", "text": "result", "expect": "already: "},
+        {"expect": {"debate": "A", "status": "running", "turns": 2}},
+        {"wait": "A", "expect": "The Site code chat's result for task 1"},
+        {"post": "A", "text": "accept", "expect": "finished"},
+        {"worker_next": "W", "pc": "pc-1", "expect": "over: This session is over"},
+        {"expect": {"debate": "A", "status": "done", "outcome": "accepted"}}
+      ]
+    },
+    {
+      "name": "worker, one computer holds the seat: a second one gets it only after the first has been gone 3 minutes",
+      "boards": ["python", "cloud"], "repeat": 20,
+      "steps": [
+        {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "other_app": "claude", "other_label": "Site code"},
+        {"worker_key": "W", "debate": "A", "seat": "Site code"},
+        {"worker_next": "W", "pc": "pc-1", "expect": "wait: Nothing to do yet"},
+        {"wait": "A", "expect": "Write task 1"},
+        {"post": "A", "text": "task"},
+        {"worker_next": "W", "pc": "pc-1", "expect": "work: "},
+        {"worker_next": "W", "pc": "pc-2", "expect": "busy: "},
+        {"worker_post": "W", "pc": "pc-2", "text": "result", "expect": "busy: "},
+        {"advance_minutes": 4},
+        {"worker_next": "W", "pc": "pc-2", "expect": "work: "},
+        {"worker_post": "W", "pc": "pc-1", "text": "result", "expect": "busy: "},
+        {"worker_post": "W", "pc": "pc-2", "text": "result", "expect": "posted: "},
+        {"expect": {"debate": "A", "status": "running", "turns": 2}}
+      ]
+    },
+    {
+      "name": "worker, a pause and a stop reach it, and an answer that comes too late isn't posted",
+      "boards": ["python", "cloud"], "repeat": 20,
+      "steps": [
+        {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "other_app": "claude", "other_label": "Site code"},
+        {"worker_key": "W", "debate": "A", "seat": "Site code"},
+        {"worker_next": "W", "pc": "pc-1", "expect": "wait: Nothing to do yet"},
+        {"wait": "A", "expect": "Write task 1"},
+        {"post": "A", "text": "task"},
+        {"worker_next": "W", "pc": "pc-1", "expect": "work: "},
+        {"pause": "A"},
+        {"worker_next": "W", "pc": "pc-1", "have": true, "expect": "wait: "},
+        {"worker_post": "W", "pc": "pc-1", "text": "result", "expect": "moved: "},
+        {"resume": "A"},
+        {"worker_next": "W", "pc": "pc-1", "have": true, "expect": "work: "},
+        {"stop": "A"},
+        {"worker_next": "W", "pc": "pc-1", "expect": "over: You stopped this session"},
+        {"worker_post": "W", "pc": "pc-1", "text": "result", "expect": "moved: "},
+        {"expect": {"debate": "A", "status": "stopped", "turns": 1}}
+      ]
+    },
+    {
+      "name": "worker, a fix from a checker goes back to it as new work, and a broken answer is refused with the reason",
+      "boards": ["python", "cloud"], "repeat": 20,
+      "steps": [
+        {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "other_app": "claude", "other_label": "Site code"},
+        {"worker_key": "W", "debate": "A", "seat": "Site code"},
+        {"add_seat": "A", "app": "claude", "label": "Reviewer", "job": "review every result against the task", "switches": {"must_pass_results": true}, "users_words": "Bring in a reviewer: review every result against the task, and it must pass results."},
+        {"join": "R", "app": "claude", "debate": "A", "seat": "Reviewer"},
+        {"wait": "A"},
+        {"post": "A", "text": "task"},
+        {"worker_next": "W", "pc": "pc-1", "expect": "work: "},
+        {"worker_post": "W", "pc": "pc-1", "text": "accept", "expect": "rejected: Not posted"},
+        {"worker_post": "W", "pc": "pc-1", "text": "result", "expect": "posted: "},
+        {"worker_next": "W", "pc": "pc-1", "expect": "wait: "},
+        {"post": "R", "text": "check_fix", "expect": "goes back to Site code"},
+        {"worker_next": "W", "pc": "pc-1", "expect": "Make the faster page $250"},
+        {"worker_post": "W", "pc": "pc-1", "text": "result_fixed", "expect": "posted: "},
+        {"post": "R", "text": "check_pass", "expect": "Every checker passed it"},
+        {"expect": {"debate": "A", "status": "running", "check_verdicts": ["fix", "pass"]}}
       ]
     }
   ]

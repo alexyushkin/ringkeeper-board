@@ -9,7 +9,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from board import contexts, debates
+from board import contexts, debates, worker
 from board.agents import ClaudeAgent, CodexAgent
 from board.brief import Brief, BriefError
 from board.config import Settings
@@ -246,6 +246,8 @@ def main(argv: list[str] | None = None) -> int:
     dk.add_argument("--no-tray", action="store_true", help="no tray icon; stop with Ctrl+C")
     dk.set_defaults(fn=lambda a, _s: __import__("board.desktop", fromlist=["main"]).main(
         ["--no-tray"] if a.no_tray else []))
+
+    worker.add_commands(sub)
 
     args = p.parse_args(argv)
     return args.fn(args, Settings.from_env())

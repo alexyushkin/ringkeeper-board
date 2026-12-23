@@ -7,7 +7,7 @@
 import { inviteEmail, signInEmail } from "./team";
 import type { PageResult } from "./result";
 import {
-  agentsCard, approvalsPage, checkKeyCard, contextsPage, debatePage, html, linkPage, listPage, messagePage, settingsPage, signInPage, teamHome, teamPage,
+  agentsCard, approvalsPage, checkKeyCard, contextsPage, debatePage, html, linkPage, listPage, messagePage, settingsPage, signInPage, teamHome, teamPage, workerKeyCard,
   teammateList, thread,
 } from "./web";
 import { COOKIE, clearCookie, cookieValue, formOf, makeSession, makeTeammateSession, safeNext, samePassword, sessionUser, setCookie } from "./session";
@@ -18,7 +18,7 @@ export type BoardApi = {
   [K in "signInLocked" | "wrongPassword" | "rightPassword" | "sessionOk" | "isTeammate" | "myClients" | "listView" | "topic" | "sendTest"
     | "contextsView" | "deleteContextAs" | "grantsViewAs" | "newCheckKey" | "checkKeyMade" | "decideWriteAs" | "revokeAs" | "debateView" | "comment"
     | "control" | "decideSteps" | "person" | "clients" | "teamView" | "addClient" | "renameClient" | "invite" | "setRole" | "remove"
-    | "signInFor" | "signInLink" | "linkInfo" | "useLink" | "updatePerson" | "email" | "fileForPage" | "shareFileFromForm" | "deleteDebateAs" | "setSeatAs" | "undoJobAs" | "acceptAnywayAs" | "sendBackAs" | "checkAs"
+    | "signInFor" | "signInLink" | "linkInfo" | "useLink" | "updatePerson" | "email" | "fileForPage" | "shareFileFromForm" | "deleteDebateAs" | "setSeatAs" | "undoJobAs" | "acceptAnywayAs" | "makeWorkerKeyAs" | "removeWorkerAs" | "sendBackAs" | "checkAs"
     | "agentsView" | "makeAgentKey" | "revokeAgentKey"]: (...args: any[]) => Maybe<any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 };
 
@@ -173,17 +173,23 @@ export async function boardPages(request: Request, b: BoardApi, password: string
     });
     return new Response(bytes, { headers });
   }
-  const sm = path.match(/^\/d\/(d[0-9a-f]{8})\/(?:seat\/([a-z0-9]{1,12})(\/undo)?|(accept-anyway|send-back|check))$/);
+  const sm = path.match(/^\/d\/(d[0-9a-f]{8})\/(?:seat\/([a-z0-9]{1,12})(\/undo|\/worker|\/worker\/remove)?|(accept-anyway|send-back|check))$/);
   if (sm && request.method === "POST") {
-    const [, id, key, undo, act] = sm;
+    const [, id, key, what, act] = sm;
     const form = await formOf(request);
     const on = (n: string) => form.get(n) === "1";
     let r: PageResult;
-    if (key && undo) r = await b.undoJobAs(uid, id, key, base);
-    else if (key) r = await b.setSeatAs(uid, id, key, String(form.get("job") ?? ""), { givesWork: on("gives_out_work"), mustPass: on("must_pass"), seesEveryVersion: on("every_version"), runsOnItsOwn: on("runs_on_its_own") }, base);
     // The version the page showed when the button was pressed ("" from an old page: the board asks for a fresh look).
     const rev = String(form.get("revision") ?? "");
-    if (act === "accept-anyway") r = await b.acceptAnywayAs(uid, id, String(form.get("note") ?? ""), base, rev);
+    if (what === "/worker") {
+      const made: PageResult<string> = await b.makeWorkerKeyAs(uid, id, key, base);
+      const view = made.ok ? await b.debateView(id, uid) : null;
+      if (made.ok && view) return debatePage(view, "", workerKeyCard(view, key, made.value, base));
+      r = made as PageResult;
+    } else if (what === "/worker/remove") r = await b.removeWorkerAs(uid, id, key, base);
+    else if (what) r = await b.undoJobAs(uid, id, key, base);
+    else if (key) r = await b.setSeatAs(uid, id, key, String(form.get("job") ?? ""), { givesWork: on("gives_out_work"), mustPass: on("must_pass"), seesEveryVersion: on("every_version"), runsOnItsOwn: on("runs_on_its_own") }, base);
+    else if (act === "accept-anyway") r = await b.acceptAnywayAs(uid, id, String(form.get("note") ?? ""), base, rev);
     else if (act === "send-back") r = await b.sendBackAs(uid, id, String(form.get("note") ?? ""), base, rev);
     else r = await b.checkAs(uid, id, String(form.get("verdict") ?? ""), String(form.get("notes") ?? ""), String(form.get("changes") ?? ""), base, rev);
     if (!r.ok) {

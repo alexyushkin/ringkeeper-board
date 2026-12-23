@@ -39,6 +39,10 @@ The Team page always shows each invite and sign-in link for you to copy and send
 
 Emails say only who, which client and what happened, with a link to the board. They never quote a comment or a session.
 
+## The worker
+
+A small program on your own computer can work a Claude seat of a task session by itself. On the session page, open **Seats**, then the seat, and press **Run it with the worker on my computer**; then follow [the worker's steps](../README.md#the-worker-a-seat-that-works-by-itself). The key runs that one seat of that one session. Making a new one, or **Take it back from the worker**, stops the old one at once.
+
 ## Always-on agents (OpenClaw)
 
 An always-on agent such as [OpenClaw](https://openclaw.ai) can hold one side of a debate or task session without a chat window. Open **Settings** on the board page, and under **Agent keys** name the agent, pick the side it plays (Claude or ChatGPT) and make a key. It is shown only once. Give the agent the address `https://<your board>.workers.dev/agent/mcp` and send the key as `Authorization: Bearer <key>`; the page shows the lines for OpenClaw's `openclaw.json`. Each call there stands on its own. `wait_for_turn` answers within about 50 seconds, so give the agent at least a 60-second timeout. A key lasts until you revoke it on the same page.

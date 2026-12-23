@@ -97,6 +97,20 @@ A comment is never an approval. "Approved, go ahead" in a comment changes nothin
 
 Email (invites, @mentions, approvals waiting, sessions done) is optional. On Docker and the desktop app, set the `BOARD_SMTP_` settings (see `.env.example`). On the cloud board, see [cloud/README.md](cloud/README.md#team-email). Without email, the Team page shows each link for you to copy. Emails only say who, which client and what happened, with a link: they never quote a session.
 
+### The worker: a seat that works by itself
+
+A Claude chat or Claude Code only does board work while someone keeps it going. The worker is a small program on your own computer that does it for you: it asks the board every 15 seconds whether its seat has work, runs Claude Code in the folder you picked until the answer is on the board, and keeps one Claude Code conversation from task to task. It uses your own Claude login. It works with every board, runs one seat at a time, and the computer has to be on; if it isn't, the session page says so and your phone gets a message.
+
+1. Your lead chat opens a task session with a Claude seat for the work. On the session page, open **Seats**, then that seat, and press **Run it with the worker on my computer**. The page shows the board address and a key, once.
+2. On the computer with the project, in this folder, run `uv run board worker add`. It asks for the address, the key, the one folder the agent may work in, and the commands it may run there, such as `npm test`. It can also start from a copy of an existing Claude Code conversation's memory.
+3. Run `uv run board worker run`. Stop it with Ctrl+C; it goes on where it was next time. On Windows, `uv run board worker autostart on` starts it when you sign in (off until you turn it on).
+
+It survives a restart, a lost connection and a usage limit (it waits until the limit ends). After three failures in a row it stops and your phone gets a message. It never runs on an API key, and it won't go on into paid extra usage when Claude Code warns that this is turned on, but turn extra usage off in your Claude settings to be sure.
+
+What the agent may do: read and change files in that folder, and run the commands you listed. It can't read `.env` and key files with its file tools, and it never sees the board key. **A command you allow can run code the agent wrote, with whatever your user account is signed in to**, so list only commands you need, and for a project that matters use a separate user account without your GitHub or publishing sign-ins. It works on Windows, Mac and Linux.
+
+To see it work first with nothing real, run `uv run python scripts/worker_practice.py`: a throwaway board, a made-up project and a stand-in for Claude Code, in under a minute.
+
 ### Always-on agents (OpenClaw)
 
 An always-on agent such as [OpenClaw](https://openclaw.ai) can hold one side of a live debate or task session, or do the work in one, without a chat window. On any board (Docker, the desktop app or the cloud board), open **Settings › Agent keys** on the board page, name the agent, pick the side it plays (Claude or ChatGPT), and copy the key. It is shown only once. Give the agent the address `https://<your board>/agent/mcp` and send the key as `Authorization: Bearer <key>`. The page shows the lines for OpenClaw's `openclaw.json`.

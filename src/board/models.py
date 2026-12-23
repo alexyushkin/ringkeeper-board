@@ -111,7 +111,7 @@ class Seat:
     key: str
     id: int | None = None
     app: str = ""  # claude | gpt | person
-    kind: str = "chat"  # chat | code | agent | headless | person
+    kind: str = "chat"  # chat | code | agent | headless | worker (the program on the user's computer) | person
     label: str = ""
     job: str = ""  # the user's instructions for this seat, in their exact words
     job_by: str = ""  # who set it ("the Claude chat, quoting the Owner")

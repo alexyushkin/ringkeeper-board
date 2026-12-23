@@ -1,14 +1,15 @@
 import { DurableObject } from "cloudflare:workers";
 import { createMcpHandler } from "agents/mcp/server";
 import { BoardCore } from "./core";
-import type { ContextArgs, FileLimits, Message, OpenArgs, OutboxItem, ShareArgs, Switches, Value } from "./core";
+import type { ContextArgs, FileLimits, Message, OpenArgs, OutboxItem, ShareArgs, Switches, Value, WorkerReport } from "./core";
 import { DEFAULT_IMAGE_MB, DEFAULT_TOTAL_MB, MB } from "./files";
 import { createServer } from "./tools";
-import { requestInfo } from "./request";
+import { missingHandle, requestInfo } from "./request";
 import { asResult, asResultAsync } from "./result";
 import { WEBHOOK_GIVE_UP, sendWebhook, webhookSettings } from "./webhook";
 export type { PageResult } from "./result";
 import type { CheckRequest } from "./grants";
+import { BoardError } from "./rules";
 import type { App } from "./rules";
 
 export { DEFAULT_ROUNDS, ROUNDS_CAP } from "./core";
@@ -109,7 +110,7 @@ export class Board extends DurableObject<Env> {
       try { id = ((await request.json()) as { id?: unknown }).id ?? null; } catch { /* not JSON */ }
       return Response.json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: TOO_BIG }], isError: true } });
     }
-    return requestInfo.run({ openaiSession: session }, () => this.mcp!.handle(request, this.env, ctx));
+    return requestInfo.run({ openaiSession: session, agent: typeof props.agent === "string" }, () => this.mcp!.handle(request, this.env, ctx));
   }
 
   /** The file size limits: MAX_IMAGE_MB per image (default 5) and MAX_FILES_MB for all files together (default 1024). */
@@ -185,8 +186,16 @@ export class Board extends DurableObject<Env> {
   // --- chat tools ---
   openDebate(caller: App, a: OpenArgs, base: string) { return this.run(base, () => this.core.openDebate(caller, a)); }
   join(caller: App, id: string, project: string, chat: string, session: string, base: string, seat = "") { return this.run(base, () => this.core.join(caller, id, project, chat, session, seat)); }
-  waitForTurn(caller: App, id: string, handle: string, session: string, base: string) { return this.run(base, () => this.core.waitForTurn(caller, id, undefined, handle, session)); }
-  postTurn(caller: App, id: string, content: string, handle: string, session: string, base: string) { return this.run(base, () => this.core.postTurn(caller, id, content, handle, session)); }
+  /** For calls that act as a seat: an agent has to say which one (missingHandle). */
+  private asSeat<T>(handle: string, base: string, fn: () => T | Promise<T>): Promise<T> {
+    const refuse = missingHandle(handle);
+    return this.run(base, () => {
+      if (refuse) throw new BoardError(refuse);
+      return fn();
+    });
+  }
+  waitForTurn(caller: App, id: string, handle: string, session: string, base: string) { return this.asSeat(handle, base, () => this.core.waitForTurn(caller, id, undefined, handle, session)); }
+  postTurn(caller: App, id: string, content: string, handle: string, session: string, base: string) { return this.asSeat(handle, base, () => this.core.postTurn(caller, id, content, handle, session)); }
   getStatus(id: string, base: string) { return this.run(base, () => this.core.getStatus(id)); }
   getConclusion(id: string, handle: string, base: string) { return this.run(base, () => this.core.getConclusion(id, handle)); }
   addComment(id: string, text: string, base: string) { return this.run(base, () => this.core.addComment(id, text)); }
@@ -195,12 +204,12 @@ export class Board extends DurableObject<Env> {
   saveContext(app: App | null, a: ContextArgs, base: string) { return this.run(base, () => this.core.saveContext(app, a)); }
   listContexts(search: string, app: App | undefined, base: string) { return this.run(base, () => this.core.listContexts(search, app)); }
   readContext(name: string, app: App | undefined, base: string) { return this.run(base, () => this.core.readContext(name, app)); }
-  setMyJob(app: App, id: string, handle: string, job: string, base: string) { return this.run(base, () => this.core.setMyJob(app, id, handle, job)); }
+  setMyJob(app: App, id: string, handle: string, job: string, base: string) { return this.asSeat(handle, base, () => this.core.setMyJob(app, id, handle, job)); }
   setSeatJob(app: App, id: string, handle: string, seat: string, job: string | undefined, sw: Switches, words: string, base: string) {
-    return this.run(base, () => this.core.setSeatJob(app, id, handle, seat, job, sw, words));
+    return this.asSeat(handle, base, () => this.core.setSeatJob(app, id, handle, seat, job, sw, words));
   }
-  addSeat(app: App, id: string, handle: string, a: Parameters<BoardCore["addSeat"]>[3], base: string) { return this.run(base, () => this.core.addSeat(app, id, handle, a)); }
-  postAsMe(app: App, id: string, handle: string, words: string, to: string, base: string) { return this.run(base, () => this.core.postAsMe(app, id, handle, words, to)); }
+  addSeat(app: App, id: string, handle: string, a: Parameters<BoardCore["addSeat"]>[3], base: string) { return this.asSeat(handle, base, () => this.core.addSeat(app, id, handle, a)); }
+  postAsMe(app: App, id: string, handle: string, words: string, to: string, base: string) { return this.asSeat(handle, base, () => this.core.postAsMe(app, id, handle, words, to)); }
   shareFile(app: App | null, a: ShareArgs, base: string) { return this.run(base, () => this.core.shareFile(app, a, this.limits())); }
   listFiles(debateId: string | undefined, context: string | undefined, base: string) { return this.run(base, () => this.core.listFiles(debateId, context)); }
   readFile(debateId: string | undefined, context: string | undefined, name: string, version: number, offset: number, part: number, base: string) {
@@ -237,6 +246,11 @@ export class Board extends DurableObject<Env> {
   deleteDebateAs(userId: number, id: string) { return asResult(() => this.core.pageDeleteDebate(userId, id)); }
   setSeatAs(userId: number, id: string, key: string, job: string, sw: Switches, base: string) { return this.run(base, () => asResult(() => this.core.pageSetSeat(userId, id, key, job, sw))); }
   undoJobAs(userId: number, id: string, key: string, base: string) { return this.run(base, () => asResult(() => this.core.pageUndoJob(userId, id, key))); }
+  makeWorkerKeyAs(userId: number, id: string, key: string, base: string) { return this.run(base, () => asResultAsync(() => this.core.makeWorkerKey(userId, id, key))); }
+  removeWorkerAs(userId: number, id: string, key: string, base: string) { return this.run(base, () => asResult(() => this.core.pageRemoveWorker(userId, id, key))); }
+  // --- the worker program on the user's computer (worker.ts) ---
+  workerNext(key: string, instance: string, report: WorkerReport, base: string) { return this.run(base, () => this.core.workerNext(key, instance, report)); }
+  workerPost(key: string, instance: string, step: string, content: string, base: string) { return this.run(base, () => this.core.workerPost(key, instance, step, content)); }
   acceptAnywayAs(userId: number, id: string, note: string, base: string, revision = "") { return this.run(base, () => asResult(() => this.core.pageAcceptAnyway(userId, id, note, revision))); }
   sendBackAs(userId: number, id: string, note: string, base: string, revision = "") { return this.run(base, () => asResult(() => this.core.pageSendBack(userId, id, note, revision))); }
   checkAs(userId: number, id: string, verdict: string, notes: string, changes: string, base: string, revision = "") { return this.run(base, () => asResult(() => this.core.pageCheckAs(userId, id, verdict, notes, changes, revision))); }
