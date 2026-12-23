@@ -310,7 +310,7 @@ def post(store: Store, s: Settings, d: Debate, st: Step, me: str, content: str, 
             return "Nothing was posted: the result is being checked. Call wait_for_turn."
         # A result version gets its id here, from its text and the files it covers as they are right now. A check
         # (from a seat the board runs itself) counts for the version it was given.
-        files = result_files(store, d.id, content, before, c) if st.kind == "result" else []
+        files = result_files(store, d.id, me, content, before, c) if st.kind == "result" else []
         revision = (revision_id(result_version(before) + 1, revision_hash(content.strip(), files)) if st.kind == "result"
                     else (parsed.revision or (current_result(before).revision if current_result(before) else ""))
                     if st.kind == "check" else "")
@@ -384,11 +384,14 @@ def _find_name(text: str, key: str) -> int:
         start = at + 1
 
 
-def result_files(store: Store, debate_id: str, content: str, turns: list[Turn], c) -> list[FileRef]:
+def result_files(store: Store, debate_id: str, me: str, content: str, turns: list[Turn], c) -> list[FileRef]:
     """The files a result version covers, recorded when it is posted: the session's files the result names (a name
     may be followed by "v2" or "version 2"; otherwise its latest version), or, when it names none, every file
     shared since the current task began (each at its latest version)."""
-    every = store.files_of("debate", debate_id, c=c)
+    from board.files import held_files
+
+    held = held_files(store, debate_id, me, c=c)  # a file held for this seat isn't one it worked from
+    every = [f for f in store.files_of("debate", debate_id, c=c) if f.id not in held]
     if not every:
         return []
     newest: dict[str, object] = {}
@@ -566,7 +569,11 @@ def decide(store: Store, debate_id: str, approve: bool, note: str = "", by: int 
         store.decide_steps(debate_id, pending.id, approve, " ".join(note.split())[:1000], len(turns), c=c, by=by)
         who = "The user" if by == OWNER_ID else store.display_name(by, c=c)
         store.add_comment(debate_id, f"{who} {word}: " + "; ".join(pending.open_issues)
-                          + (f". Note: {note.strip()}" if note.strip() else ""), c=c)
+                          + (f". Note: {note.strip()}" if note.strip() and by == OWNER_ID else ""), c=c)
+        if by != OWNER_ID and note.strip():
+            from board.team import add_their_note
+
+            add_their_note(store, debate_id, by, f"Note with the decision above: {note.strip()}", c=c)
         approvals.after_decision(store, debate_id, approve, c)
 
 

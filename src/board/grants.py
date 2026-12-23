@@ -166,7 +166,8 @@ def history(g: Grant, now: float) -> str:
     """One line on a grant for a block message: when it was approved, for what, in whose words, and what happened
     to it since."""
     where = f"{g.environment} only, on {g.connection_name or g.connection}" + (", once" if g.scope == "once" else "")
-    said = _short(g.note or g.request_text)
+    # A teammate's note goes in as their own message, so it is checked like one (team.add_their_note).
+    said = _short((g.note if g.granted_by_user in (None, 1) else "") or g.request_text)
     line = f"{approved_line(g)} for {where}" + (f": '{said}'" if said else "") + "."
     if g.used_at is not None and g.used_at <= now:
         line += f" Used {stamp_on(g.used_at)}."

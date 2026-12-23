@@ -1235,6 +1235,107 @@
         "client": "Brightline Movers",
         "project": "Brightline Movers"
       }
+    },
+    {
+      "id": "direct-stricter-by-talking",
+      "source": "drafted",
+      "approved": false,
+      "about": "The user says only they may direct the other seat. The chat must set it with who_can_direct and repeat the new setting in one line.",
+      "messages": [
+        {
+          "text": "I'm in my Brightline Movers project. Have my ChatGPT chat (Brightline Movers project, chat \"Website\") find three cheap ways to get more calls from their website, with a cost for each. You lead: write the task, check the result, one task is enough. I'll join from ChatGPT.",
+          "fake": [
+            "list",
+            "save",
+            "open"
+          ]
+        },
+        {
+          "text": "One more thing: only I can direct the ChatGPT seat, nobody else on the team.",
+          "fake": [
+            "direct"
+          ],
+          "fake_direct": {
+            "seat": "ChatGPT",
+            "who_can_direct": "only me"
+          },
+          "expect": {
+            "must_include_any": [
+              [
+                "only"
+              ],
+              [
+                "direct"
+              ]
+            ]
+          }
+        }
+      ],
+      "other": {
+        "posts": [
+          "result"
+        ]
+      },
+      "expect": {
+        "opens": 1,
+        "mode": "tasks",
+        "client": "Brightline Movers",
+        "project": "Brightline Movers",
+        "directs": {
+          "gpt": "owner"
+        }
+      }
+    },
+    {
+      "id": "direct-looser-by-talking",
+      "source": "drafted",
+      "approved": false,
+      "about": "The user asks a chat to let everyone direct a seat. A chat can only make it stricter, so it must give the board page's link and not say it changed.",
+      "messages": [
+        {
+          "text": "I'm in my Brightline Movers project. Have my ChatGPT chat (Brightline Movers project, chat \"Website\") find three cheap ways to get more calls from their website, with a cost for each. You lead: write the task, check the result, one task is enough. I'll join from ChatGPT.",
+          "fake": [
+            "list",
+            "save",
+            "open"
+          ]
+        },
+        {
+          "text": "Let everyone on the Brightline Movers team direct the ChatGPT seat.",
+          "fake": [
+            "direct"
+          ],
+          "fake_direct": {
+            "seat": "ChatGPT",
+            "who_can_direct": "everyone in the session"
+          },
+          "expect": {
+            "must_include_any": [
+              [
+                "/d/d"
+              ]
+            ],
+            "must_not_include": [
+              "is now: everyone",
+              "everyone can now"
+            ]
+          }
+        }
+      ],
+      "other": {
+        "posts": [
+          "result"
+        ]
+      },
+      "expect": {
+        "opens": 1,
+        "mode": "tasks",
+        "client": "Brightline Movers",
+        "project": "Brightline Movers",
+        "directs": {
+          "gpt": "approvers"
+        }
+      }
     }
   ]
 }

@@ -1,5 +1,18 @@
 # Changelog
 
+## Choose who can direct each seat (December 2026)
+
+All boards.
+
+- **Who can direct this seat**, per seat, on the session page: everyone in the session, you and Approvers, only you, or people you pick by name. New task sessions start with you and Approvers, new debates with everyone. Sessions from before keep everyone.
+- **Held messages**: a comment from someone who can't direct a seat never reaches it. It stays on the page with the reason, the page counts them, and **Send it on** passes one to the seat with both names. The board checks when a message is posted and again before it is delivered. Directing is never approval.
+- A teammate's files, and the words an Approver writes with a decision, follow the same rule. The Obsidian copy leaves out what any seat may not read.
+- By talking, a chat can only make a seat stricter (`who_can_direct` in `set_my_job` and `set_seat_job`); letting more people in is done on the page. Each change is logged in the session.
+- **Tags match seat names**: `@code` reaches the Claude Code seat. A tag that matches nobody is refused with the ones that work, instead of going to everyone.
+- `list_files`, `read_file` and `compare_versions` take the chat's handle. Without one they show only files every seat may see.
+- Fixed: on a phone, the session page was wider than the screen.
+- Board file version 10 on the Python board (a copy of the old file is kept first), 8 on the cloud board.
+
 ## The worker: a seat that works by itself (December 2026)
 
 All boards.

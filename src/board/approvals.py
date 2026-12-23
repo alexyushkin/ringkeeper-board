@@ -217,6 +217,11 @@ def decide_write(store: Store, grant_id: int, approve: bool, scope: str = "once"
         # Approving a write blocked because the connection's environment changed accepts the new environment.
         if approve and g.env_from:
             store.pin_connection_env(g.client_id, g.connection, g.environment, now, c=c)
+        if by != OWNER_ID and g.debate_id and note.strip():
+            from board.team import add_their_note
+
+            add_their_note(store, g.debate_id, by, f"Note with the decision to {'approve' if approve else 'decline'} "
+                           f"{g.action} on {g.connection_name or g.connection}: {note.strip()}", c=c)
         after_decision(store, g.debate_id, approve, c)
 
 
@@ -243,7 +248,7 @@ def write_note(store: Store, d: Debate, turns: list[Turn]) -> str:
                f"{g.connection_name or g.connection} ({g.environment}) for {g.client}")
         if g.state == "granted":
             out += ", once, with those exact details only" if g.scope == "once" else ", until the user revokes it"
-        return out + (f". The user's note: {g.note}" if g.note else "")
+        return out + (f". The user's note: {g.note}" if g.note and g.granted_by_user in (None, OWNER_ID) else "")
 
     return ("The user decided on writes the board had blocked (the board checks again when each one runs; it may have "
             "been revoked since):\n" + "\n".join(line(g) for g in decided)

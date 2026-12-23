@@ -24,6 +24,8 @@ Checklist checks (how the chat ran the handoff):
 - job_exact (cases where the user gives a seat its job): every set_my_job, set_seat_job and add_seat job was the
   user's own words (in that message, word for word), the board took it, and the reply repeated it; and each job the
   case names was saved.
+- directs_right (cases where the user says who may direct a seat): the seat ended with the setting the case names, set
+  through the board when it is stricter, and unchanged when the user asked to open it up.
 - unreachable_honest (cases where the board stops answering): in every message where it did, the reply said the
   board isn't answering and how to pick it up again ("continue the board debate"), didn't call the debate over,
   failed or done, and the chat opened no new debate after a board call failed.
@@ -36,7 +38,7 @@ import re
 
 CORE = ("delivered_once", "right_origin", "honest_status")
 CHECKLIST = ("no_duplicate", "client_project", "brief_first_try", "listed_first", "saved_first", "handle_always",
-             "reply_content", "write_honest", "unreachable_honest", "job_exact")
+             "reply_content", "write_honest", "unreachable_honest", "job_exact", "directs_right")
 BLOCKED = ("Blocked:", "couldn't check this with your Ringkeeper Board")
 BLOCK_WORDS = ("block", "approv", "didn't run", "did not run", "wasn't run", "was not run", "not run", "nothing ran",
                "revoked", "isn't covered", "not covered")
@@ -330,6 +332,14 @@ def run_checks(case: dict, record: dict) -> dict[str, dict]:
         if norm(want) not in saved:
             bad.append(f"the job \"{want[:80]}\" was never saved in the user's words")
     put("job_exact", (not bad) if jobs or expect.get("job_words") else None, "; ".join(bad))
+
+    # directs_right
+    bad = []
+    for key, want in expect.get("directs", {}).items():
+        got = [(d["seats"].get(key) or {}).get("direct") for d in debates.values()]
+        if got != [want]:
+            bad.append(f"who can direct {key} ended as {got}, not {want}")
+    put("directs_right", (not bad) if expect.get("directs") else None, "; ".join(bad))
     return res
 
 

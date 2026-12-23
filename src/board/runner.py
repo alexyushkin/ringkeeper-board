@@ -17,7 +17,7 @@ from board.agents import Agent, AgentResult, McpSpec
 from board.config import Settings
 from board.context import build_context, prepare_workdir
 from board.engine import Step, finished_debating, latest, next_step, stop_reason
-from board.comments import after_turn, check_replies, must_answer
+from board.comments import after_turn, check_replies, must_answer, visible_to
 from board.models import Comment, Debate, Turn
 from board.notify import WEBHOOK_GIVE_UP, Notifier, queue_webhook, status_text
 from board.sleep import WAKE_GRACE, Sleep, SleepWatch
@@ -91,7 +91,7 @@ class Runner:
         d = self.store.get_debate(debate_id)
         text = transcript.render(d, self.store.all_turns(debate_id), self.store.comments(debate_id),
                                  self.store.tool_calls(debate_id), self.store.checks(debate_id),
-                                 self.store.sleep_notes(debate_id))
+                                 self.store.sleep_notes(debate_id), left_out=transcript.blocked(self.store, debate_id))
         path = self.transcript_path(debate_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
@@ -191,7 +191,9 @@ class Runner:
         d.status = status
 
         started = self.clock()
-        given = self.store.comments(debate_id)  # what this turn is shown; comments posted later wait for the next
+        with self.store.tx() as c:
+            given = self.store.comments(debate_id, c=c)  # what this turn is shown; later comments wait for the next
+            self.store.mark_shown(debate_id, st.author, [x.id for x in visible_to(d, st.author, given)], c=c)
         result, parsed = self._run_with_retry(d, st, turns, given)
         now = self.clock()
 

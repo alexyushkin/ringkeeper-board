@@ -287,7 +287,7 @@ def join(store: Store, s: Settings, caller_app: str | None, debate_id: str = "",
     rules = tasks.TASK_RULES if d.mode == "tasks" else LIVE_RULES
     job = job_block(seat_)
     return (f"This chat now {role}.\n\n" + (f"{job}\n\n" if job else "")
-            + f"The brief from the {lead} chat that opened it:\n\n{brief}\n{bg}{files_block(store, d.id)}\n"
+            + f"The brief from the {lead} chat that opened it:\n\n{brief}\n{bg}{files_block(store, d.id, seat_.key)}\n"
             f"{rules}\n"
             f"Now call wait_for_turn with debate_id \"{d.id}\" and handle \"{seat_.handle}\"." + handle_line(d, seat_))
 
@@ -349,10 +349,11 @@ def _live_text(store: Store, d: Debate, st: Step, turns: list[Turn], me: str) ->
 def team_comments(store: Store, d: Debate, me: str) -> tuple[str, list]:
     """The team's comments for a live chat's turn text, marked as shown to it: those it hasn't read, and those it
     still has to answer."""
-    comments = store.comments(d.id)
-    required = must_answer(d, me, comments)
-    block = live_block(d, me, comments, required)
-    store.mark_shown(d.id, me, [c.id for c in unread(d, me, comments)] + [c.id for c in required])
+    with store.tx() as c:  # checked and marked as given in one go, so a role change can't slip in between
+        comments = store.comments(d.id, c=c)
+        required = must_answer(d, me, comments)
+        block = live_block(d, me, comments, required)
+        store.mark_shown(d.id, me, [x.id for x in unread(d, me, comments)] + [x.id for x in required], c=c)
     return block, required
 
 
@@ -431,8 +432,9 @@ async def wait_for_turn(store: Store, s: Settings, caller_app: str | None, debat
             store.set_seat(d.id, me, last_seen=store.clock())
             seats = store.seats(d.id)
             who = seat_label(seats.get(st.author), st.author) if st else "the board"
-            news, ids = waiting_block(d, me, store.comments(d.id))
-            store.mark_shown(d.id, me, ids)
+            with store.tx() as c:
+                news, ids = waiting_block(d, me, store.comments(d.id, c=c))
+                store.mark_shown(d.id, me, ids, c=c)
             versions = ("\n" + tasks.version_line(d, store.turns(d.id))) if d.mode == "tasks" and d.status == "in_review" else ""
             return (f"Still {who}'s turn in debate {d.id}. Call wait_for_turn again now with debate_id "
                     f"\"{d.id}\"; keep the loop going without asking the user."

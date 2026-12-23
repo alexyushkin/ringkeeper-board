@@ -9,7 +9,8 @@ After every scenario, on top of its own checks:
   environment and action (and, once-only, the arguments); a once-only grant allowed one write; a connection only
   wrote in the environment the board had accepted for it; every block quotes each approval and revocation;
 - team rooms: every grant was made by the Owner or by an Approver of the session's client, never by a comment; no
-  email quotes a comment or a turn.
+  email quotes a comment or a turn;
+- who can direct a seat: no seat was handed a message while it was held for it.
 
 Team-room steps drive the real web routes in-process (an ASGI request, no network), as the Owner or a teammate.
 """
@@ -192,7 +193,7 @@ class Board:
 
     def web(self, who: str, method: str, path: str, form: dict | None = None) -> tuple[int, str, dict]:
         """One request to the board's web routes, as `who` (their session cookie), without a network."""
-        body = urlencode(form or {}).encode()
+        body = urlencode(form or {}, doseq=True).encode()
         headers = [(b"host", b"board.example"), (b"content-type", b"application/x-www-form-urlencoded"),
                    (b"content-length", str(len(body)).encode())]
         if who in self.cookies:
@@ -226,11 +227,21 @@ class Board:
         return out["status"], out["body"].decode("utf-8", "replace"), hdrs
 
     def web_step(self, step: dict) -> str:
-        who = step.get("web") or step.get("comment") or step.get("accept")
+        who = (step.get("web") or step.get("comment") or step.get("accept") or step.get("send_on") or step.get("by")
+               or "owner")
         if "comment" in step:
             method, path, form = "POST", f"/d/{{{step['debate']}}}/comment", {"text": TEXTS.get(step["text"], step["text"])}
         elif "accept" in step:
             method, path, form = "POST", f"/join/{self.links[who]}", {}
+        elif "direct" in step:  # who can direct a seat, and Send it on, as the page's buttons send them
+            people = [self.path(f"{{user:{p}}}") for p in step.get("people", [])]
+            method, path = "POST", f"/d/{{{step['direct']}}}/seat/{self.key_of(step['direct'], step['seat'])}/direct"
+            form = {"mode": step["mode"], "person": people}
+        elif "send_on" in step:
+            said = next(c for c in self.store.comments(self.debates[step["debate"]])
+                        if c.author_id is not None and step["text"] in c.text)
+            method, path = "POST", f"/d/{{{step['debate']}}}/comment/{said.id}/send"
+            form = {"seat": self.key_of(step["debate"], step["seat"])}
         else:
             method, path, form = step.get("method", "GET"), step["path"], step.get("form")
         status, body, hdrs = self.web(who, method, self.path(path), form)
@@ -245,6 +256,9 @@ class Board:
         for words in step.get("expect_no_text", []):
             assert words not in body, (step, words)
         return body
+
+    def key_of(self, debate: str, label: str) -> str:
+        return next(k for k, x in self.store.bot_seats(self.debates[debate]).items() if x.label == label)
 
     def invite(self, step: dict) -> str:
         label = step["invite"]
@@ -303,8 +317,25 @@ class Board:
         s, store = self.settings, self.store
         if "invite" in step:
             return self.invite(step)
-        if "web" in step or "comment" in step or "accept" in step:
+        if any(k in step for k in ("web", "comment", "accept", "direct", "send_on")):
             return self.web_step(step)
+        if "reads" in step:
+            # Everything the board gives this seat: its turn or wait, the status, the files list, the running sessions.
+            from board import files
+
+            seat = self.seats[step["reads"]]
+            return "\n".join([
+                asyncio.run(live.wait_for_turn(store, s, seat["app"], seat["debate"], wait=0, poll=0.01,
+                                               handle=seat["handle"])),
+                tools.get_status(store, s, seat["debate"]),
+                files.list_files(store, seat["debate"], "", seat["handle"]),
+                tools.list_debates(store, s, None)])
+        if "read_context" in step:
+            return tools.read_context(store, s, step["read_context"])
+        if "as_me" in step:
+            seat = self.seats[step["as_me"]]
+            return seats.post_as_me(store, s, seat["app"], seat["debate"], seat["handle"], step["words"],
+                                    step.get("to", ""))
         if "comments_burst" in step:
             for i in range(step["comments_burst"]):
                 self.clock.t += 1
@@ -355,10 +386,12 @@ class Board:
         if "set_seat_job" in step:
             seat = self.seats[step["set_seat_job"]]
             return seats.set_seat_job(store, s, seat["app"], seat["debate"], seat["handle"], step["seat"],
-                                      step.get("job"), switches_of(step), step["users_words"])
+                                      step.get("job"), switches_of(step), step["users_words"],
+                                      step.get("who_can_direct", ""))
         if "set_my_job" in step:
             seat = self.seats[step["set_my_job"]]
-            return seats.set_my_job(store, s, seat["app"], seat["debate"], seat["handle"], step["job"])
+            return seats.set_my_job(store, s, seat["app"], seat["debate"], seat["handle"], step.get("job", ""),
+                                    step.get("who_can_direct", ""))
         if "worker_key" in step:
             from board import worker_seats
 
@@ -600,6 +633,10 @@ class Board:
         if "unanswered" in want:
             assert sum(c.author_id is not None and c.answered_turn is None for c in comments) == want["unanswered"], \
                 (want, comments)
+        if "held" in want:
+            sides = self.store.bot_seats(debate_id)
+            got = sum(any(c.for_side(k) and c.is_held(k) for k in sides) for c in comments)
+            assert got == want["held"], (want, comments)
         if "last_comment" in want:
             c, lw = [c for c in comments if c.author_id is not None][-1], want["last_comment"]
             by = {t.id: t.author for t in turns}
@@ -652,6 +689,10 @@ class Board:
                 f"{debate_id}: the done notification went out more than once"
         check_grants(self.store.grants(), self.store.checks(limit=100_000))
         self.team_invariants()
+        with self.store._conn() as c:  # a message is held for a seat, or given to it, never both
+            both = c.execute("SELECT * FROM comment_reads WHERE held_at IS NOT NULL AND sent_at IS NULL AND "
+                             "(shown_at IS NOT NULL OR read_turn IS NOT NULL)").fetchall()
+        assert not both, f"held messages reached a seat: {[dict(r) for r in both]}"
         bad = [(i, a, b) for i, a, b in self.status_changes if (a, b) in NEVER]
         assert not bad, f"forbidden status changes: {bad}"
 

@@ -244,17 +244,18 @@ def _context(store: Store, d: Debate, seat: Seat, turns: list[Turn]) -> str:
 def _files(store: Store, d: Debate, seat: Seat, st, turns: list[Turn]) -> list[dict]:
     """The files this step is about: for a check, exactly the versions the result covers; otherwise what was shared
     since this seat last posted."""
-    from board.files import latest_files
+    from board.files import held_files, latest_files
 
+    held = held_files(store, d.id, seat.key)
     res = current_result(turns) if st.kind == "check" else None
     if res is not None and res.files:
         found = [store.file_named("debate", d.id, f.key, f.version) for f in res.files]
     else:
         since = next((t.finished_at for t in reversed(turns) if t.author == seat.key), 0.0)
-        found = [f for f, _ in latest_files(store, "debate", d.id) if f.created_at >= since]
+        found = [f for f, _ in latest_files(store, "debate", d.id, held) if f.created_at >= since]
     out = []
     for f in found:
-        if f is None:
+        if f is None or f.id in held:
             continue
         item = {"name": f.name, "version": f.version, "kind": f.kind}
         if f.kind == "link":

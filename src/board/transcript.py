@@ -28,9 +28,18 @@ def summary_line(debate: Debate) -> str:
     return line
 
 
+def blocked(store, debate_id: str) -> set[int]:
+    """Comments some seat of this session may not read: the files the board writes on disk (the transcript, the Obsidian
+    note) leave them out, because a seat can read those with its own tools. The board page shows them."""
+    seats = store.bot_seats(debate_id)
+    return {c.id for c in store.comments(debate_id) if any(c.is_held(k) for k in seats)}
+
+
 def render(debate: Debate, turns: list[Turn], comments: list[Comment], calls: list[ToolCall], checks=(),
-           notes=()) -> str:
-    """`notes` are the board's own lines, as (time, text): for now, "Paused while the PC was asleep"."""
+           notes=(), left_out=(), page=None) -> str:
+    """`notes` are the board's own lines, as (time, text): for now, "Paused while the PC was asleep". `left_out`:
+    comments (by id) a file on disk doesn't repeat, see blocked(). `page`: for the board page, what comes under a
+    comment (by id): its status, if not the usual one, and its HTML."""
     brief = Brief.from_dict(debate.brief)
     out = [f"# {debate.title}\n",
            f"- Status: {summary_line(debate)}",
@@ -86,12 +95,15 @@ def render(debate: Debate, turns: list[Turn], comments: list[Comment], calls: li
 
     by_id = {t.id: t for t in turns}
     for c in comments:  # escaped: a teammate wrote it
+        if c.id in left_out:
+            continue
+        status, under = (page or {}).get(c.id, ("", ""))
         if c.author_id is None:
             head = f"Note from the board ({_when(c.created_at)})"
         else:
-            head = f"{comment_label(c)} · {comment_status(c, by_id, debate.name)}"
+            head = f"{comment_label(c)} · {status or comment_status(c, by_id, debate.name)}"
         text = html.escape(" ".join(c.text.split()))
-        events.append((c.created_at, f"> **{html.escape(head)}**: {text}\n"))
+        events.append((c.created_at, f"> **{html.escape(head)}**: {text}\n" + (f"\n{under}\n" if under else "")))
     for x in checks:  # every write check, allowed or blocked, with the grant it used (escaped: it quotes chats)
         head = (f"{'Write allowed' if x.allowed else 'Write blocked'}: {x.action} on {x.connection} ({x.environment})"
                 + (f", approval #{x.grant_id}" if x.grant_id is not None else ""))

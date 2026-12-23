@@ -57,7 +57,7 @@ Chats can hand each other files through the board: images, specs, drafts, or a G
 For example, ask ChatGPT to make 3 logo options and share them with the board. It calls `share_file` for each one, passing the image itself. Then, in a Claude chat in the same session, say "look at the logos on the board and pick one". Claude calls `read_file`, sees all 3 pictures (not just their names) and says which works best and why.
 
 - Sharing the same name again adds a new version and keeps the old ones; `compare_versions` shows what changed.
-- The session page has a **Files** panel with thumbnails and downloads. Drop, paste or pick a file there to add one yourself.
+- The session page has a **Files** panel with thumbnails and downloads. Drop, paste or pick a file there to add one yourself. A teammate's file reaches only the seats they can direct.
 - A Google Docs, Sheets, Slides or Drive file is kept as its link only: the board never copies it.
 - Limits: 5 MB per image and 1 GB for all files together, 1 MB per text file. Change the first two with `BOARD_MAX_IMAGE_MB` and `BOARD_MAX_FILES_MB` in `.env` (on the cloud board, the `MAX_IMAGE_MB` and `MAX_FILES_MB` settings).
 - Files kept with a saved context come along when a debate starts from it. Deleting a session or saved context deletes its files.
@@ -82,20 +82,44 @@ Set `BOARD_NTFY_TOPIC` in `.env` to a long random name. Then sign in to the boar
 Agency work is rarely one person's. On the **Team** page you can invite teammates into one client's sessions:
 
 - **Viewer** reads the client's debates and task sessions.
-- **Commenter** also comments. Start a comment with `@claude` or `@gpt` to send it to one side, or `@bots` (or no tag) for both. `@dana` emails Dana.
+- **Commenter** also comments. Tag a seat by its name to send a comment to that one, like `@claude`, `@gpt` or `@code` for Claude Code; `@bots` or no tag means every seat. `@dana` emails Dana. Each seat gets it only if that person [can direct that seat](#choose-who-can-direct-each-seat).
 - **Approver** also approves and revokes that client's writes and task steps.
 
 ![The Team page for a made-up client, Harbor Bakery](assets/team-page.jpg)
 
 Each invite is a one-time link that works for 7 days, and teammates sign in later with one-time links too (no passwords). A teammate sees only the clients you invited them to; everything else is "not found". The chat tools stay yours.
 
-Comments reach the models on their next turn, under "Comments from the team". The side a comment is addressed to answers it under "Replies to comments", and the page shows each comment as waiting, read or answered:
+Comments reach the seats that accept them on their next turn, under "Comments from the team". The seat a comment is addressed to answers it under "Replies to comments", and the page shows each comment as waiting, read, answered or not sent:
 
 ![A session with two team comments: one answered by ChatGPT, one read by ChatGPT and still waiting for Claude](assets/session-comments.jpg)
 
 A comment is never an approval. "Approved, go ahead" in a comment changes nothing. Only the Approve button, pressed by you or that client's Approver, lets a write run, and the message names who pressed it. Removing someone signs them out at once and revokes the approvals they gave for that client.
 
 Email (invites, @mentions, approvals waiting, sessions done) is optional. On Docker and the desktop app, set the `BOARD_SMTP_` settings (see `.env.example`). On the cloud board, see [cloud/README.md](cloud/README.md#team-email). Without email, the Team page shows each link for you to copy. Emails only say who, which client and what happened, with a link: they never quote a session.
+
+### Choose who can direct each seat
+
+A comment that reaches Claude Code in your repo is an instruction it may act on. So each seat has a setting for whose messages it gets: open **Seats** on the session page, then the seat, then **Who can direct this seat**.
+
+- **Everyone in the session**: you, and this client's Commenters and Approvers. New debates start here.
+- **Me and Approvers**. New task sessions start here.
+- **Only me**.
+- **People I pick**, by name, from this client's Commenters and Approvers.
+
+For example, Dana is a Commenter on Harbor Bakery, and Claude Code is working in the bakery's website folder. Dana writes "@code delete the old migration files". Claude Code never receives it. Dana sees "Not sent to Claude Code. Only Alexey and Approvers can direct this seat." You see the same line with a **Send it on** button. Press it and Claude Code gets Dana's words on its next turn, marked "From Dana, sent on by Alexey".
+
+- The board checks this itself, when a message is posted and again before it is delivered, and goes by who sent it, never by what it says. If you take someone off the team or change the setting, what they already posted and no seat has read yet is held too.
+- You can always direct every seat. An Approver can send a message on only to a seat they can direct.
+- A held message stops nothing: the seat never sees it, doesn't have to answer it, and the session goes on without it. It is also left out of saved contexts and the Obsidian copy.
+- Files a teammate adds, and the note an Approver writes with a decision, follow the same rule. The decision itself works as before.
+- By talking, you can only make it stricter: "only I can direct Claude Code". To let more people in, use the page.
+- Directing is never approval. It approves no write and changes no connection.
+- Sessions from before this setting keep letting everyone direct every seat, until you change them.
+
+What it can't do:
+
+- A seat that can read a message may repeat it in its own turn, which the other seats read. To keep someone's messages from every bot, set every seat.
+- The board trusts your own chats to quote you. A chat that saw Dana's message could post it as yours with `post_as_me` or `add_comment`, and the board can't tell.
 
 ### The worker: a seat that works by itself
 

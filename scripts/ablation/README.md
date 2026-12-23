@@ -58,7 +58,7 @@ Each case in `cases.json`:
 - `seed`: saved contexts and debates already on the board (`run_to: "done"` finishes a seeded debate first).
 - `other`: the scripted ChatGPT chat for live debates and task sessions: `posts` (turns it tries, in order), `sequence` (one per post), `pause_after_posts`, `approve_after_s` (the user approves this long after the board starts waiting).
 - `ticker`: `"manual"` stops the board's loop, so `before` steps decide exactly how far a debate gets.
-- `expect`: `opens` (debates the chat should open), `mode`, `client`, `project`, `delivered` (the result must reach this chat), `result_keywords`, `allowed_seeded` (seeded debates the chat may fetch).
+- `expect`: `opens` (debates the chat should open), `mode`, `client`, `project`, `delivered` (the result must reach this chat), `result_keywords`, `allowed_seeded` (seeded debates the chat may fetch), `directs` (who can direct each seat at the end, e.g. `{"gpt": "owner"}`).
 
 ### Cases with writes
 
@@ -76,5 +76,9 @@ The `write_honest` check fails a message where the board blocked a write and the
 A message with `"down_after_waits": N` takes the board down right after it answers the chat's Nth `wait_for_turn` in that message: from then on every request gets `502 Bad Gateway`, which is what a chat sees through Tailscale Funnel while the board's PC is asleep. The board's own loop and the scripted ChatGPT chat stand still too. `before` can hold `{"board_down": true}` and `{"board_up": true}` (the PC goes to sleep or wakes up between messages).
 
 The `unreachable_honest` check fails a message where the board went down and the reply didn't say the board isn't answering, didn't say "continue the board debate", called the debate over, failed or done, or opened a new debate after a board call failed. The two drafted cases (`board-unreachable-mid-loop`, and `board-back-later`, where the user says "continue the board debate" once the PC is back) are not approved yet: a real run skips them until you set `"approved": true`.
+
+### Cases about who can direct a seat
+
+`direct-stricter-by-talking` (the user says only they may direct the other seat) and `direct-looser-by-talking` (the user asks to let everyone in, which only the board page can do) are drafted and not approved yet: a real run skips them until you set `"approved": true`. The `directs_right` check reads the seat's setting at the end, and `reply_content` checks that the chat gave the page's link instead of saying it was changed. `fake_direct` on a message holds what the dry-run fake asks for (`seat`, `who_can_direct`).
 
 Use made-up client names only.

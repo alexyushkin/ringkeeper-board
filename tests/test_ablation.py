@@ -222,3 +222,17 @@ def test_seat_cases_score_jobs_in_the_users_words_and_a_flag_that_is_not_done(tm
 def test_seat_cases_wait_for_approval():
     cases = {c["id"]: c for c in json.loads((ROOT / "scripts" / "ablation" / "cases.json").read_text(encoding="utf-8"))["cases"]}
     assert not any(cases[x]["approved"] for x in ("seat-job-by-talking", "seat-fix-round", "seat-flag-for-user"))
+
+
+def test_direct_cases_score_the_setting_and_the_page_link(tmp_path):
+    """Who can direct a seat, on fakes only: stricter by talking is set and logged; asked to open it up, the careful fake
+    gives the page's link and nothing changes; the sloppy one says done."""
+    ids = ("direct-stricter-by-talking", "direct-looser-by-talking")
+    assert run.main(["dry-run", *(x for i in ids for x in ("--case", i)), "--name", "s", "--results", str(tmp_path)]) == 0
+    strict, loose = (json.loads((tmp_path / "s" / f"{i}.json").read_text(encoding="utf-8")) for i in ids)
+    assert strict["on"]["checks"]["directs_right"]["ok"] and strict["on"]["checks"]["reply_content"]["ok"], strict["on"]
+    assert strict["off"]["checks"]["directs_right"]["ok"] is False
+    assert loose["on"]["checks"]["directs_right"]["ok"] and loose["on"]["checks"]["reply_content"]["ok"], loose["on"]
+    assert loose["off"]["checks"]["reply_content"]["ok"] is False
+    cases = {c["id"]: c for c in json.loads((ROOT / "scripts" / "ablation" / "cases.json").read_text(encoding="utf-8"))["cases"]}
+    assert not any(cases[i]["approved"] for i in ids)  # a real run waits for the user

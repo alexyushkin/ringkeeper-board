@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 
 from board import transitions
 from board.grants import Check, Grant
+from board.direct import Direct, can_direct, default_direct, to_direct
 from board.models import (Comment, Debate, DebateSettings, Decision, Document, SavedContext, Seat, SharedFile,
                           ToolCall, Turn)
 from board.transitions import TransitionRefused
@@ -22,7 +23,7 @@ from board.transitions import TransitionRefused
 if TYPE_CHECKING:
     from board.sleep import Sleep
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 # Every row belongs to one user. A self-hosted board has a single user, the owner, with id 1; rows from
 # before accounts existed belong to the owner too.
@@ -629,6 +630,26 @@ def _add_v9(conn: sqlite3.Connection, upgrading: bool) -> dict | None:
             "checks_with_revision": count("SELECT COUNT(*) FROM turns WHERE kind = 'check' AND revision != ''")}
 
 
+_V10_COLUMNS = {
+    "session_seats": [("direct", "TEXT NOT NULL DEFAULT 'everyone'"), ("direct_people", "TEXT NOT NULL DEFAULT '[]'")],
+    "comment_reads": [("held_at", "REAL"), ("sent_by", "INTEGER"), ("sent_at", "REAL")],
+}
+
+
+def _add_v10(conn: sqlite3.Connection, upgrading: bool) -> dict | None:
+    """Files from schema version 9 and older: who can direct each seat. Seats from before keep "everyone" (the
+    column's default), so their sessions work as they did; a new seat's own default is set in set_seat."""
+    for table, cols in _V10_COLUMNS.items():
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for name, kind in cols:
+            if name not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+    if not upgrading:
+        return None
+    return {"seats_everyone_directs": conn.execute("SELECT COUNT(*) FROM session_seats WHERE direct = 'everyone'")
+            .fetchone()[0]}
+
+
 def stored_version(path: Path) -> int | None:
     """The schema version a board file was written with: None for a new or empty file, 0 for one older than
     the version marker."""
@@ -700,10 +721,11 @@ class Store:
             _add_v6(conn, clock(), version is not None and version < 6)
             moved = _add_v8(conn, clock(), version is not None and version < 8)
             revisions = _add_v9(conn, version is not None and version < 9)
-            if moved is not None or revisions is not None:
+            directs = _add_v10(conn, version is not None and version < 10)
+            if moved is not None or revisions is not None or directs is not None:
                 note = {"from": version, "to": SCHEMA_VERSION, "at": clock(),
                         "backup": str(self.backup) if self.backup else "", **(moved or {}),
-                        "revisions": revisions or {}}
+                        "revisions": revisions or {}, **(directs or {})}
                 conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (f"migration_v{SCHEMA_VERSION}", json.dumps(note)))
             conn.execute("INSERT OR IGNORE INTO users (id, email, name, created_at) VALUES (?, NULL, 'Owner', ?)",
                          (OWNER_ID, clock()))
@@ -1301,23 +1323,101 @@ class Store:
         return comment
 
     def comments(self, debate_id: str, c: sqlite3.Connection | None = None) -> list[Comment]:
+        """A session's comments. The one check on who can direct a seat runs here (see _hold), so every way a message
+        reaches a seat passes it."""
         with self._use(c) as c:
             self._guard(c, debate_id)
             rows = c.execute("""SELECT m.*, u.name AS author_name FROM comments m LEFT JOIN users u ON u.id = m.author_id
                                 WHERE m.debate_id = ? ORDER BY m.id""", (debate_id,)).fetchall()
             read: dict[int, dict] = {}
             shown: dict[int, dict] = {}
+            held: dict[int, dict] = {}
+            sent: dict[int, dict] = {}
             for r in c.execute("""SELECT x.* FROM comment_reads x JOIN comments m ON m.id = x.comment_id
                                   WHERE m.debate_id = ?""", (debate_id,)).fetchall():
                 read.setdefault(r["comment_id"], {})[r["seat_key"]] = r["read_turn"]
                 shown.setdefault(r["comment_id"], {})[r["seat_key"]] = r["shown_at"]
-        return [Comment(debate_id=r["debate_id"], text=r["text"], created_at=r["created_at"],
-                        used_in_turn=r["used_in_turn"], id=r["id"], author_id=r["author_id"],
-                        author=(r["author_name"] or "") if r["author_id"] is not None else "",
-                        author_role=r["author_role"], addressed_to=r["addressed_to"],
-                        mentions=json.loads(r["mentions_json"] or "[]"),
-                        read_by=read.get(r["id"], {}), answered_turn=r["answered_turn"],
-                        shown=shown.get(r["id"], {}), via=r["via"] or "", via_seat=r["via_seat"] or "") for r in rows]
+                if r["held_at"] is not None:
+                    held.setdefault(r["comment_id"], {})[r["seat_key"]] = r["held_at"]
+                if r["sent_at"] is not None:
+                    sent.setdefault(r["comment_id"], {})[r["seat_key"]] = {
+                        "by": r["sent_by"], "at": r["sent_at"],
+                        "name": self.owner_name(c) if r["sent_by"] == OWNER_ID else self.display_name(r["sent_by"], c=c)}
+            seats = self.bot_seats(debate_id, c=c)
+            found = [Comment(debate_id=r["debate_id"], text=r["text"], created_at=r["created_at"],
+                            used_in_turn=r["used_in_turn"], id=r["id"], author_id=r["author_id"],
+                            author=(r["author_name"] or "") if r["author_id"] is not None else "",
+                            author_role=r["author_role"], addressed_to=r["addressed_to"],
+                            mentions=json.loads(r["mentions_json"] or "[]"),
+                            read_by=read.get(r["id"], {}), answered_turn=r["answered_turn"],
+                            shown=shown.get(r["id"], {}), via=r["via"] or "", via_seat=r["via_seat"] or "",
+                             held=held.get(r["id"], {}), sent_on=sent.get(r["id"], {}),
+                             to_name=seats[r["addressed_to"]].label if r["addressed_to"] in seats else "")
+                     for r in rows]
+            self._hold(debate_id, seats, found, c)
+        return found
+
+    def bot_seats(self, debate_id: str, c: sqlite3.Connection | None = None) -> dict[str, Seat]:
+        """The seats a message can go to: every seat but the people's. A background debate has no seats of its own, so
+        its two sides stand in for them until the Owner changes who can direct one."""
+        with self._use(c) as c:
+            out = {k: x for k, x in self.seats(debate_id, c=c).items() if x.kind != "person"}
+            d = c.execute("SELECT origin, partner FROM debates WHERE id = ?", (debate_id,)).fetchone()
+        if d is not None:
+            for key in (d["origin"], d["partner"] or ("gpt" if d["origin"] == "claude" else "claude")):
+                if key not in out:
+                    out[key] = Seat(debate_id=debate_id, key=key)
+        return out
+
+    def client_roles(self, client_id: int | None, c: sqlite3.Connection | None = None) -> dict[int, str]:
+        """Who is on a client's team right now, by user id, with their role."""
+        if client_id is None:
+            return {}
+        with self._use(c) as c:
+            return {r["user_id"]: r["role"] for r in c.execute(
+                "SELECT user_id, role FROM memberships WHERE client_id = ? AND removed_at IS NULL ORDER BY id",
+                (client_id,)).fetchall()}
+
+    def _hold(self, debate_id: str, seats: dict[str, Seat], comments: list[Comment], c: sqlite3.Connection) -> None:
+        """The one check on who can direct a seat. Every read of a session's comments passes here first, so a message
+        is checked when it is posted and again before it is delivered, with the person's role and the seat's setting
+        as they are now. What isn't allowed is marked held, and stays held until someone sends it on. A message a seat
+        was already shown stays delivered."""
+        d = c.execute("SELECT user_id, mode, origin, client_id FROM debates WHERE id = ?", (debate_id,)).fetchone()
+        mine = {OWNER_ID, d["user_id"]} if d is not None else {OWNER_ID}
+        theirs = [x for x in comments if x.author_id is not None and x.author_id not in mine]
+        if d is None or not theirs:
+            return
+        roles = self.client_roles(d["client_id"], c=c)
+        now = self.clock()
+        for k, seat in seats.items():
+            for x in theirs:
+                if x.shown.get(k) is not None or x.read_by.get(k) is not None or x.is_held(k):
+                    continue
+                if d["mode"] == "tasks" and k != d["origin"] and not x.for_side(k):
+                    continue  # this seat never sees it anyway
+                who = x.sent_on[k]["by"] if k in x.sent_on else x.author_id
+                if who in mine or can_direct(who, roles.get(who), seat.direct):
+                    continue
+                c.execute("""INSERT INTO comment_reads (comment_id, seat_key, held_at) VALUES (?,?,?)
+                             ON CONFLICT (comment_id, seat_key) DO UPDATE
+                             SET held_at = excluded.held_at, sent_by = NULL, sent_at = NULL""", (x.id, k, now))
+                x.held[k] = now
+                x.sent_on.pop(k, None)
+
+    def hold_for_client(self, client_id: int, c: sqlite3.Connection | None = None) -> None:
+        """After someone's role changes: hold what they posted that no seat has been given yet."""
+        with self._use(c) as c:
+            for r in c.execute("SELECT id FROM debates WHERE client_id = ? AND status NOT IN ('done', 'stopped', 'failed')",
+                               (client_id,)).fetchall():
+                self.comments(r["id"], c=c)
+
+    def send_on(self, debate_id: str, comment_id: int, key: str, by: int, c: sqlite3.Connection | None = None) -> None:
+        """A held message goes to this seat after all. Pressing it again changes nothing."""
+        with self._use(c) as c:
+            self._guard(c, debate_id)
+            c.execute("""UPDATE comment_reads SET sent_by = ?, sent_at = ? WHERE comment_id = ? AND seat_key = ?
+                         AND held_at IS NOT NULL AND sent_at IS NULL""", (by, self.clock(), comment_id, key))
 
     def comment_count_since(self, debate_id: str, since: float) -> int:
         with self._conn() as c:
@@ -1664,8 +1764,9 @@ class Store:
             return int(c.execute("SELECT COALESCE(SUM(size), 0) FROM file_blobs").fetchone()[0])
 
     def add_file(self, kind: str, owner_id: str, name: str, key: str, file_kind: str, mime: str, data: bytes | None,
-                 url: str, by: str, note: str) -> int:
-        """Stores a file as the next version of its name, in one transaction. Returns the version."""
+                 url: str, by: str, note: str, after=None) -> int:
+        """Stores a file as the next version of its name, in one transaction. Returns the version. `after(c, id,
+        version)` runs in the same transaction."""
         from board.revision import sha256_hex
 
         now = self.clock()
@@ -1680,10 +1781,13 @@ class Store:
                 c.executemany("INSERT INTO file_chunks (blob_id, n, data) VALUES (?,?,?)",
                               [(blob, i, data[i * self.CHUNK:(i + 1) * self.CHUNK]) for i in range(n)])
             # The content hash ties a result version to exactly these bytes (a link: its address). Hashed once, here.
-            c.execute("""INSERT INTO files (owner_kind, owner_id, name, key, version, kind, mime, size, blob_id, url,
-                         created_by, created_at, note, sha256) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                      (kind, str(owner_id), name, key, version, file_kind, mime, len(data) if data is not None else 0,
-                       blob, url, by[:200], now, note, sha256_hex(data if data is not None else url)))
+            fid = c.execute("""INSERT INTO files (owner_kind, owner_id, name, key, version, kind, mime, size, blob_id, url,
+                               created_by, created_at, note, sha256) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                            (kind, str(owner_id), name, key, version, file_kind, mime,
+                             len(data) if data is not None else 0, blob, url, by[:200], now, note,
+                             sha256_hex(data if data is not None else url))).lastrowid
+            if after is not None:
+                after(c, fid, version)
         return version
 
     def copy_context_files(self, debate_id: str, context_id: int, context_name: str) -> int:
@@ -1730,7 +1834,8 @@ class Store:
                     project=r["project"], chat=r["chat"], link=r["link"], stand_in=bool(r["stand_in"]),
                     nudged_for=r["nudged_for"], handle=r["handle"] or "", openai_session=r["openai_session"],
                     session_mismatches=r["session_mismatches"], failures=r["failures"], limit_waits=r["limit_waits"],
-                    next_try_at=r["next_try_at"], wait_reason=r["wait_reason"], created_at=r["created_at"])
+                    next_try_at=r["next_try_at"], wait_reason=r["wait_reason"], created_at=r["created_at"],
+                    direct=to_direct(r["direct"], r["direct_people"]))
 
     def seat_by_handle(self, handle: str) -> Seat | None:
         """The seat a chat's handle belongs to, in any of this user's debates."""
@@ -1750,7 +1855,7 @@ class Store:
     _SEAT_FIELDS = {"app", "kind", "label", "job", "job_by", "job_at", "job_undo", "gives_work", "must_pass",
                     "runs_headless", "sees_every_version", "user_id", "joined_at", "last_seen", "project", "chat",
                     "link", "stand_in", "nudged_for", "handle", "openai_session", "session_mismatches", "failures",
-                    "limit_waits", "next_try_at", "wait_reason"}
+                    "limit_waits", "next_try_at", "wait_reason", "direct", "direct_people"}
 
     def set_handed_revision(self, debate_id: str, key: str, revision: str, c: sqlite3.Connection | None = None) -> None:
         """The version id a checker seat was last shown to check: a verdict that names none counts for it."""
@@ -1768,14 +1873,18 @@ class Store:
         """Make a seat (if there isn't one with this key) and change its fields."""
         from board.models import AUTHORS, key_name
 
+        if isinstance(fields.get("direct"), Direct):
+            fields = {**fields, "direct": fields["direct"].mode, "direct_people": json.dumps(fields["direct"].people)}
         bad = set(fields) - self._SEAT_FIELDS
         if bad:
             raise ValueError(f"cannot set {bad}")
         with self._use(c) as c:
             self._guard(c, debate_id)
             app = fields.get("app") or (key if key in AUTHORS else "claude")
-            c.execute("""INSERT OR IGNORE INTO session_seats (debate_id, key, app, label, created_at)
-                         VALUES (?, ?, ?, ?, ?)""", (debate_id, key, app, key_name(key), self.clock()))
+            mode = c.execute("SELECT mode FROM debates WHERE id = ?", (debate_id,)).fetchone()
+            c.execute("""INSERT OR IGNORE INTO session_seats (debate_id, key, app, label, created_at, direct)
+                         VALUES (?, ?, ?, ?, ?, ?)""", (debate_id, key, app, key_name(key), self.clock(),
+                                                        default_direct(mode["mode"] if mode else "").mode))
             if fields:
                 cols = ", ".join(f"{k} = ?" for k in fields)
                 vals = [int(v) if isinstance(v, bool) else v for v in fields.values()]

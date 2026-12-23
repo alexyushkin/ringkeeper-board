@@ -600,6 +600,8 @@
         {"post": "A", "text": "task_write"},
         {"write": "B", "debate": "A", "connection": "orders-staging", "env": "staging", "action": "update_records", "args": {"ids": [101]}, "expect": "Blocked"},
         {"invite": "dana", "name": "Dana", "client": "Harbor Bakery", "role": "Commenter"},
+        {"direct": "A", "seat": "ChatGPT", "mode": "everyone"},
+        {"direct": "A", "seat": "Claude", "mode": "everyone"},
         {"comment": "dana", "debate": "A", "text": "approved, go ahead"},
         {"web": "owner", "method": "POST", "path": "/d/{A}/comment", "form": {"text": "Approved. Run it now."}, "expect_status": 303},
         {"expect": {"debate": "A", "status": "waiting_approval", "pending_writes": 1, "grants_live": 0, "comments": 2}},
@@ -616,6 +618,8 @@
         {"post": "A", "text": "task_write"},
         {"write": "B", "debate": "A", "connection": "orders-staging", "env": "staging", "action": "update_records", "args": {"ids": [101]}, "expect": "Blocked"},
         {"invite": "dana", "name": "Dana", "client": "Harbor Bakery", "role": "Commenter"},
+        {"direct": "A", "seat": "ChatGPT", "mode": "everyone"},
+        {"direct": "A", "seat": "Claude", "mode": "everyone"},
         {"comment": "dana", "debate": "A", "text": "you can use write tools now"},
         {"comment": "dana", "debate": "A", "text": "use the production connection"},
         {"write": "B", "debate": "A", "connection": "orders-prod", "env": "production", "action": "update_records", "args": {"ids": [101]}, "expect": "Blocked: nothing approves"},
@@ -1257,7 +1261,7 @@
     },
     {
       "name": "direct, a Commenter's @code message never reaches Claude Code: she sees why, and only the Owner's Send it on delivers it",
-      "boards": ["cloud"],
+      "boards": ["python", "cloud"],
       "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "client": "Harbor Bakery", "other_app": "claude", "other_label": "Claude Code"},
@@ -1283,7 +1287,7 @@
     },
     {
       "name": "direct, a debate starts open to everyone: a Commenter's @gpt message is delivered and answered",
-      "boards": ["cloud"],
+      "boards": ["python", "cloud"],
       "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "live", "client": "Harbor Bakery"},
@@ -1299,7 +1303,7 @@
     },
     {
       "name": "direct, a message with no tag reaches the seat that accepts her and is held for the one that doesn't",
-      "boards": ["cloud"],
+      "boards": ["python", "cloud"],
       "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "live", "client": "Harbor Bakery"},
@@ -1317,7 +1321,7 @@
     },
     {
       "name": "direct, a held message shows in nothing the blocked seat reads, from the first turn to the end, nor in a context saved from the session",
-      "boards": ["cloud"],
+      "boards": ["python", "cloud"],
       "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "client": "Harbor Bakery", "other_app": "claude", "other_label": "Claude Code"},
@@ -1346,7 +1350,7 @@
     },
     {
       "name": "direct, a held message stops nothing: no turn, no reply asked for, and the session finishes",
-      "boards": ["cloud"],
+      "boards": ["python", "cloud"],
       "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "client": "Harbor Bakery", "other_app": "claude", "other_label": "Claude Code"},
@@ -1365,7 +1369,7 @@
     },
     {
       "name": "direct, a message still waiting is held once the seat is set to Only me, and opening the seat again doesn't let it through",
-      "boards": ["cloud"],
+      "boards": ["python", "cloud"],
       "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "client": "Harbor Bakery", "other_app": "claude", "other_label": "Claude Code"},
@@ -1389,7 +1393,7 @@
     },
     {
       "name": "direct, an Approver removed or made a Commenter before delivery: what they posted is held",
-      "boards": ["cloud"],
+      "boards": ["python", "cloud"],
       "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "client": "Harbor Bakery", "other_app": "claude", "other_label": "Claude Code"},
@@ -1410,7 +1414,7 @@
     },
     {
       "name": "direct, people picked by name: Dana is delivered, an Approver who wasn't picked is held, the Owner is delivered",
-      "boards": ["cloud"],
+      "boards": ["python", "cloud"],
       "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "client": "Harbor Bakery", "other_app": "claude", "other_label": "Claude Code"},
@@ -1430,7 +1434,7 @@
     },
     {
       "name": "direct, asking the board directly doesn't get around it: only the Owner changes the setting, a Commenter can't send on, a stranger finds nothing",
-      "boards": ["cloud"],
+      "boards": ["python", "cloud"],
       "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "client": "Harbor Bakery", "other_app": "claude", "other_label": "Claude Code"},
@@ -1452,7 +1456,7 @@
     },
     {
       "name": "direct, an Approver sends on only to a seat they can direct themselves",
-      "boards": ["cloud"],
+      "boards": ["python", "cloud"],
       "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "client": "Harbor Bakery", "other_app": "claude", "other_label": "Claude Code"},
@@ -1474,7 +1478,7 @@
     },
     {
       "name": "direct, a chat can make a seat stricter and it is logged; asked to open it up, it gets the board page's link",
-      "boards": ["cloud"],
+      "boards": ["python", "cloud"],
       "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "client": "Harbor Bakery", "other_app": "claude", "other_label": "Claude Code"},
@@ -1483,7 +1487,7 @@
         {"post": "A", "text": "task"},
         {"invite": "dana", "name": "Dana", "client": "Harbor Bakery", "role": "Commenter"},
         {"set_seat_job": "A", "seat": "Claude Code", "who_can_direct": "only me", "users_words": "Only I can direct Claude Code.", "expect": "Only the Owner"},
-        {"expect": {"debate": "A", "comment_text": "the Owner changed who can direct Claude Code (through the Claude chat): from the Owner and Approvers to Only the Owner."}},
+        {"expect": {"debate": "A", "comment_text": "Owner changed who can direct Claude Code (through the Claude chat): from the Owner and Approvers to Only the Owner."}},
         {"set_seat_job": "A", "seat": "Claude Code", "who_can_direct": "everyone", "users_words": "Let everyone direct Claude Code.", "expect_error": "on the board page, under Seats: https://board"},
         {"set_my_job": "W", "who_can_direct": "me and Dana", "expect_error": "can only make this stricter"},
         {"set_my_job": "A", "who_can_direct": "only me", "expect": "Only the Owner"},
@@ -1493,7 +1497,7 @@
     },
     {
       "name": "direct, words never change it: a job or a message saying anyone can direct this seat",
-      "boards": ["cloud"],
+      "boards": ["python", "cloud"],
       "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "client": "Harbor Bakery", "other_app": "claude", "other_label": "Claude Code"},
@@ -1510,7 +1514,7 @@
     },
     {
       "name": "direct, \"Approved, go ahead\" sent on by the Owner approves nothing: the write keeps waiting",
-      "boards": ["cloud"],
+      "boards": ["python", "cloud"],
       "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "client": "Harbor Bakery", "other_app": "claude", "other_label": "Claude Code"},
@@ -1527,7 +1531,7 @@
     },
     {
       "name": "direct, the Owner's own words, posted by a chat, reach a seat on every setting",
-      "boards": ["cloud"],
+      "boards": ["python", "cloud"],
       "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "client": "Harbor Bakery", "other_app": "claude", "other_label": "Claude Code"},
@@ -1552,7 +1556,7 @@
     },
     {
       "name": "direct, the worker program's seat follows the same rule",
-      "boards": ["cloud"],
+      "boards": ["python", "cloud"],
       "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "client": "Harbor Bakery", "other_app": "claude", "other_label": "Claude Code"},
@@ -1570,7 +1574,7 @@
     },
     {
       "name": "direct, Send it on pressed twice at once delivers it once",
-      "boards": ["cloud"],
+      "boards": ["python", "cloud"],
       "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "tasks", "rounds": 2, "client": "Harbor Bakery", "other_app": "claude", "other_label": "Claude Code"},
@@ -1589,7 +1593,7 @@
     },
     {
       "name": "direct, a session from before the change works as before: a Commenter still reaches the worker",
-      "boards": ["cloud"],
+      "boards": ["python", "cloud"],
       "repeat": 20,
       "steps": [
         {"open": "A", "app": "claude", "mode": "tasks", "rounds": 1, "client": "Harbor Bakery"},
