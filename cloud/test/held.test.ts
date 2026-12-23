@@ -116,6 +116,33 @@ describe("a note an Approver writes with a decision", () => {
   });
 });
 
+describe("Send back and Accept anyway by an Approver", () => {
+  async function flagged(mode: string) {
+    const { id, lead, worker } = session();
+    core.addSeat("claude", id, lead, { app: "claude", label: "Reviewer", job: "", switches: { mustPass: true }, usersWords: "Bring in a reviewer." });
+    const rev = core.join("claude", id, "", "", "", "Reviewer").match(/handle for d[0-9a-f]{8}: (h-[0-9a-f]+)/)![1];
+    core.pageSetDirect(OWNER, id, seatOf(id, "Claude Code").key, mode, []);
+    core.postTurn("claude", id, TEXTS.task, lead);
+    core.postTurn("claude", id, TEXTS.result, worker);
+    core.postTurn("claude", id, TEXTS.check_flag, rev);
+    expect(core.debate(id)!.status).toBe("flagged");
+    core.pageSendBack(ERIN, id, "and drop the staging table too");
+    return { id, turn: await core.waitForTurn("claude", id, 0, worker) };
+  }
+
+  it("the result goes back, but the words stay back from a seat they can't direct", async () => {
+    const { id, turn } = await flagged("owner");
+    expect(turn).toContain("Fix what the checkers raised.");
+    expect(turn).not.toContain("staging table");
+    expect(last(id).text).toContain("staging table");
+    expect(last(id).notSent!.map((x) => x.key)).toEqual([seatOf(id, "Claude Code").key]);
+  });
+
+  it("their words go with it when they can direct every seat", async () => {
+    expect((await flagged("approvers")).turn).toContain("and drop the staging table too");
+  });
+});
+
 describe("tags", () => {
   it("a tag that names no seat or person is refused with the ones that work, and nothing is posted", () => {
     const { id } = session();

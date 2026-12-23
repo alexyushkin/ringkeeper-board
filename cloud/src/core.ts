@@ -3200,7 +3200,8 @@ export class BoardCore {
     if (d.status !== "in_review" && d.status !== "flagged") throw new BoardError("There is no result waiting for checks.");
     this.mustBeCurrent(d, revision);
     const who = this.displayName(userId);
-    this.userCheck(d, "pass", `Accepted anyway by ${who}.${note.trim() ? ` ${note.trim()}` : ""}`, []);
+    const words = this.noteInTurn(d, userId, note);
+    this.userCheck(d, "pass", `Accepted anyway by ${who}.${words ? ` ${words}` : ""}`, []);
     this.run(() => {
       this.transition(d.id, "user_accept_anyway", { waitReason: "" });
       this.addNote(d.id, `${who} accepted the result anyway; ${this.name(d.id, d.origin)} reviews it next.`);
@@ -3215,10 +3216,21 @@ export class BoardCore {
     const d = this.mustDebate(debateId);
     if (d.status !== "flagged") throw new BoardError("Only a flagged result can be sent back from here.");
     this.mustBeCurrent(d, revision);
-    const text = note.trim() || "Fix what the checkers raised.";
+    const text = this.noteInTurn(d, userId, note) || "Fix what the checkers raised.";
     this.userCheck(d, "fix", `Sent back by ${this.displayName(userId)}.`, [text]);
     this.run(() => this.transition(d.id, "user_send_back", { waitReason: "" }));
     this.changed();
+  }
+
+  /** The words for Accept anyway and Send back. Every seat reads that turn, so an Approver who can't direct all of them
+   * decides as usual, but their words go in as their own message, held where they can't direct the seat. */
+  private noteInTurn(d: Debate, by: number, note: string): string {
+    const words = note.trim();
+    const who = { userId: by, role: this.access(by, d.clientId)?.role ?? null };
+    if (!words || [...this.seats(d.id).values()].every((x) => x.kind === "person" || canDirect(who, x.direct))) return words;
+    this.addTheirNote(d.id, by, `Note with the decision on the result: ${words}`);
+    this.comments(d.id);
+    return "";
   }
 
   /** The user's own check, stored as a turn so the flow (and the transcript) has it. */
