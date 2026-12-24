@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { beforeEach, describe, expect, it } from "vitest";
 import { BoardCore } from "../src/core";
 import type { Sql } from "../src/core";
-import { appKey, appOf, other } from "../src/rules";
+import { appKey, appOf, commentLabel, other } from "../src/rules";
 import { contextsPage, listPage, seatsPanel } from "../src/web";
 
 const BRIEF = {
@@ -166,6 +166,7 @@ describe("task sessions with all three apps", () => {
     expect(seats(id)[2]).toEqual(["grok", "grok", "Grok"]);
     core.addComment(id, "@grok check the scone price", 1);
     expect(core.debateView(id)!.comments.at(-1)!.addressedTo).toBe("grok");
+    expect(commentLabel(core.debateView(id)!.comments.at(-1)!)).toContain("to Grok");
     expect(() => core.pageAddSeat(1, id, "gemini", "Other", "", {})).toThrow("Pick who holds the seat");
   });
 });

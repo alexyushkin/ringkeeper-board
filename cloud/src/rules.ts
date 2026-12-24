@@ -235,7 +235,7 @@ export function visibleTo(d: { mode?: Mode; origin: SeatKey }, side: SeatKey, co
 export const mustAnswer = (d: { mode?: Mode; origin: SeatKey }, side: SeatKey, cs: TeamComment[]) => visibleTo(d, side, cs).filter((c) => needsReplyFrom(c, side));
 export const unread = (d: { mode?: Mode; origin: SeatKey }, side: SeatKey, cs: TeamComment[]) => visibleTo(d, side, cs).filter((c) => c.readBy[side] == null);
 
-const SIDE_WORD: Record<string, string> = { claude: "Claude", gpt: "GPT", both: "both" };
+const SIDE_WORD: Record<string, string> = { claude: "Claude", gpt: "GPT", grok: "Grok", both: "both" };
 const hhmm = (ms: number) => new Date(ms).toISOString().slice(11, 16);
 
 /** [c12] Dana (Commenter, 14:05, to GPT): the line the models and the page show for a comment. */
