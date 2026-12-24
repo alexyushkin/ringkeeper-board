@@ -405,7 +405,8 @@ class BoardEnv:
             out[d.id] = {
                 "status": d.status, "mode": d.mode, "title": d.title,
                 "seeded": next((k for k, v in self.seeded.items() if v == d.id), None),
-                "seats": {app: {"handle": seat.handle, "joined": seat.joined} for app, seat in self.store.seats(d.id).items()},
+                "seats": {app: {"handle": seat.handle, "joined": seat.joined, "direct": seat.direct.mode}
+                          for app, seat in self.store.seats(d.id).items()},
                 "deliveries": [{"result_id": r["result_id"], "target": r["target"]} for r in self.store.deliveries(d.id)],
                 "final_result": result_id_for(final) if final else None,
                 "notify_target": DELIVERY_NOTIFY,

@@ -9,6 +9,7 @@ turns on writes, or changes a connection or environment.
 - set_seat_job and add_seat: only from a seat that gives out work, quoting the user (the job must be taken from the
   user's words). Logged as "Set by the Claude chat, quoting the Owner: ...", with Undo on the board page.
 - post_as_me: the user's exact words as their own comment, marked as coming through that chat.
+- Who can direct a seat (whose messages reach it): the Owner sets it on the page; a chat can only make it stricter.
 - The board page: the Owner edits each seat's job and switches; Accept anyway and Send back for a result being
   checked or flagged; a person seat posts its check.
 
@@ -22,11 +23,14 @@ import shutil
 from board import live
 from board.config import Settings
 from board.debates import DebateError
+from board.direct import MODES, Direct, can_direct, direct_words, is_stricter, parse_direct
 from board.engine import checker_states, current_result, open_steps, pending_checkers, task_count
 from board.models import DISPLAY, USER_KEY, Debate, Seat, Turn, partner_of
 from board.revision import short_rev
 from board.store import OWNER_ID, Store
-from board.team import COMMENT_LIMIT, OWNER, Access, NotFound, TeamError
+from board.team import (
+    COMMENT_LIMIT, OWNER, Access, NotFound, TeamError, add_their_note, direct_team, may_send_on, picked_names,
+)
 from board.transitions import ENDED
 from board.turnfmt import FormatError, parse_check
 
@@ -145,27 +149,111 @@ def post_as(store: Store, d: Debate, via: Seat, words: str, to: str, record: boo
                              via=f"the {via.label} chat", via_seat=via.key, answered_turn=0 if record else None).id
 
 
+# --- who can direct a seat (direct.py) --------------------------------------------------------------------------
+
+
+def _direct_words(store: Store, d: Debate, direct: Direct, c=None) -> str:
+    return direct_words(direct, store.owner_name(c=c), picked_names(direct, direct_team(store, d, c=c)))
+
+
+def _stricter_from(store: Store, s: Settings, d: Debate, seat: Seat, text: str) -> Direct | None:
+    """What a chat asked for in who_can_direct, if it only makes the seat stricter; the board page is the only place to
+    let more people in. None when it asked for nothing."""
+    if not (text or "").strip():
+        return None
+    crew = direct_team(store, d)
+    direct, problem = parse_direct(text, store.owner_name(), crew)
+    if direct is None:
+        raise DebateError(f"{problem} Nothing changed.")
+    if not is_stricter(direct, seat.direct, crew):
+        raise DebateError(f"A chat can only make this stricter, and that would let more people direct {seat.label}. "
+                          f"That is done on the board page, under Seats: {s.public_url}/d/{d.id}. Nothing changed. Give "
+                          "the user that link.")
+    return direct
+
+
+def _change_direct(store: Store, d: Debate, seat: Seat, direct: Direct, how: str, c) -> None:
+    """Saves the setting, logs it, and holds what is still waiting and no longer allowed."""
+    before, after = _direct_words(store, d, seat.direct, c), _direct_words(store, d, direct, c)
+    if seat.id is None:  # a side of a background debate, which has no seat of its own yet
+        store.set_seat(d.id, seat.key, c=c, label=seat.label)
+    store.set_seat(d.id, seat.key, c=c, direct=direct)
+    if before != after:
+        owner = store.owner_name(c=c)
+        store.add_comment(d.id, f"{owner[0].upper()}{owner[1:]} changed who can direct {seat.label}{how}: from {before} "
+                                f"to {after}.", c=c)
+    store.comments(d.id, c=c)
+
+
+def page_set_direct(a: Access, debate_id: str, key: str, mode: str, people: list[int]) -> None:
+    """The Owner chooses who can direct a seat."""
+    if a.role != OWNER:
+        raise TeamError("Only the Owner can change who can direct a seat.")
+    st = a.store
+    d = _debate(st, debate_id)
+    seat = st.bot_seats(d.id).get(key)
+    if seat is None:
+        raise NotFound("There is no such seat.")
+    if mode not in MODES:
+        raise DebateError("Pick who can direct this seat.")
+    crew = {m["user_id"] for m in direct_team(st, d)}
+    picked = [p for p in dict.fromkeys(people) if p in crew]
+    if mode == "custom" and not picked:
+        raise DebateError("Pick at least one person by name, or choose Only me.")
+    with st.tx() as c:
+        _change_direct(st, d, seat, Direct(mode, picked if mode == "custom" else []), "", c)
+
+
+def page_send_on(a: Access, debate_id: str, comment_id: int, key: str) -> None:
+    """Send it on: a held message goes to the seat at its next turn, in its own words, with both names. It is a message
+    and nothing more: never an approval. Pressing it again changes nothing."""
+    st = a.store
+    with st.tx() as c:
+        d = st.get_debate(debate_id, c=c)
+        seat = st.bot_seats(debate_id, c=c).get(key) if d else None
+        found = next((x for x in st.comments(debate_id, c=c) if x.id == comment_id), None) if d else None
+        if seat is None or found is None or found.author_id is None or not found.for_side(key):
+            raise NotFound("There is no such message.")
+        if not may_send_on(a, seat):
+            raise TeamError(f"You can't direct {seat.label}, so you can't send a message on to it." if a.role == "Approver"
+                            else "Only the Owner, or an Approver who can direct this seat, can send a message on.")
+        if not found.is_held(key):
+            return
+        if d.status in ENDED:
+            raise DebateError("This session has ended, so the message would not be read.")
+        st.send_on(debate_id, comment_id, key, a.user_id, c=c)
+
+
 # --- the chat tools ------------------------------------------------------------------------------------------
 
 
-def set_my_job(store: Store, s: Settings, caller_app: str | None, debate_id: str, handle: str, job: str) -> str:
+def set_my_job(store: Store, s: Settings, caller_app: str | None, debate_id: str, handle: str, job: str = "",
+               who_can_direct: str = "") -> str:
     d = _debate(store, debate_id)
     seat = _my_seat(store, d, caller_app, handle)
     words = (job or "").strip()[:2000]
-    if not words:
+    if not words and not (who_can_direct or "").strip():
         raise DebateError("Pass the user's words for this seat's job, exactly as they said them.")
+    direct = _stricter_from(store, s, d, seat, who_can_direct)
     owner = store.owner_name()
     with store.tx() as c:
-        store.set_seat(d.id, seat.key, c=c, job=words, job_by=f"the {seat.label} chat, in {owner}'s words",
-                       job_at=store.clock(), job_undo=None)
-        store.add_comment(d.id, f"{owner[0].upper()}{owner[1:]} set {seat.label}'s job (through its chat): \"{words}\".",
-                          c=c)
-    return (f"This seat's job is now, in the user's words: \"{words}\". Repeat it back to the user in one line. It is "
+        if words:
+            store.set_seat(d.id, seat.key, c=c, job=words, job_by=f"the {seat.label} chat, in {owner}'s words",
+                           job_at=store.clock(), job_undo=None)
+            store.add_comment(d.id, f"{owner[0].upper()}{owner[1:]} set {seat.label}'s job (through its chat): "
+                                    f"\"{words}\".", c=c)
+        if direct is not None:
+            _change_direct(store, d, seat, direct, f" (through the {seat.label} chat)", c)
+    who = (f"Who can direct this seat is now: {_direct_words(store, d, direct)}. Repeat it back to the user in one line."
+           if direct is not None else "")
+    if not words:
+        return who
+    return ((who + " " if who else "") + f"This seat's job is now, in the user's words: \"{words}\". Repeat it back to the user in one line. It is "
             "added to this seat's turn every time.")
 
 
 def set_seat_job(store: Store, s: Settings, caller_app: str | None, debate_id: str, handle: str, target: str,
-                 job: str | None, switches: dict, users_words: str) -> str:
+                 job: str | None, switches: dict, users_words: str, who_can_direct: str = "") -> str:
     d = _debate(store, debate_id)
     me = _my_seat(store, d, caller_app, handle)
     if not me.gives_work:
@@ -184,6 +272,15 @@ def set_seat_job(store: Store, s: Settings, caller_app: str | None, debate_id: s
     if new_job and not quoted(new_job, words):
         raise DebateError("The job must be the user's own words, taken from users_words. Nothing changed.")
     check_switches(s, d, seat, switches)
+    direct = _stricter_from(store, s, d, seat, who_can_direct)
+    how = f" (through the {me.label} chat)"
+    if direct is not None and new_job is None and all(v is None for v in switches.values()):
+        # Only who can direct it: the job, the switches and their Undo stay as they are.
+        with store.tx() as c:
+            post_as(store, d, me, words, seat.key, record=True, c=c)
+            _change_direct(store, d, seat, direct, how, c)
+        return (f"Who can direct {seat.label} is now: {_direct_words(store, d, direct)}. Repeat it back to the user in "
+                "one line.")
     owner = store.owner_name()
     f = {**_apply(seat, switches), "job_undo": _undo_of(seat)}
     if new_job is not None:
@@ -196,7 +293,10 @@ def set_seat_job(store: Store, s: Settings, caller_app: str | None, debate_id: s
         store.add_comment(d.id, f"Set by the {me.label} chat, quoting {owner}: {seat.label}"
                                 + (f": \"{after['job']}\"" if after["job"] else "") + (f"; {sw}" if sw else "")
                                 + ". The user can undo it on the board page.", c=c)
-    return (f"Changed {seat.label}" + (f": its job is now \"{after['job']}\"" if after["job"] else "")
+        if direct is not None:
+            _change_direct(store, d, seat, direct, how, c)
+    return ((f"Who can direct {seat.label} is now: {_direct_words(store, d, direct)}. " if direct is not None else "")
+            + f"Changed {seat.label}" + (f": its job is now \"{after['job']}\"" if after["job"] else "")
             + (f"; {sw}" if sw else "") + ". Repeat it back to the user in one line. They can undo it on the board page.")
 
 
@@ -353,6 +453,18 @@ def _must_be_current(st: Store, d: Debate, revision: str | None, c) -> None:
                           else "The result changed since you opened the page. Reload it and look again.")
 
 
+def _note_in_turn(st: Store, d: Debate, a: Access, note: str, c) -> str:
+    """The words for Accept anyway and Send back. Every seat reads that turn, so an Approver who can't direct all of
+    them decides as usual, but their words go in as their own message, held where they can't direct the seat."""
+    words = note.strip()
+    if not words or a.role == OWNER or all(can_direct(a.user_id, a.role, x.direct)
+                                           for x in st.bot_seats(d.id, c=c).values()):
+        return words
+    add_their_note(st, d.id, a.user_id, f"Note with the decision on the result: {words}", c=c)
+    st.comments(d.id, c=c)
+    return ""
+
+
 def _user_check(st: Store, d: Debate, verdict: str, notes: str, changes: list[str], c) -> Turn:
     """The user's own check, stored as a turn so the flow (and the transcript) has it, on the current version."""
     turns = st.turns(d.id, c=c)
@@ -377,7 +489,8 @@ def page_accept_anyway(store: Store, a: Access, debate_id: str, note: str = "", 
     who = st.owner_name() if a.user_id == OWNER_ID else st.display_name(a.user_id)
     with st.tx() as c:
         _must_be_current(st, d, revision, c)
-        _user_check(st, d, "pass", f"Accepted anyway by {who}." + (f" {note.strip()}" if note.strip() else ""), [], c)
+        words = _note_in_turn(st, d, a, note, c)
+        _user_check(st, d, "pass", f"Accepted anyway by {who}." + (f" {words}" if words else ""), [], c)
         st.transition(d.id, "user_accept_anyway", c=c, wait_reason="")
         st.add_comment(d.id, f"{who[0].upper()}{who[1:]} accepted the result anyway; {d.name(d.origin)} reviews it next.",
                        c=c)
@@ -391,9 +504,9 @@ def page_send_back(store: Store, a: Access, debate_id: str, note: str = "", revi
     if d is None or d.status != "flagged":
         raise DebateError("Only a flagged result can be sent back from here.")
     who = st.owner_name() if a.user_id == OWNER_ID else st.display_name(a.user_id)
-    text = note.strip() or "Fix what the checkers raised."
     with st.tx() as c:
         _must_be_current(st, d, revision, c)
+        text = _note_in_turn(st, d, a, note, c) or "Fix what the checkers raised."
         _user_check(st, d, "fix", f"Sent back by {who}.", [text], c)
         st.transition(d.id, "user_send_back", c=c, wait_reason="")
 
@@ -429,4 +542,5 @@ def page_check_as(store: Store, s: Settings, a: Access, debate_id: str, verdict:
 
 
 __all__ = ["NO_HEADLESS", "headless_reason", "headless_ok", "set_my_job", "set_seat_job", "add_seat", "post_as_me",
-           "page_set_seat", "page_undo_job", "page_accept_anyway", "page_send_back", "page_check_as"]
+           "page_set_seat", "page_undo_job", "page_accept_anyway", "page_send_back", "page_set_direct",
+           "page_send_on", "page_check_as"]

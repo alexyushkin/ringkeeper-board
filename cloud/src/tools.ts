@@ -25,7 +25,9 @@ export const INSTRUCTIONS =
   "next, while the other chat does the work; anything that spends money, contacts anyone outside or changes production systems waits " +
   "for the user's approval on the board page. Each version of a result has an id like v2-1a2b3c4d5e6f: a seat that must pass results " +
   "keeps the \"Checked\" line the board gives it, so its verdict counts only for that version, and when you report a result, say which " +
-  "version it is and who passed it.\n\n" +
+  "version it is and who passed it. Each seat takes messages only from the people the user allows: set_my_job and set_seat_job can " +
+  "make that stricter with who_can_direct, and only the board page can let more people in, so give the user that link; never say a " +
+  "held message was delivered or answered.\n\n" +
   "Chats can share context across the two apps. When the user asks to save this chat, project or discussion to the board, or to share " +
   "it with the other app, call save_context with a thorough summary written for a reader who has not seen this chat. When the user " +
   "mentions a chat, project or discussion from the other app, call list_contexts with a few of its words, then read_context, or pass " +

@@ -17,7 +17,7 @@ STYLE = """
 :root{--bg:#0b1020;--card:#141a2e;--text:#e8ecf7;--muted:#9aa4bf;--accent:#7c5cff;--cyan:#22d3ee;--line:#26304d}
 @media (prefers-color-scheme: light){:root{--bg:#f6f7fb;--card:#fff;--text:#141a2e;--muted:#5b647d;--line:#e3e6ef}}
 *{box-sizing:border-box}body{margin:0;font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif;background:var(--bg);color:var(--text)}
-header{display:flex;align-items:center;gap:.75rem;padding:1rem 1.5rem;border-bottom:1px solid var(--line)}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:.75rem;padding:1rem 1.5rem;border-bottom:1px solid var(--line)}
 header a{color:var(--text);text-decoration:none;font-weight:600}header .sp{flex:1}
 main{max-width:56rem;margin:0 auto;padding:1.5rem}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:1rem 1.25rem;margin:0 0 1rem}
@@ -334,7 +334,7 @@ def files_panel(debate_id: str, files, can_add: bool, image_mb: float = 5) -> st
     if can_add:
         add = f"""<form method="post" action="/d/{e(debate_id)}/files" enctype="multipart/form-data"><div class="drop" id="drop">
 <p class="muted" style="margin:0 0 .4rem">Drop a file here, paste an image, or pick one. Images up to {image_mb:g} MB, text
-files up to 1 MB. Every chat in the session can read it.</p>
+files up to 1 MB. Every seat you can direct can read it.</p>
 <p class="row" style="margin:0"><input type="file" name="file" required><input name="name" placeholder="Name (optional)"
 maxlength="120"><input name="note" placeholder="Note (optional)" maxlength="500"><button>Add file</button></p></div></form>"""
     shown = (f'<div class="files">{"".join(cards)}</div>' if files else
@@ -345,7 +345,8 @@ maxlength="120"><input name="note" placeholder="Note (optional)" maxlength="500"
 def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4, turns=None, requests=(),
                 grants=(), role: str = "Owner", files=(), image_mb: float = 5, error: str = "", seats=(),
                 pending_checks=(), viewer_id: int | None = None, headless_reason: str = "", revision: str = "",
-                version_lines=(), top: str = "", workers: dict | None = None) -> str:
+                version_lines=(), top: str = "", workers: dict | None = None, direct: dict | None = None,
+                crew=()) -> str:
     from board.engine import waiting_for_approval
     from board.team import CAN, COMMENT_HINT
 
@@ -403,7 +404,7 @@ conclusion.</p><form method="post" action="/d/{d.id}/extend"><div class="row">
     err = f'<p class="error">{html.escape(error)}</p>' if error else ""
     panel = files_panel(d.id, list(files), can_comment, image_mb)
     if seats:
-        panel = seats_panel(d, list(seats), owner, headless_reason, workers) + panel
+        panel = seats_panel(d, list(seats), owner, headless_reason, workers, direct, crew) + panel
     delete = (f'<form method="post" action="/d/{d.id}/delete" onsubmit="return confirm(\'Delete this session for good, '
               f'with its files? Approvals stay on record.\')"><p><button class="secondary">Delete this session</button> '
               f'<span class="muted">Deletes its turns, comments, documents and files. Approvals stay on record.</span>'
@@ -482,7 +483,54 @@ def worker_key_card(label: str, key: str, base: str) -> str:
 and nothing else: it can't lead, approve or read other sessions.</p></div>"""
 
 
-def seats_panel(d, seats, owner: bool, headless_reason: str = "", workers: dict | None = None) -> str:
+def held_count(n: int) -> str:
+    """At the top of the session: how many messages a seat didn't get. HTML that the thread's markdown passes through."""
+    if not n:
+        return ""
+    return (f'<p><strong>{n} message{"" if n == 1 else "s"} held</strong> <span class="muted">See below which seat didn\'t '
+            "get it, and why.</span></p>\n\n")
+
+
+def held_under(debate_id: str, comment_id: int, x: dict) -> str:
+    """Under a message: the seats it wasn't sent to and why, with Send it on, and the seats someone sent it on to."""
+    e = html.escape
+    out = []
+    for h in x["held"]:
+        send = (f'<form method="post" action="/d/{e(debate_id)}/comment/{comment_id}/send"><input type="hidden" '
+                f'name="seat" value="{e(h["key"])}"><button class="secondary">Send it on</button></form>'
+                if h["can_send"] else "")
+        out.append(f'<div class="row" style="margin:0 0 .5rem 40px"><span class="muted" style="flex:1 1 14rem">'
+                   f'{e(h["why"])}</span>{send}</div>')
+    out += [f'<div class="muted" style="margin:0 0 .5rem 40px">Sent on to {e(p["label"])} by {e(p["name"])}, '
+            f'{datetime.fromtimestamp(p["at"]):%b %d %H:%M}.</div>' for p in x["sent_on"]]
+    return f'<div>{"".join(out)}</div>'
+
+
+DIRECT_CHOICES = [("everyone", "Everyone in the session (me, and this client's Commenters and Approvers)"),
+                  ("approvers", "Me and Approvers"), ("owner", "Only me"), ("custom", "People I pick:")]
+
+
+def _direct_form(d, x, crew) -> str:
+    """The Owner chooses who can direct a seat."""
+    e = html.escape
+    picks = "".join(
+        f'<label style="display:block;margin-left:1.5rem"><input type="checkbox" name="person" value="{m["user_id"]}"'
+        f'{" checked" if x.direct.mode == "custom" and m["user_id"] in x.direct.people else ""}> {e(m["name"])} '
+        f'<span class="muted">({e(m["role"])})</span></label>' for m in crew) or (
+        '<div class="muted" style="margin-left:1.5rem">No Commenters or Approvers on this client\'s team yet.</div>')
+    modes = "".join(
+        f'<label style="display:block"><input type="radio" name="mode" value="{mode}"'
+        f'{" checked" if x.direct.mode == mode else ""}{" disabled" if mode == "custom" and not crew else ""}> {words}'
+        '</label>' for mode, words in DIRECT_CHOICES)
+    return (f'<form method="post" action="/d/{d.id}/seat/{e(x.key)}/direct"><fieldset style="border:1px solid var(--line);'
+            'border-radius:8px;margin:.5rem 0;min-width:0"><legend>Who can direct this seat</legend>'
+            f'{modes}{picks}<p class="muted" style="font-size:.85rem">Messages from anyone else stay on this page until '
+            'you press Send it on. You can always direct every seat. Directing never approves anything.</p>'
+            '<p><button>Save who can direct it</button></p></fieldset></form>')
+
+
+def seats_panel(d, seats, owner: bool, headless_reason: str = "", workers: dict | None = None,
+                direct: dict | None = None, crew=()) -> str:
     """Each seat with its job and switches; the Owner can change them, and undo a change another seat made."""
     from board.models import partner_of
 
@@ -501,11 +549,16 @@ def seats_panel(d, seats, owner: bool, headless_reason: str = "", workers: dict 
                 f'<div>{f"Job: &ldquo;{e(x.job)}&rdquo;" if x.job else "<span class=muted>No job set.</span>"}'
                 f'{f" <span class=muted>· set by {e(x.job_by)}{when}</span>" if x.job_by else ""}</div>'
                 + (f'<div class="muted" style="font-size:.9rem">{e(on)}</div>' if on else "")
+                + (f'<div class="muted" style="font-size:.9rem">Who can direct this seat: {e(direct[x.key])}</div>'
+                   if x.key in (direct or {}) else "")
                 + (f'<div class="muted" style="font-size:.9rem">{e(x.wait_reason)}</div>' if x.wait_reason else "")
                 + (f'<div style="font-size:.9rem">Now: {e((workers or {}).get(x.key, ""))}.</div>'
                    if x.kind == "worker" else ""))
         if not owner or ended:
             rows.append(f"<li>{view}</li>")
+            continue
+        if d.mode not in ("live", "tasks"):  # a background debate: its two sides have no jobs or switches
+            rows.append(f"<li>{view}<details><summary>Change</summary>{_direct_form(d, x, crew)}</details></li>")
             continue
         off = ' disabled title="Runs on its own needs the Docker board"'
         boxes = "".join(
@@ -518,7 +571,8 @@ def seats_panel(d, seats, owner: bool, headless_reason: str = "", workers: dict 
         why = f'<p class="muted" style="font-size:.85rem">{e(headless_reason)}</p>' if headless_reason else ""
         rows.append(f'<li>{view}<details><summary>Change</summary><form method="post" action="/d/{d.id}/seat/{e(x.key)}">'
                     f'<label>Job, in your words<textarea name="job" maxlength="2000">{e(x.job)}</textarea></label>'
-                    f'<p class="row" style="font-size:.9rem">{boxes}</p>{why}<p><button>Save</button></p></form>{undo}'
+                    f'<p class="row" style="font-size:.9rem">{boxes}</p>{why}<p><button>Save</button></p></form>'
+                    f'{"" if x.kind == "person" else _direct_form(d, x, crew)}{undo}'
                     f'{_worker_forms(d, x)}</details></li>')
     return ('<div class="card"><strong>Seats</strong><ul>' + "".join(rows) + '</ul><p class="muted" '
             'style="font-size:.85rem;margin-bottom:0">Tell a chat its job in your words ("your job here is to '

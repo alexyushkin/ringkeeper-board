@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal
 
+from board.direct import Direct
+
 Author = str  # a seat key: "claude" or "gpt" for a session's first seat of each app, "s2", "s3"... for more
 Status = Literal["open", "running", "waiting_limit", "waiting_approval", "in_review", "flagged", "paused", "finalizing",
                  "done", "stopped", "failed"]
@@ -138,6 +140,7 @@ class Seat:
     next_try_at: float = 0.0
     wait_reason: str = ""
     created_at: float = 0.0
+    direct: Direct = field(default_factory=Direct)  # whose messages reach this seat (direct.py)
 
     def __post_init__(self):
         if not self.app:
@@ -205,7 +208,12 @@ class Comment:
     answered_turn: int | None = None  # the turn that answered it under "Replies to comments" (0: needs no answer)
     shown: dict[str, float | None] = field(default_factory=dict)  # seat key -> when it was put in front of it
     via: str = ""  # posted by a chat quoting the user (post_as_me): "the Claude chat"
-    via_seat: str = ""  # that chat's seat key: it never has to answer words it posted itself
+    # That chat's seat key: it never has to answer words it posted itself. "file:<id>": the message goes with a file a
+    # teammate put in the Files panel.
+    via_seat: str = ""
+    held: dict[str, float] = field(default_factory=dict)  # seat key -> when the board held it: its sender can't direct it
+    sent_on: dict[str, dict] = field(default_factory=dict)  # seat key -> who sent it on after that: by, name, at
+    to_name: str = ""  # the name of the one seat it is addressed to
 
     @property
     def ref(self) -> str:
@@ -213,6 +221,10 @@ class Comment:
 
     def for_side(self, side: str) -> bool:
         return self.addressed_to in ("both", side)
+
+    def is_held(self, side: str) -> bool:
+        """Held for this seat: nothing the seat reads may show it, and it counts for nothing there."""
+        return side in self.held and side not in self.sent_on
 
     def needs_reply_from(self, side: str) -> bool:
         """A person's comment addressed to this side (or to both) that no turn has answered yet, unless this side

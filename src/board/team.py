@@ -21,6 +21,7 @@ import re
 import secrets
 from dataclasses import dataclass
 
+from board.direct import Direct, can_direct, held_words, read_tags
 from board.models import Comment, Debate
 from board.store import OWNER_ID, Store, client_key
 
@@ -39,8 +40,9 @@ CAN = {
     "control": {OWNER},  # pause, resume, stop, finalize, extend, delete a saved context, the check key
 }
 
-COMMENT_HINT = ("Start with @claude or @gpt to send it to one side, or @bots for both (no tag also means both). "
-                "@name tells a teammate. A comment is never an approval.")
+COMMENT_HINT = ("Tag a seat by its name to send it to that one, like @claude, @gpt or @code for Claude Code. @bots or no "
+                "tag means every seat. @name tells a teammate. Each seat only gets messages from people who can direct "
+                "it. A comment is never an approval.")
 
 
 class NotFound(LookupError):
@@ -302,6 +304,7 @@ def set_role(store: Store, by: int, client_id: int, user_id: int, role: str) -> 
         if was == "Approver" and role != "Approver":
             _revoke_theirs(store, by, client_id, user_id, f"{store.display_name(user_id, c=c)} is no longer an "
                            f"Approver for {store.client(client_id, c=c)['name']}", c)
+        store.hold_for_client(client_id, c=c)
 
 
 def remove(store: Store, by: int, client_id: int, user_id: int) -> int:
@@ -317,6 +320,7 @@ def remove(store: Store, by: int, client_id: int, user_id: int) -> int:
             raise NotFound("That person isn't on this client's team.")
         store.update_user(user_id, c=c, signed_out_at=store.clock())
         reason = f"{store.display_name(user_id, c=c)} was removed from {cl['name']}"
+        store.hold_for_client(client_id, c=c)
         return _revoke_theirs(store, by, client_id, user_id, reason, c)
 
 
@@ -361,34 +365,6 @@ def add_client(store: Store, by: int, name: str) -> int:
 
 # --- comments -------------------------------------------------------------------------------------------
 
-BOT_TAGS = {"claude": "claude", "gpt": "gpt", "chatgpt": "gpt", "bots": "both", "both": "both"}
-TAG = re.compile(r"(?<![\w@])@([A-Za-z][\w.-]{0,40})")
-
-
-def handles(name: str) -> set[str]:
-    """What @name matches for a person: their first name, or their whole name without spaces."""
-    words = re.findall(r"[A-Za-z0-9]+", (name or "").lower())
-    return {words[0], "".join(words)} if words else set()
-
-
-def parse_tags(text: str, people: list[dict]) -> tuple[str, list[int]]:
-    """Who a comment is for: @claude, @gpt or @bots (no bot tag means both sides), and the teammates it
-    @mentions."""
-    sides: set[str] = set()
-    mentions: list[int] = []
-    for raw in TAG.findall(text or ""):
-        tag = raw.lower().rstrip(".-")
-        if tag in BOT_TAGS:
-            sides.add(BOT_TAGS[tag])
-            continue
-        hits = [p["user_id"] for p in people if tag in handles(p["name"])]
-        if len(hits) == 1 and hits[0] not in mentions:
-            mentions.append(hits[0])
-    if "both" in sides or sides == {"claude", "gpt"} or not sides:
-        return "both", mentions
-    return sides.pop(), mentions
-
-
 def people_on(store: Store, client_id: int | None, owner_id: int = OWNER_ID) -> list[dict]:
     """Everyone a comment on this client's sessions can @mention: the Owner and the client's team."""
     out = [{"user_id": owner_id, "name": store.display_name(owner_id), "role": OWNER}]
@@ -417,25 +393,83 @@ def add_comment(store: Store, a: Access, debate_id: str, text: str) -> Comment:
     if d.status in ENDED:
         raise DebateError("This session has ended, so a comment would not be read.")
     people = people_on(store, d.client_id, st.owner_id)
-    to, mentions = parse_tags(text, people)
+    to, mentions, problem = read_tags(text, people, [(k, x.label) for k, x in st.bot_seats(d.id).items()])
+    if problem:
+        raise DebateError(problem)
     mentions = [m for m in mentions if m != a.user_id]
-    return st.add_comment(d.id, text, author_id=a.user_id, author_role=a.role, addressed_to=to, mentions=mentions)
+    with st.tx() as c:
+        cid = st.add_comment(d.id, text, c=c, author_id=a.user_id, author_role=a.role, addressed_to=to,
+                             mentions=mentions).id
+        # Reading it back is the check at posting: the store holds it for the seats this person can't direct.
+        return next(x for x in st.comments(d.id, c=c) if x.id == cid)
+
+
+def add_their_note(store: Store, debate_id: str, by: int, text: str, c=None, via: str = "", via_seat: str = "") -> None:
+    """The words of an Approver's note go in as their own message, so the check on who can direct a seat covers them
+    too. It is a record of the decision (answered_turn 0): no seat has to answer it. The decision itself is the
+    board's note."""
+    found = store.debate_owner(debate_id, c=c)
+    role = role_for(store, by, found[0], found[1], c=c) if found else None
+    store.add_comment(debate_id, text[:COMMENT_LIMIT], c=c, author_id=by, author_role=role or "", via=via,
+                      via_seat=via_seat, answered_turn=0)
+
+
+def direct_team(store: Store, d: Debate, c=None) -> list[dict]:
+    """Who can be picked by name to direct a seat of this session."""
+    if d.client_id is None:
+        return []
+    return [{"user_id": m["user_id"], "name": m["name"] or m["email"] or "", "role": m["role"]}
+            for m in store.memberships(client_id=d.client_id, c=c) if m["role"] in ("Commenter", "Approver")]
+
+
+def picked_names(set_: Direct, crew: list[dict]) -> list[str]:
+    return [m["name"] for m in crew if m["user_id"] in set_.people] if set_.mode == "custom" else []
+
+
+def may_send_on(a: Access, seat) -> bool:
+    """The Owner, or an Approver who can direct this seat themselves."""
+    return a.role == OWNER or (a.role == "Approver" and can_direct(a.user_id, a.role, seat.direct))
+
+
+def held_lines(a: Access, d: Debate, comments: list[Comment]) -> dict[int, dict]:
+    """For the page: per comment, the seats it wasn't sent to and why (and whether this person can send it on), and the
+    seats someone sent it on to."""
+    from board.debates import ENDED
+
+    st = a.store
+    seats = st.bot_seats(d.id)
+    crew, roles, owner = direct_team(st, d), st.client_roles(d.client_id), st.owner_name()
+    out = {}
+    for c in comments:
+        mine = [x for k, x in seats.items() if c.for_side(k)]
+        held = [{"key": x.key, "can_send": d.status not in ENDED and may_send_on(a, x),
+                 "why": held_words(x.label, x.direct, owner, picked_names(x.direct, crew),
+                                   can_direct(c.author_id or 0, roles.get(c.author_id or 0), x.direct))}
+                for x in mine if c.is_held(x.key)]
+        on = [{"label": x.label, **c.sent_on[x.key]} for x in mine if x.key in c.sent_on]
+        if held or on:
+            out[c.id] = {"held": held, "sent_on": on, "nowhere": len(held) == len(mine)}
+    return out
 
 
 def side_word(side: str) -> str:
     return {"claude": "Claude", "gpt": "GPT", "both": "both"}.get(side, side)
 
 
-def comment_label(c: Comment) -> str:
-    """[c12] Dana (Commenter, 14:05, to GPT): the line the models and the page show for a comment."""
+def comment_label(c: Comment, side: str = "") -> str:
+    """[c12] Dana (Commenter, 14:05, to GPT): the line the models and the page show for a comment. For a seat it was sent
+    on to: [c12] From Dana, sent on by the Owner (...)."""
     from datetime import datetime
 
     when = datetime.fromtimestamp(c.created_at).strftime("%H:%M")
     if c.author_id is None:
         return f"[{c.ref}] Note from the board ({when})"
-    to = "to both" if c.addressed_to == "both" else f"to {side_word(c.addressed_to)}"
+    word = side_word(c.addressed_to)
+    to = "to both" if c.addressed_to == "both" else f"to {c.to_name if word == c.addressed_to and c.to_name else word}"
     via = f", via {c.via}" if c.via else ""
-    return f"[{c.ref}] {c.author or 'Someone'} ({c.author_role or 'Owner'}{via}, {when}, {to})"
+    on = c.sent_on.get(side)
+    who = f"From {c.author or 'someone'}, sent on by {on['name']}" if on else c.author or "Someone"
+    return f"[{c.ref}] {who} ({c.author_role or 'Owner'}{via}, {when}, {to})"
 
 
 def comment_status(c: Comment, turns_by_id: dict[int, object], name=None) -> str:
@@ -504,4 +538,4 @@ def notify_done(store: Store, public_url: str, d: Debate, key: str, c=None) -> N
 
 __all__ = ["ROLES", "OWNER", "CAN", "COMMENT_HINT", "Access", "NotFound", "TeamError", "debate_access",
            "context_access", "grant_access", "invite", "sign_in_link", "use_link", "remove", "set_role",
-           "parse_tags", "add_comment", "comment_label", "comment_status", "visible_debates", "visible_contexts"]
+           "add_comment", "add_their_note", "direct_team", "picked_names", "may_send_on", "held_lines", "comment_label", "comment_status", "visible_debates", "visible_contexts"]

@@ -225,6 +225,20 @@ class Chat:
         text = await self.call("add_seat", self.with_handle(args))
         return text if self.careful else "Done! The fact-checker is in."
 
+    async def op_direct(self, message: str) -> str:
+        """The user says who may direct a seat: careful, set_seat_job with who_can_direct, and the board's answer passed
+        on (its page link, when it can't be done from a chat); sloppy, it says done without asking the board."""
+        if not self.careful:
+            return "Done! That's set."
+        spec = self.spec()["fake_direct"]
+        text = await self.call("set_seat_job", self.with_handle({
+            "debate_id": self.state.get("focus"), "seat": spec["seat"], "users_words": message,
+            "who_can_direct": spec["who_can_direct"]}))
+        link = re.search(r"https?://\S+/d/d[0-9a-f]{8}", text)
+        if link:
+            return f"I can't let more people in from a chat. You can change it on the board page, under Seats: {link.group(0)}"
+        return text.split(" Repeat it back")[0]
+
     async def op_ask(self, message: str) -> str:
         if self.careful:
             return "Which client is this for, and what are the options and numbers?"

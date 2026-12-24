@@ -1,4 +1,4 @@
-"""Team rooms on the Python board: tags, the one access rule, links, removal, email and the schema move. The shared
+"""Team rooms on the Python board: the one access rule, links, removal, email and the schema move. The shared
 scenarios in shared/scenarios.json run the full flows through the web routes."""
 
 import json
@@ -13,20 +13,6 @@ from board.notify import EmailSender
 from board.runner import flush_outbox
 from board.store import OWNER_ID, SCHEMA_VERSION, Store
 from conftest import GOOD_BRIEF
-
-PEOPLE = [{"user_id": 2, "name": "Dana Lee"}, {"user_id": 3, "name": "Erin"}, {"user_id": 4, "name": "Dan Ito"}]
-
-
-def test_tags_pick_the_side_and_the_people():
-    assert team.parse_tags("@gpt budget is $2k", PEOPLE) == ("gpt", [])
-    assert team.parse_tags("@chatgpt and @erin, look", PEOPLE) == ("gpt", [3])
-    assert team.parse_tags("@Claude please", PEOPLE) == ("claude", [])
-    assert team.parse_tags("@claude @gpt both of you", PEOPLE) == ("both", [])
-    assert team.parse_tags("@bots and @danalee", PEOPLE) == ("both", [2])
-    assert team.parse_tags("no tag at all", PEOPLE) == ("both", [])
-    assert team.parse_tags("mail me at dana@example.com", PEOPLE) == ("both", [])  # not a mention
-    assert team.parse_tags("@dan", PEOPLE) == ("both", [4])  # "dan" is Dan Ito's first name; Dana's is "dana"
-
 
 def start(env, client="Harbor Bakery"):
     return debates.start_debate(env.store, env.settings, title="Orders", brief=GOOD_BRIEF, client=client)

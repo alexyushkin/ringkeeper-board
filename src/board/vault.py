@@ -21,7 +21,7 @@ from board.config import Settings
 from board.engine import latest
 from board.models import APP_LABELS, DISPLAY, Debate, Document, SavedContext
 from board.store import Store
-from board.transcript import STATUS_WORDS, render
+from board.transcript import STATUS_WORDS, blocked, render
 
 MAX_NOTE = 100_000  # characters read from one note
 MAX_NOTES_PER_DEBATE = 5
@@ -110,7 +110,7 @@ class Vault:
         d = store.get_debate(debate_id)
         turns = store.turns(debate_id)
         body = render(d, turns, store.comments(debate_id), store.tool_calls(debate_id), store.checks(debate_id),
-                  store.sleep_notes(debate_id))
+                  store.sleep_notes(debate_id), left_out=blocked(store, debate_id))
         conclusion = latest(turns, "conclusion")
         signoff = latest(turns, "signoff")
         top = ""

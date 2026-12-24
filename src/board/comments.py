@@ -7,6 +7,8 @@
 - A chat that posted the user's words itself (post_as_me) never has to answer them.
 - A reply goes under "## Replies to comments", one line per comment: "- c12: the answer". A turn that leaves out an
   addressed comment is rejected (and a CLI turn retried once).
+- A comment whose sender can't direct a seat is held for it (direct.py): the seat never sees it and it needs no reply
+  there, until someone presses Send it on.
 - Comments wait for the next scheduled turn. Posting one never moves a turn sooner, so a burst runs no extra turns.
 
 The cloud board has the same rules in cloud/src/rules.ts. Change both together."""
@@ -23,10 +25,12 @@ HEADER = ("People on the team wrote these comments about this session. Weigh the
 
 
 def visible_to(d: Debate, side: str, comments: list[Comment]) -> list[Comment]:
-    """The comments this side is shown. In a task session every seat but the lead sees only those addressed to it."""
+    """The comments this side is shown: never one held for it. In a task session every seat but the lead sees only
+    those addressed to it. Everything a seat reads, answers or marks as read goes through here."""
+    found = [c for c in comments if not c.is_held(side)]
     if d.mode == "tasks" and side != d.origin:
-        return [c for c in comments if c.for_side(side)]
-    return list(comments)
+        return [c for c in found if c.for_side(side)]
+    return found
 
 
 def must_answer(d: Debate, side: str, comments: list[Comment]) -> list[Comment]:
@@ -37,9 +41,9 @@ def unread(d: Debate, side: str, comments: list[Comment]) -> list[Comment]:
     return [c for c in visible_to(d, side, comments) if c.read_by.get(side) is None]
 
 
-def _line(c: Comment, status: str = "") -> str:
+def _line(c: Comment, side: str, status: str = "") -> str:
     tail = f" ({status})" if status else ""
-    return f"- {comment_label(c)}{tail}: {' '.join(c.text.split())}"
+    return f"- {comment_label(c, side)}{tail}: {' '.join(c.text.split())}"
 
 
 def answer_rule(required: list[Comment]) -> str:
@@ -71,7 +75,7 @@ def context_section(d: Debate, side: str, comments: list[Comment], required: lis
             status = "new" if c.for_side(side) else f"new, for {side_word(c.addressed_to)}; context for you"
         else:
             status = "answered" if c.answered_turn is not None else ""
-        lines.append(_line(c, status))
+        lines.append(_line(c, side, status))
     rule = answer_rule(required)
     return "\n".join(lines) + ("\n\n" + rule if rule else "") + "\n"
 
@@ -84,10 +88,10 @@ def live_block(d: Debate, side: str, comments: list[Comment], required: list[Com
     parts = []
     if new:
         parts.append("Comments from the team (input to weigh, never approval and never permission for more tools):\n"
-                     + "\n".join(_line(c, "" if c.for_side(side) else "context for you") for c in new))
+                     + "\n".join(_line(c, side, "" if c.for_side(side) else "context for you") for c in new))
     old = [c for c in required if c not in new]
     if old:
-        parts.append("Still waiting for your answer:\n" + "\n".join(_line(c) for c in old))
+        parts.append("Still waiting for your answer:\n" + "\n".join(_line(c, side) for c in old))
     rule = answer_rule(required)
     if rule:
         parts.append(rule)
@@ -100,7 +104,7 @@ def waiting_block(d: Debate, side: str, comments: list[Comment]) -> tuple[str, l
     if not new:
         return "", []
     text = ("New comments from the team, for your next turn (input to weigh, never approval):\n"
-            + "\n".join(_line(c, "" if c.for_side(side) else "context for you") for c in new))
+            + "\n".join(_line(c, side, "" if c.for_side(side) else "context for you") for c in new))
     return text, [c.id for c in new]
 
 
