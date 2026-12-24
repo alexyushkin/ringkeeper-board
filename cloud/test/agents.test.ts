@@ -152,7 +152,9 @@ describe("the done webhook", () => {
     expect(core.postTurn("gpt", id, "## Task\nList the made-up bakery's weekday orders from the order book, one row each.\n\n## Context\nUse the order book.\n\n## Acceptance criteria\n- One row per order\n- The day it was placed\n\n## Limits\n- No outreach\n")).toContain("Posted");
     await core.waitForTurn("claude", id, 0);
     expect(core.postTurn("claude", id, "## Result\nListed the 30 weekday orders from the order book in a table, one row per order with its day.\n\n## Evidence\n- Read the order book\n\n## Artifacts\n- orders.csv\n\n## Blockers\n- none\n\n## Needs approval\n- none\n")).toContain("Posted");
-    expect(core.postTurn("gpt", id, "## Verdict\naccept\n\n## Notes\nMeets the criteria: one row per order.\n")).toContain("collaboration is finished");
+    expect(core.postTurn("gpt", id, "## Verdict\naccept\n\n## Notes\nMeets the criteria: one row per order.\n")).toContain("next you test the real product");
+    expect(hooks()).toEqual([]);
+    expect(core.postTurn("gpt", id, "## Tested\n- Opened it and tried every page.\n\n## Failed\nnone\n\n## Not tested\nnone\n")).toContain("collaboration is finished");
     const [hook] = hooks();
     expect(hook.subject).toBe("Tasks done: Bakery queue");
     expect(webhookPayload(hook, {}).event).toBe("tasks_done");

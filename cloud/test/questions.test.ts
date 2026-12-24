@@ -21,6 +21,8 @@ const Q = (what = "Should the export have prices with cents?") => `## Question\n
 const ANSWER = (task: number, n: number, words = "Yes, dollars and cents.", source = "The brief, under decisions so far: prices are in dollars.") => `## Answers\ntask ${task}, question ${n}\n\n## Answer\n${words}\n\n## Source\n${source}\n`;
 const PASS = (task: number, n: number) => `## Answers\ntask ${task}, question ${n}\n\n## Pass to the user\nThe brief doesn't say. I would suggest cents.\n`;
 
+const WORKS = "## Tested\n- Opened it and tried every page.\n\n## Failed\nnone\n\n## Not tested\nnone\n";
+
 let t = 1_000_000;
 let core: BoardCore;
 let sql: Sql;
@@ -416,6 +418,7 @@ describe("any order of moves", () => {
       for (const k of keys) { const w = await next(k); if (w.state === "work") await core.workerPost(k, "pc-1", w.step!, R()); }
       const rev = /## Reviewed\n(v\d+-[0-9a-f]{12})/.exec(await leads(s));
       if (rev) lead(s, V(rev[1]));
+      else if (view(s.id).tasks!.every((x) => x.status === "done")) lead(s, WORKS);
     }
     const end = view(s.id);
     expect(end.debate).toMatchObject({ status: "done", outcome: "accepted" });

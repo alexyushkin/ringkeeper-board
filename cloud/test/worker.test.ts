@@ -144,7 +144,9 @@ describe("posting an answer", () => {
     expect(again).toEqual({ status: "already", message: first.message });
     expect(view(id).turns.filter((x) => x.kind === "result").length).toBe(1);
     expect(await core.waitForTurn("claude", id, 0, lead)).toContain("Six items with prices");
-    expect(core.postTurn("claude", id, ACCEPT, lead)).toContain("finished");
+    expect(core.postTurn("claude", id, ACCEPT, lead)).toContain("next you test the real product");
+    expect((await core.workerNext(key, "pc-1"))!.state).toBe("wait");
+    core.postTurn("claude", id, "## Tested\n- Opened it and tried every page.\n\n## Failed\nnone\n", lead);
     expect((await core.workerNext(key, "pc-1"))!.state).toBe("over");
   });
 

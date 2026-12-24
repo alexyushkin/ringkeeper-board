@@ -125,6 +125,9 @@ const result = (approval = "none") => `## Result\nBuilt the queue: 34 firms, 12 
 const review = (verdict = "accept", notes = "Meets the criteria: one row per firm, reasons given.", next = "") => `## Verdict\n${verdict}\n\n## Notes\n${notes}\n\n${next}`;
 const NEXT = "## Task\nDraft first-touch emails for the 12 CLEAR firms, staged for review only.\n\n## Acceptance criteria\n- One draft per firm\n";
 
+/** Every task is finished: the lead tests the real product and nothing failed. */
+const WORKS = "## Tested\n- Opened it and tried every page.\n\n## Failed\nnone\n\n## Not tested\nnone\n";
+
 function startTasks(max?: number): string {
   const id = idOf(core.openDebate("gpt", { title: "Garage queue", brief: BRIEF, mode: "tasks", maxRounds: max, otherChat: "Business project" }));
   core.join("claude", id, "", "");
@@ -146,7 +149,8 @@ describe("task sessions", () => {
     core.postTurn("gpt", id, review("accept", "Meets the criteria: one row per firm, reasons given.", NEXT));
     expect(await wait("claude", id)).toContain("first-touch emails");
     core.postTurn("claude", id, result());
-    const done = core.postTurn("gpt", id, review());
+    expect(core.postTurn("gpt", id, review())).toContain("next you test the real product");
+    const done = core.postTurn("gpt", id, WORKS);
     expect(done).toContain("collaboration is finished");
     expect(done).toContain("2 task(s) assigned, 2 accepted");
     expect(sent().at(-1)).toBe("Tasks done: Garage queue");
@@ -216,18 +220,19 @@ describe("task sessions", () => {
     expect(core.postTurn("gpt", id, review("stop", "Good enough for now."))).toContain("collaboration is finished");
   });
 
-  it("the task limit ends the session; formats are checked; 'none (…)' asks for nothing", () => {
+  it("a round holds only so many tasks; formats are checked; 'none (…)' asks for nothing", () => {
     let id = startTasks(1);
     core.postTurn("gpt", id, TASK);
     core.postTurn("claude", id, result());
-    expect(core.postTurn("gpt", id, review("accept", "Meets the criteria.", NEXT))).toContain("collaboration is finished");
+    expect(core.postTurn("gpt", id, review("accept", "Meets the criteria.", NEXT))).toContain("this round already has all the tasks it can have");
 
     id = startTasks();
     expect(core.postTurn("gpt", id, "## Task\nDo stuff\n")).toMatch(/^Not posted/);
     core.postTurn("gpt", id, TASK);
     expect(core.postTurn("claude", id, "## Result\nDid the whole thing as asked.\n")).toContain("'Needs approval' section is missing");
     core.postTurn("claude", id, result("none (drafts only; sending is left for later, as you asked)"));
-    expect(core.postTurn("gpt", id, review())).toContain("collaboration is finished");
+    core.postTurn("gpt", id, review());
+    expect(core.postTurn("gpt", id, WORKS)).toContain("collaboration is finished");
   });
 });
 

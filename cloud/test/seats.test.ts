@@ -60,12 +60,13 @@ describe("seats with their own ids", () => {
     expect(core.postTurn("claude", id, RESULT, lead)).toContain("It isn't this chat's turn");
     expect(core.postTurn("claude", id, RESULT, worker)).not.toContain("Not posted");
     expect(await core.waitForTurn("claude", id, 0, lead)).toContain("The Claude Code chat's result for task 1");
-    expect(core.postTurn("claude", id, ACCEPT, lead)).toContain("accepted");
+    expect(core.postTurn("claude", id, ACCEPT, lead)).toContain("next you test the real product");
+    expect(core.postTurn("claude", id, "## Tested\n- Opened it and tried every page.\n\n## Failed\nnone\n\n## Not tested\nnone\n", lead)).toContain("accepted");
     expect(core.debateView(id)!.debate.status).toBe("done");
     // Each turn points at its seat's id.
     const rows = sql("SELECT author, seat_id FROM turns WHERE debate_id = ? ORDER BY id", id);
     const ids = Object.fromEntries(core.debateView(id)!.seats.map((s) => [s.key, s.id]));
-    expect(rows.map((r) => [r.author, r.seat_id])).toEqual([["claude", ids.claude], ["s2", ids.s2], ["claude", ids.claude]]);
+    expect(rows.map((r) => [r.author, r.seat_id])).toEqual([["claude", ids.claude], ["s2", ids.s2], ["claude", ids.claude], ["claude", ids.claude]]);
   });
 
   it("a chat without a handle still finds its seat by app, and the seat says which one it took", () => {

@@ -152,6 +152,7 @@ function heading(t: { kind: string; round: number; author: string; role: string;
     case "question": return `${who}'s question in task ${t.round}`;
     case "answer": return t.author === "user" ? `${(t.sections.By || "you").replace(/^\w/, (c) => c.toUpperCase())} answered the question in task ${t.round}` : `${who}'s answer in task ${t.round}`;
     case "passed": return `${who} passed the question in task ${t.round} to you`;
+    case "test": return `${who} tested round ${t.round}`;
     default: return `${who}'s review of task ${t.round}: ${t.sections.Verdict ?? ""}`;
   }
 }
@@ -229,8 +230,32 @@ function pieces(v: DebateView): Piece[] {
 function tasksCard(v: DebateView, name: (k: string) => string): string {
   if ((v.tasks?.length ?? 0) < 2) return "";
   const what = (t: TaskView) => { const s = t.text.replace(/^#.*$/m, "").split(/^#/m)[0].replace(/\s+/g, " ").trim(); return s.length > 100 ? `${s.slice(0, 100)}…` : s; };
-  const rows = v.tasks!.map((t) => `<li><details><summary><strong>Task ${t.n}</strong>: ${escape(what(t))}<br><span class="muted">${escape(name(t.seat))}${t.revision ? ` · ${escape(shortRev(t.revision))}` : ""} · ${escape(t.words.startsWith(`${name(t.seat)}: `) ? t.words.slice(name(t.seat).length + 2) : t.words)}</span></summary><div class="turn">${body(t.text)}</div></details></li>`).join("");
+  const later = v.tasks!.some((t) => t.round > 1);
+  const rows = v.tasks!.map((t, i) => `${later && t.round !== v.tasks![i - 1]?.round ? `<li><strong>Round ${t.round}</strong></li>` : ""}<li><details><summary><strong>Task ${t.n}</strong>: ${escape(what(t))}<br><span class="muted">${escape(name(t.seat))}${t.revision ? ` · ${escape(shortRev(t.revision))}` : ""} · ${escape(t.words.startsWith(`${name(t.seat)}: `) ? t.words.slice(name(t.seat).length + 2) : t.words)}</span></summary><div class="turn">${body(t.text)}</div></details></li>`).join("");
   return `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Tasks</h2><ul class="list" style="overflow-wrap:anywhere">${rows}</ul></div>`;
+}
+
+/** After the last round something still failed: the Owner decides. */
+function roundCard(v: DebateView): string {
+  const r = v.rounds;
+  if (!r?.asks || !r.test) return "";
+  const list = (xs: string[]) => `<ul style="overflow-wrap:anywhere">${xs.map((x) => `<li>${escape(x)}</li>`).join("")}</ul>`;
+  const id = escape(v.debate.id);
+  const n = r.test.failed.length;
+  return `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">Round ${r.now} is done, and ${n === 1 ? "1 thing" : `${n} things`} still failed</h2>
+${list(r.test.failed)}${r.test.notTested.length ? `<p class="muted" style="margin-bottom:.25rem">Not tested:</p>${list(r.test.notTested)}` : ""}
+${v.role === "Owner" ? `<div class="row">${r.canAdd ? `<form method="post" action="/d/${id}/round" style="margin:0"><input type="hidden" name="round" value="${r.now}"><input type="hidden" name="choice" value="more"><button>One more round</button></form>` : ""}<form method="post" action="/d/${id}/round" style="margin:0" data-confirm="${escape(`Finish now, although ${n === 1 ? "1 thing still fails" : `${n} things still fail`}? A finished session can't be opened again.`)}"><input type="hidden" name="round" value="${r.now}"><input type="hidden" name="choice" value="finish"><button class="secondary">Finish</button></form></div>
+<p class="muted" style="font-size:.85rem">${r.canAdd ? "In one more round the lead gives out tasks for what failed, and tests again." : "This session has had all the rounds or tasks it can. Finish it, and open a new one for the rest."}</p>` : `<p class="muted">The Owner decides: one more round, or finish.</p>`}</div>`;
+}
+
+/** Which round it is, what the last test found, and the number of rounds, which only the Owner changes. */
+function roundsPanel(v: DebateView): string {
+  const r = v.rounds;
+  if (!r || ENDED.includes(v.debate.status)) return "";
+  const last = r.test ? `The test of round ${r.test.round}: ${r.test.failed.length ? `${r.test.failed.length} failed` : "nothing failed"}.` : "Once every task of a round is finished, the lead tests the real product. What fails becomes the next round.";
+  const options = Array.from({ length: r.max - r.now + 1 }, (_, i) => r.now + i).map((n) => `<option value="${n}"${n === r.most ? " selected" : ""}>${n}</option>`).join("");
+  return `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Round ${r.now} of at most ${r.most}</h2><p class="muted">${last}</p>
+${v.role === "Owner" ? `<form method="post" action="/d/${escape(v.debate.id)}/rounds" class="row"><label>Most rounds <select name="rounds">${options}</select></label><button class="secondary">Save</button></form><p class="muted" style="font-size:.85rem;margin-bottom:0">The session ends sooner when nothing fails. Only you can change this number.</p>` : ""}</div>`;
 }
 
 /** A question a task waits for. The user can answer it at any time: it needs them only once the lead passed it on. */
@@ -322,9 +347,9 @@ ${canApprove ? `<form method="post" action="/d/${escape(d.id)}/approve">${n ? `<
   const actions = (v.actions ?? []).filter((g) => g.state === "pending").map((g) => [g, cards.find((p) => p.approval && `turn:${p.approval.turnId}` === g.source)] as const).map(([g, p]) => actionCard(g, back, v.role === "Owner", p?.approval?.result ?? "", p?.title)).join("");
   const done = (v.actions ?? []).filter((g) => g.state !== "pending");
   const history = inProject && done.length ? `<div class="card"><h2 style="font-size:1.05rem;margin-top:0">Actions you decided on</h2><ul class="list">${done.map((g) => actionRow(g, back, "", v.role === "Owner")).join("")}</ul></div>` : "";
-  return `${requests}${questions}${review}${actions}${approval}${grants}${history}<div class="card"><p style="margin-top:0"><span class="pill">${escape(word)}</span> ${escape(reason)}</p>
+  return `${roundCard(v)}${requests}${questions}${review}${actions}${approval}${grants}${history}<div class="card"><p style="margin-top:0"><span class="pill">${escape(word)}</span> ${escape(reason)}</p>
 ${v.outcome && d.status === "done" ? `<p><strong>${escape(v.outcome)}</strong></p>` : ""}
-<ul>${seats}</ul><p class="muted">${d.mode === "tasks" ? `Task session, up to ${d.settings.maxRounds} task(s)` : `Up to ${d.settings.maxRounds} round(s)`}. Started ${time(d.createdAt)} from ${escape(name(d.origin))}.</p>
+<ul>${seats}</ul><p class="muted">${d.mode === "tasks" ? `Task session, up to ${d.settings.maxRounds} task(s)${v.rounds ? ` a round. Round ${v.rounds.now} of at most ${v.rounds.most}` : ""}` : `Up to ${d.settings.maxRounds} round(s)`}. Started ${time(d.createdAt)} from ${escape(name(d.origin))}.</p>
 ${v.heldCount ? `<p><strong>${v.heldCount} message${v.heldCount === 1 ? "" : "s"} held</strong> <span class="muted">See below which seat didn't get it, and why.</span></p>` : ""}
 ${ended ? "" : `<p class="muted">If a chat stopped (its reply ended or you closed it), open it and say "continue the board debate ${escape(d.id)}".</p>`}</div>
 ${tasksCard(v, name)}
@@ -562,6 +587,7 @@ ${CAN.control.includes(v.role) ? buttons(d) : ""}</div>`;
 ${error ? `<p class="error">${escape(error)}</p>` : ""}${top}
 <div id="live" data-src="/d/${escape(d.id)}/live">${thread(v)}</div>
 ${controls}
+${roundsPanel(v)}
 ${projectForm(v)}
 ${seatsPanel(v)}
 ${filesPanel(d.id, v.files ?? [], CAN.comment.includes(v.role))}

@@ -69,7 +69,8 @@ describe("the review flow", () => {
     expect(core.postTurn("claude", id, PASS, rev)).toContain("Every checker passed it");
     const leadTurn = await core.waitForTurn("claude", id, 0, lead);
     expect(leadTurn).toContain("checked and passed by Fact-checker and Reviewer");
-    expect(core.postTurn("claude", id, ACCEPT, lead)).toContain("finished");
+    expect(core.postTurn("claude", id, ACCEPT, lead)).toContain("next you test the real product");
+    expect(core.postTurn("claude", id, "## Tested\n- Opened it and tried every page.\n\n## Failed\nnone\n\n## Not tested\nnone\n", lead)).toContain("The collaboration is finished");
     expect(status(id)).toBe("done");
   });
 

@@ -110,6 +110,8 @@ export type PlanFor = {
   all: Task[];
   /** The seats that can be given work, and the one that gets a task that names none. */
   seats: { key: SeatKey; label: string }[]; usual: SeatKey;
+  /** Whether the limit is that of a round, not of the session. */
+  perRound?: boolean;
   /** The most tasks this session may have. */
   most: number;
 };
@@ -127,7 +129,7 @@ function numbersIn(text: string): number[] | null {
 export const isPlan = (text: string) => text.split(/\r?\n/).some((l) => PLAN_HEAD.test(l)) && !("Verdict" in splitSections(text, ["Verdict"]));
 
 /** The lead's post up to its first new task, and the rest. */
-function cut(text: string): [string, string] {
+export function cut(text: string): [string, string] {
   const lines = text.split(/\r?\n/);
   const at = lines.findIndex((l) => PLAN_HEAD.test(l));
   return at < 0 ? [text, ""] : [lines.slice(0, at).join("\n"), lines.slice(at).join("\n")];
@@ -180,7 +182,8 @@ export function parsePlan(text: string, f: PlanFor): Plan {
     plan.tasks.push({ n, seat: seat ?? f.usual, waits: waits ?? [], text: own });
   }
   if (f.all.length + plan.tasks.length > f.most) {
-    problems.push(f.most > f.all.length ? `this session can have ${f.most} tasks, so only ${f.most - f.all.length} more can be given out` : `this session already has the ${f.most} tasks it can have, so no more can be given out`);
+    const what = f.perRound ? "round" : "session";
+    problems.push(f.most > f.all.length ? `this ${what} can have only ${f.most - f.all.length} more task(s)` : `this ${what} already has all the tasks it can have, so no more can be given out`);
   }
   for (const n of plan.drop) {
     const t = known.get(n);

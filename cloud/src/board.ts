@@ -269,6 +269,8 @@ export class Board extends DurableObject<Env> {
   runnerStart(key: string, id: number, command: string, commit: string, revision: string, base: string) { return this.run(base, () => this.core.runnerStart(key, id, command, commit, revision)); }
   runnerDone(key: string, id: number, outcome: string, code: number | null, reason: string, base: string) { return this.run(base, () => this.core.runnerDone(key, id, outcome, code, reason)); }
   acceptAnywayAs(userId: number, id: string, note: string, base: string, revision = "") { return this.run(base, () => asResult(() => this.core.pageAcceptAnyway(userId, id, note, revision))); }
+  setRoundsAs(userId: number, id: string, rounds: number, base: string) { return this.run(base, () => asResult(() => this.core.pageSetRounds(userId, id, rounds))); }
+  decideRoundAs(userId: number, id: string, more: boolean, round: number, base: string) { return this.run(base, () => asResult(() => this.core.pageDecideRound(userId, id, more, round))); }
   answerAs(userId: number, id: string, task: number, n: number, text: string, base: string) { return this.run(base, () => asResult(() => this.core.pageAnswer(userId, id, task, n, text))); }
   sendBackAs(userId: number, id: string, note: string, base: string, revision = "") { return this.run(base, () => asResult(() => this.core.pageSendBack(userId, id, note, revision))); }
   checkAs(userId: number, id: string, verdict: string, notes: string, changes: string, base: string, revision = "") { return this.run(base, () => asResult(() => this.core.pageCheckAs(userId, id, verdict, notes, changes, revision))); }

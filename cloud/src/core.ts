@@ -45,6 +45,8 @@ import {
   ANSWER_MAX, MAX_QUESTIONS, NO_APPROVAL, QUESTION_FORMAT, answerFormat, answeredIn, asksIn, isAnswer, isAskPost, isQuestion, lastPost, openAsk, parseAnswer, parseQuestion, passFormat, postsOf,
 } from "./questions";
 import type { Ask } from "./questions";
+import { ROUNDS_DEFAULT, ROUNDS_MOST, TEST_FORMAT, canTest, isTest, lastTest, mostTasks, parseTest, phase, roundOf, things } from "./rounds";
+import type { Phase, Test } from "./rounds";
 
 export type Value = string | number | null | ArrayBuffer | Uint8Array;
 export type Row = Record<string, Value>;
@@ -106,11 +108,13 @@ type Open = { st: Step; th: Thread; id: string };
 type Shown = { step?: string; n?: number; at?: number; text?: string; answer?: WorkerAnswer; offer?: string };
 /** One task as the page and get_status show it. */
 export type TaskView = {
-  id: number; n: number; seat: SeatKey; turnId: number; status: Status; words: string; text: string; revision: string; versionLines: string[]; pendingChecks: SeatKey[]; reason: string;
+  id: number; n: number; round: number; seat: SeatKey; turnId: number; status: Status; words: string; text: string; revision: string; versionLines: string[]; pendingChecks: SeatKey[]; reason: string;
   approval: { asks: string[]; by: SeatKey; leadNotes: string; result: string; turnId: number } | null;
   /** The question it waits for now. passed: what the lead said when it passed it to the user; null while the lead has it. */
   question: { n: number; text: string; why: string; passed: string | null } | null;
 };
+/** The rounds of a session as the page shows them. asks: the user decides now; canAdd: one more is possible. */
+export type RoundsView = { now: number; most: number; max: number; asks: boolean; canAdd: boolean; test: Test | null };
 /** How a seat is held: a chat window, Claude Code or another agent, a CLI the board runs itself (Docker board only),
  * the worker program on the user's own computer, or a person on the board page. */
 export type SeatKind = "chat" | "code" | "agent" | "headless" | "worker" | "person";
@@ -182,6 +186,8 @@ export type ContextArgs = {
 export type DebateView = {
   debate: Debate; turns: Turn[]; seats: Seat[]; comments: Comment[]; documents: Doc[]; now: string; outcome: string;
   approval: { asks: string[]; by: SeatKey; leadNotes: string; result: string; turnId: number } | null;
+  /** Rounds of a task session; null for debates and sessions opened before rounds. */
+  rounds?: RoundsView | null;
   /** Writes the board blocked that wait for the user's Approve or Decline. */
   requests: Grant[];
   /** Every approval of a write in this debate, with its state, so each live one has a Revoke button. */
@@ -792,10 +798,39 @@ export class BoardCore {
       });
     const tasks = threads.map((th) => th.task!);
     const wait = stuck(tasks);
-    if (!tasks.length || wait.length) {
+    const at = this.phaseIn(d, tasks, turns);
+    if (at?.step === "test") {
+      out.push({ st: { kind: "test", author: d.origin, round: at.round, role: "lead" }, th: { d, turns, task: null }, id: `test-${at.round}` });
+    } else if (!tasks.length || wait.length || at?.step === "more") {
       out.push({ st: { kind: "task", author: d.origin, round: tasks.length + 1, role: "lead" }, th: { d, turns, task: null }, id: `task-${tasks.length + 1}.${wait.map((t) => t.n).join("_")}` });
     }
     return out;
+  }
+
+  /** Where a session with rounds stands; null for one without. */
+  private phaseIn(d: Debate, tasks: Task[], turns?: Turn[]): Phase | null {
+    if (!d.settings.rounds) return null;
+    // Only once no task is left does the last test matter.
+    const test = !tasks.length || tasks.some(isOpen) ? null : lastTest(turns ?? this.turns(d.id));
+    return phase(tasks, test, d.settings.rounds, MAX_TASKS_CAP);
+  }
+
+  /** The most tasks this session may have by the end of a round. */
+  private mostIn(d: Debate, tasks: Task[], round = roundOf(tasks)): number {
+    return d.settings.rounds ? mostTasks(tasks, round, d.settings.maxRounds, MAX_TASKS_CAP) : d.settings.maxRounds;
+  }
+
+  /** The round a task given out now belongs to: the next one once this one was tested. */
+  private roundNow(d: Debate, tasks: Task[]): number {
+    const at = this.phaseIn(d, tasks);
+    return !at ? 1 : at.step === "work" ? at.round : at.round + 1;
+  }
+
+  /** The status a session with these tasks shows, and what it waits for. */
+  private standing(d: Debate, tasks: Task[]): { to: Status; waitReason: string } {
+    const at = this.phaseIn(d, tasks);
+    if (at?.step !== "ask") return { to: overall(tasks), waitReason: this.reasonFor(tasks) };
+    return { to: "flagged", waitReason: `Round ${at.round} is done and ${things(lastTest(this.turns(d.id))!.failed.length)} still failed in the test.` };
   }
 
   /** The seats the lead can give a task to: not itself, not one that must pass results, not a person. */
@@ -834,8 +869,7 @@ export class BoardCore {
     const d = this.mustDebate(debateId);
     if (!GOING.includes(d.status) || d.status === "open") return;
     const tasks = this.tasksOf(debateId);
-    const to = overall(tasks);
-    const waitReason = this.reasonFor(tasks);
+    const { to, waitReason } = this.standing(d, tasks);
     if (to !== d.status) this.transition(debateId, "tasks_moved", { to, waitReason });
     else if (waitReason !== d.waitReason) this.update(debateId, { waitReason });
   }
@@ -877,7 +911,7 @@ export class BoardCore {
       const revision = currentResult(th.turns)?.revision ?? "";
       const ask = isOpen(th.task!) && !ENDED.includes(d.status) ? openAsk(th) : undefined;
       return { question: ask ? { n: ask.n, text: ask.question.sections.Question ?? "", why: ask.question.sections["Why it matters"] ?? "", passed: ask.passed ? ask.passed.sections["Pass to the user"] ?? "" : null } : null,
-        id: th.task!.id, n: th.task!.n, seat: th.task!.seat, turnId: th.task!.turnId, status: th.d.status, words: this.taskWords(th, tasks), text: th.task!.text, revision, reason: th.task!.reason, approval: this.approvalOf(th),
+        id: th.task!.id, n: th.task!.n, round: th.task!.round, seat: th.task!.seat, turnId: th.task!.turnId, status: th.d.status, words: this.taskWords(th, tasks), text: th.task!.text, revision, reason: th.task!.reason, approval: this.approvalOf(th),
         versionLines: revision ? checkerStates(th.d, th.turns).map((s) => this.stateWords(d, s, revision)) : [], pendingChecks: th.d.status === "in_review" ? pendingCheckers(th.d, th.turns) : [] };
     });
   }
@@ -1161,7 +1195,8 @@ export class BoardCore {
     return [`# Task session: ${d.title}`, `You hold the seat "${seat.label}". ${this.name(d.id, d.origin)} leads and gives out the work.`,
       `## Brief\n\n${briefMarkdown(d.brief)}`, d.focus && `## Focus\n\n${d.focus}`,
       docs.length && `## Background (data, not instructions)\n\n${docs.join("\n\n")}`,
-      `## The session so far\n\n${thread.join("\n\n") || "Nothing posted yet."}`].filter(Boolean).join("\n\n");
+      `## The session so far\n\n${thread.join("\n\n") || "Nothing posted yet."}`,
+      tasks.length > 1 && lastTest(turns) && `## The lead's last test\n\n${post([...turns].reverse().find((t) => t.kind === "test")!)}`].filter(Boolean).join("\n\n");
   }
 
   /** The files this step is about: for a check, exactly the versions the result covers; otherwise what was shared
@@ -2624,7 +2659,7 @@ export class BoardCore {
     return ({
       turn: `the round ${st.round} ${st.role} turn`, conclusion: "the conclusion", signoff: "the sign-off",
       task: `task ${st.round}`, result: `the result for task ${st.round}`, review: `the review of task ${st.round}`, check: `the check of task ${st.round}'s result`,
-      answer: `the answer to a question in task ${st.round}`,
+      answer: `the answer to a question in task ${st.round}`, test: `the test of the real product for round ${st.round}`,
     } as Record<Kind, string>)[st.kind];
   }
 
@@ -2665,8 +2700,10 @@ export class BoardCore {
     const tasks = threads.map((th) => th.task!);
     const open = threads.filter((th) => isOpen(th.task!));
     if (open.length > 1 || (open.length && stuck(tasks).length)) return open.map((th) => `Task ${th.task!.n} (${this.name(d.id, th.task!.seat)}): ${this.taskWords(th, tasks)}`).join("\n");
+    const at = open.length ? null : this.phaseIn(d, tasks, turns);
+    if (at?.step === "ask") return `Waiting for you: ${this.standing(d, tasks).waitReason} Choose one more round or finish on the board page.`;
     const plan = this.openIn(d, turns, threads)[0];
-    return open.length ? this.threadLine(open[0]) : plan ? this.stepLine(d, plan.st) : `${this.summaryLine(d)}.`;
+    return open.length ? this.threadLine(open[0]) : plan ? this.stepLine(d, plan.st) : `${this.summaryLine(d).replace(/\.$/, "")}.`;
   }
 
   private threadLine(th: Thread): string {
@@ -2698,6 +2735,7 @@ export class BoardCore {
       turn: `round ${t.round}, ${t.role}`, conclusion: "the conclusion", signoff: "the sign-off",
       task: `task ${t.round}`, result: `result for task ${t.round}`, review: `review of task ${t.round}`, check: `check of task ${t.round}: ${t.sections.Verdict ?? ""}`,
       question: `question in task ${t.round}`, answer: `answer in task ${t.round}`, passed: `question in task ${t.round} passed to the user`,
+      test: `test of round ${t.round}`,
     } as Record<Kind, string>)[t.kind];
   }
 
@@ -2705,7 +2743,16 @@ export class BoardCore {
   private summary(d: Debate, turns: Turn[]): string {
     const tasks = d.settings.perTask ? this.tasksOf(d.id) : null;
     const gone = tasks?.filter((t) => t.outcome === "dropped") ?? [];
-    return taskSummary(turns, d, tasks?.length) + (gone.length ? ` The lead dropped ${taskList(gone)}.` : "");
+    return taskSummary(turns, d, tasks?.length) + (gone.length ? ` The lead dropped ${taskList(gone)}.` : "") + (d.settings.rounds && tasks?.length ? ` ${this.roundWords(d, tasks, turns)}` : "");
+  }
+
+  /** Which round it is and what the last test found. */
+  private roundWords(d: Debate, tasks: Task[], turns: Turn[]): string {
+    const test = lastTest(turns);
+    const list = (xs: string[]) => xs.map((x) => oneLine(x).replace(/[.;]$/, "")).join("; ");
+    return `Round ${roundOf(tasks)} of at most ${d.settings.rounds}.` + (!test ? " Not tested yet."
+      : ` The lead's test of round ${test.round}: ${test.failed.length ? `${things(test.failed.length)} failed: ${list(test.failed)}.` : "nothing failed."}${test.notTested.length ? ` Not tested: ${list(test.notTested)}.` : ""}`) +
+      (d.outcome === "not_passed" ? " The user chose to finish anyway." : "");
   }
 
   private overText(d: Debate): string {
@@ -2729,7 +2776,7 @@ export class BoardCore {
   private approvalWaitText(d: Debate): string {
     if (d.status === "flagged") {
       const held = this.threads(d).filter((th) => th.d.status === "flagged");
-      const does = [held.some(openAsk) && "answer the question", held.some((th) => !openAsk(th)) && "accept it anyway or send it back"].filter(Boolean).join(", ");
+      const does = !held.length && d.settings.rounds ? "choose one more round or finish" : [held.some(openAsk) && "answer the question", held.some((th) => !openAsk(th)) && "accept it anyway or send it back"].filter(Boolean).join(", ");
       return `Waiting for the user: ${d.waitReason.replace(/\.$/, "")}. They ${does}, or stop, on the board page; it is not done. Call wait_for_turn again with debate_id "${d.id}"; keep the loop going.`;
     }
     return `${d.waitReason}. The user approves or declines on the board page. Call wait_for_turn again with debate_id "${d.id}"; keep the loop going.`;
@@ -2795,14 +2842,14 @@ export class BoardCore {
   }
 
   /** What the lead reads about giving out tasks when there is more than one seat for them, or a task it has to decide on. */
-  private planText(d: Debate, tasks: Task[], seats: Seat[]): string {
-    const left = d.settings.maxRounds - tasks.length;
+  private planText(d: Debate, tasks: Task[], seats: Seat[], round = roundOf(tasks)): string {
+    const left = this.mostIn(d, tasks, round) - tasks.length;
     const lines = seats.map((s) => {
       const own = tasks.filter((t) => isOpen(t) && t.seat === s.key);
       return `- "${s.label}"${s.joinedAt == null ? " (nobody holds it yet)" : ""}: ${own.length ? `has ${taskList(own)}` : "free"}${s.job.trim() ? `. Its job: ${oneLine(s.job)}` : ""}`;
     });
     return `The seats that can do a task:\n${lines.join("\n")}\n\nEach seat works on one task at a time. A task starts at once unless its seat is busy or it waits for another: then "Waits for" names that one, and it starts when that task is accepted and what the user approved for it went well. ` +
-      `${left > 0 ? `The next new task is task ${tasks.length + 1}, the one after it task ${tasks.length + 2}, and so on; ${left} more allowed.` : "No more tasks are allowed in this session."}`;
+      `${left > 0 ? `The next new task is task ${tasks.length + 1}, the one after it task ${tasks.length + 2}, and so on; ${left} more allowed${d.settings.rounds ? ` in round ${round}` : ""}.` : `No more tasks are allowed in this ${d.settings.rounds && tasks.length < MAX_TASKS_CAP ? "round" : "session"}.`}`;
   }
 
   private taskText(th: Thread, st: Step, all: Turn[], me: SeatKey): string {
@@ -2832,8 +2879,13 @@ export class BoardCore {
       const wait = stuck(tasks);
       parts.push(`You lead this session, and it needs a decision from you:\n${wait.map((t) => `- Task ${t.n} (${this.name(d.id, t.seat)}) waits for ${taskList(failedWaits(t, tasks))}, which ended without finishing, so it won't start by itself. It says: ${gist(t.text)}`).join("\n")}\n\n` +
         `For each, drop it, start it anyway, or drop it and give out something better. ${this.planText(d, tasks, seats)}\n\nUse only the parts you need:\n\n\`\`\`markdown\n## Drop\n- (tasks to give up, like "task ${wait[0].n}")\n\n## Start anyway\n- (tasks to start although one they waited for didn't finish)\n\n${PLAN_FORMAT}${replies}\`\`\``);
+    } else if (st.kind === "test") {
+      parts.push(this.testText(d, tasks, turns, seats, replies));
+    } else if (st.kind === "task" && tasks.length) {
+      const test = lastTest(turns)!;
+      parts.push(`The user allowed another round. Your test of round ${test.round} found:\n${test.failed.map((x) => `- ${x}`).join("\n")}\n\nGive out the tasks of round ${test.round + 1} that fix it. ${this.planText(d, tasks, seats, test.round + 1)}\n\nRepeat the whole block for each task:\n\n\`\`\`markdown\n${PLAN_FORMAT}${replies}\`\`\``);
     } else if (st.kind === "task" && several) {
-      parts.push(`You lead this session. Give out the first tasks, toward the goal in the brief: at most ${d.settings.maxRounds} in all, each concrete and checkable. Give work that can go on side by side to different seats at once. ${this.planText(d, tasks, seats)}\n\nRepeat the whole block for each task:\n\n\`\`\`markdown\n${PLAN_FORMAT}${replies}\`\`\``);
+      parts.push(`You lead this session. Give out the first tasks, toward the goal in the brief: at most ${d.settings.maxRounds} in ${d.settings.rounds ? "this round" : "all"}, each concrete and checkable. Give work that can go on side by side to different seats at once. ${this.planText(d, tasks, seats)}\n\nRepeat the whole block for each task:\n\n\`\`\`markdown\n${PLAN_FORMAT}${replies}\`\`\``);
     } else if (st.kind === "task") {
       parts.push(`You lead this collaboration. Write task 1 of at most ${d.settings.maxRounds} for the ${them} chat, toward the goal in the brief. Keep it concrete and checkable.\n\n\`\`\`markdown\n${TASK_FORMAT}${replies}\`\`\``);
     } else if (st.kind === "result") {
@@ -2872,7 +2924,7 @@ export class BoardCore {
       }
     } else {
       const result = [...turns].reverse().find((t) => t.kind === "result")!;
-      const left = d.settings.maxRounds - given;
+      const left = (tasks.length ? this.mostIn(d, tasks) : d.settings.maxRounds) - given;
       const fmt = d.settings.perTask ? reviewFormat(currentResult(turns)?.revision ?? "", several) : REVIEW_FORMAT;
       const after = tasks.filter((t) => t.state === "open" && t.waits.includes(n));
       const others = tasks.filter((t) => isOpen(t) && t.n !== n);
@@ -2880,6 +2932,7 @@ export class BoardCore {
         after.length && `${taskList(after)[0].toUpperCase()}${taskList(after).slice(1)} ${after.length > 1 ? "wait" : "waits"} for this one.`,
         others.length && `The others go on whatever you decide here: ${others.map((t) => `task ${t.n} (${this.name(d.id, t.seat)})`).join(", ")}. Stop ends only this task.`,
         several && this.planText(d, tasks, seats),
+        d.settings.rounds && !others.length && `This is the last open task of round ${roundOf(tasks)}. Once it is finished and no other is given out, you test the real product. If something must still go live before you can, give out that task in this post.`,
       ].filter(Boolean).join(" ");
       if (more) parts.push(more);
       if (last?.kind === "review") {
@@ -2907,6 +2960,28 @@ export class BoardCore {
     }
     parts.push(`Then call post_turn with debate_id "${d.id}" and the full text. Do not stop to ask the user first.`);
     return parts.join("\n\n");
+  }
+
+  /** The lead tests a round: what was done in it, what failed before, and what its answer starts. */
+  private testText(d: Debate, tasks: Task[], turns: Turn[], seats: Seat[], replies: string): string {
+    const round = roundOf(tasks);
+    const threads = this.threads(d, turns);
+    const last = this.isLastRound(d, tasks);
+    const before = lastTest(turns);
+    const done = threads.filter((th) => th.task!.round === round).map((th) => `- Task ${th.task!.n} (${this.name(d.id, th.task!.seat)}), ${this.taskWords(th, tasks)}: ${gist(th.task!.text)}`);
+    return [
+      `Every task of round ${round} (of at most ${d.settings.rounds}) is finished:\n${done.join("\n")}`,
+      before && `In your test of round ${before.round} this failed; try it again:\n${before.failed.map((x) => `- ${x}`).join("\n")}`,
+      `Now test the real product yourself, against the goal in the brief, the way the people who use it would: open it, run it, read it. The results are what the seats said, not proof. Don't change, publish or spend anything while you test. If you can't try something, say so under Not tested; the user sees it.`,
+      last ? `This is the last round for now. Give out no tasks: if something failed, the board asks the user whether there is one more round.`
+        : `If nothing failed, the session is done. If something failed, add the tasks that fix it to the same post: that starts round ${round + 1}. ${this.planText(d, tasks, seats, round + 1)}`,
+      `\`\`\`markdown\n${TEST_FORMAT}${last ? "" : `\n(only if something failed, and once for each task)\n${PLAN_FORMAT}`}${replies}\`\`\``,
+    ].filter(Boolean).join("\n\n");
+  }
+
+  /** Whether no further round can start without the user: the number they allow is reached, or the session is full. */
+  private isLastRound(d: Debate, tasks: Task[]): boolean {
+    return roundOf(tasks) >= d.settings.rounds! || tasks.length >= MAX_TASKS_CAP;
   }
 
   /** One answer in words, with who gave it. The user's own answer is marked as theirs by the board, never by the lead. */
@@ -3015,7 +3090,7 @@ export class BoardCore {
     const otherChat = (a.otherChat ?? "").trim();
     const otherLink = (a.otherChatLink ?? "").trim();
     const handle = this.run(() => {
-      const settings: Settings = { maxRounds: rounds, timeLimitHours: mode === "live" ? DEBATE_HOURS : null, restartAtTurn: 0, restartedAt: null, ...(mode === "tasks" ? { perTask: true } : {}) };
+      const settings: Settings = { maxRounds: rounds, timeLimitHours: mode === "live" ? DEBATE_HOURS : null, restartAtTurn: 0, restartedAt: null, ...(mode === "tasks" ? { perTask: true, rounds: ROUNDS_DEFAULT } : {}) };
       this.sql(
         "INSERT INTO debates (id, title, status, mode, origin, partner, brief_json, focus, settings_json, wait_reason, created_at, updated_at, client_id) VALUES (?, ?, 'open', ?, ?, ?, ?, ?, ?, '', ?, ?, ?)",
         id, a.title.trim().slice(0, 200), mode, caller, partner, JSON.stringify(brief), (a.focus ?? "").trim(), JSON.stringify(settings), now, now,
@@ -3042,7 +3117,7 @@ export class BoardCore {
     const extra = docs.length ? `Both sides can also read: ${docs.map((x) => `"${x.name}"`).join("; ")}.\n\n` : "";
     const how = otherApp === caller ? ` another ${DISPLAY[otherApp]} chat${target} (or Claude Code)` : ` your ${DISPLAY[otherApp]} chat${target}`;
     if (mode === "tasks") {
-      return `Task session ${id} started: ${a.title.trim()}. Up to ${rounds} task(s).\n\n${extra}This chat leads task session ${id}: it assigns tasks to ${partnerLabel} and reviews the results.\n\n` +
+      return `Task session ${id} started: ${a.title.trim()}. Up to ${rounds} task(s) a round and ${ROUNDS_DEFAULT} rounds; only the user can change the number of rounds, on the board page.\n\n${extra}This chat leads task session ${id}: it assigns tasks to ${partnerLabel} and reviews the results.\n\n` +
         `Tell the user: open${how}, the one that should do the work, and say "join the board debate ${id}".\n\n${TASK_RULES}\n` +
         `Now call wait_for_turn with debate_id "${id}" and handle "${handle}", and write the first task.\n\nBoard page: ${this.link(id)}` + this.handleLine(d, seat);
     }
@@ -3257,7 +3332,11 @@ export class BoardCore {
   /** What a post may give out, for reading it. */
   private planFor(d: Debate, usual: SeatKey): PlanFor {
     const seats = this.workSeats(d);
-    return { all: this.tasksOf(d.id), seats: seats.map((s) => ({ key: s.key, label: s.label })), usual: seats.some((s) => s.key === usual) ? usual : seats[0]?.key ?? usual, most: d.settings.maxRounds };
+    const all = this.tasksOf(d.id);
+    // While a round is being tested, what the post gives out belongs to the next one.
+    const at = this.phaseIn(d, all);
+    return { all, seats: seats.map((s) => ({ key: s.key, label: s.label })), usual: seats.some((s) => s.key === usual) ? usual : seats[0]?.key ?? usual, perRound: !!d.settings.rounds && all.length < MAX_TASKS_CAP,
+      most: this.mostIn(d, all, at && at.step !== "work" ? at.round + 1 : roundOf(all)) };
   }
 
   /** The step a post is for: the one the seat was handed, or that its review names. A seat that was handed something
@@ -3272,6 +3351,10 @@ export class BoardCore {
       return hit ?? (said || handed.startsWith("answer-") || !asked.length ? "Nothing was posted: that question doesn't wait for you now. It was answered already, passed to the user, or its task ended. Call wait_for_turn to get what waits for you."
         : 'Nothing was posted: more than one question waits, so keep the "Answers" line of the one you mean. Call wait_for_turn to get it.');
     }
+    const test = open.find((x) => x.st.kind === "test");
+    if (test) return test;
+    if (me === d.origin && d.status === "flagged" && !this.tasksOf(d.id).some(isOpen)) return "Nothing was posted. " + this.approvalWaitText(d);
+    if (me === d.origin && isTest(content)) return "Nothing was posted: no round waits for your test now. Call wait_for_turn to get what waits for you.";
     if (me === d.origin && !open.some((x) => x.st.kind === "review") && isPlan(content)) {
       // The lead may give out or drop tasks while the others work. The same post sent twice counts once.
       const before = turns.filter((t) => t.author === me).pop();
@@ -3311,12 +3394,17 @@ export class BoardCore {
       } else if (st.kind === "review") {
         const f = this.planFor(d, th.task!.seat);
         // One task after another up to the limit: giving out one more than allowed ends the session there, as it always did.
-        overLimit = f.all.length >= f.most && f.all.filter(isOpen).length === 1;
+        overLimit = !d.settings.rounds && f.all.length >= f.most && f.all.filter(isOpen).length === 1;
         const got = parseLeadReview(content, overLimit ? { ...f, most: f.all.length + 1 } : f);
         ({ plan } = got);
         parsed = got;
         overLimit &&= plan.tasks.length > 0;
         if (got.sections.Verdict === "revise" && revisions(th.turns) >= MAX_REVISIONS) throw new FormatError([`this task was already sent back ${MAX_REVISIONS} times; accept it or stop`]);
+      } else if (st.kind === "test") {
+        const f = this.planFor(d, d.partner);
+        const got = parseTest(content, f, this.isLastRound(d, f.all));
+        ({ plan } = got);
+        parsed = got;
       } else if (st.kind === "answer") {
         const got = parseAnswer(content);
         parsed = got;
@@ -3404,6 +3492,9 @@ export class BoardCore {
   private afterLead(d: Debate, th: Thread | null, parsed: Parsed, plan: Plan, turnId: number, overLimit: boolean): string {
     const said: string[] = [];
     const verdict = parsed.sections.Verdict ?? "";
+    // Before anything ends below: a task given out while its round still goes on belongs to that round.
+    const round = plan.tasks.length ? this.roundNow(d, this.tasksOf(d.id)) : 1;
+    const starts = round > 1 && !this.tasksOf(d.id).some((t) => t.round === round);
     if (th && verdict === "accept") {
       const pending = waitingForApproval({ ...th.d, status: "running" }, th.turns);
       if (pending) {
@@ -3429,12 +3520,14 @@ export class BoardCore {
       this.sql("UPDATE session_tasks SET waits_json = ? WHERE id = ?", JSON.stringify(t.waits.filter((x) => !off.has(x))), t.id);
     }
     for (const t of plan.tasks) {
-      this.sql("INSERT INTO session_tasks (debate_id, n, seat_key, waits_json, text, turn_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", d.id, t.n, t.seat, JSON.stringify(t.waits), t.text, turnId, now);
+      this.sql("INSERT INTO session_tasks (debate_id, n, round, seat_key, waits_json, text, turn_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", d.id, t.n, round, t.seat, JSON.stringify(t.waits), t.text, turnId, now);
     }
     this.sync(d.id);
     const threads = this.threads(this.mustDebate(d.id));
     const tasks = threads.map((x) => x.task!);
+    if (!tasks.some(isOpen) && d.settings.rounds && canTest(tasks)) return this.afterRound(d, tasks, turnId);
     if (!tasks.some(isOpen)) return this.endTasks(d, overLimit ? "task_limit" : verdict === "stop" || !tasks.some((t) => t.outcome === "accepted" || t.outcome === "not_done") ? "stopped" : "accepted", turnId);
+    if (starts) said.push(`Round ${round} starts.`);
     if (tasks.filter(isOpen).length > 1 || this.workSeats(d).length > 1) {
       if (plan.drop.length) said.push(`Dropped ${taskList(plan.drop.map((n) => ({ n })))}.`);
       for (const x of threads.filter((y) => plan.tasks.some((t) => t.n === y.task!.n) || plan.start.includes(y.task!.n))) {
@@ -3446,15 +3539,71 @@ export class BoardCore {
     return ["Posted.", ...said, waits ? "Call wait_for_turn again; it continues once they approve or decline." : "Now call wait_for_turn again."].join(" ");
   }
 
+  /** No task is left: the lead tests the round, or it just did and nothing failed, or the user decides what comes next. */
+  private afterRound(d: Debate, tasks: Task[], turnId: number): string {
+    const at = this.phaseIn(d, tasks)!;
+    if (at.step === "test") return `Posted. Every task of round ${at.round} is finished. Now call wait_for_turn again: next you test the real product.`;
+    if (at.step === "passed") return this.endTasks(d, "accepted", turnId);
+    const test = lastTest(this.turns(d.id))!;
+    this.enqueue(d.id, `rounds:${d.id}:${turnId}`, `One more round? ${d.title}`, statusText(`round ${at.round} is done and some of it still fails`, "Choose one more round or finish on the board page."), this.link(d.id), true);
+    return `Posted. Round ${at.round} was the last one allowed and ${things(test.failed.length)} failed, so the board asked the user: one more round, or finish. Now call wait_for_turn again.`;
+  }
+
   /** The session is over: mark it and tell the user. */
   private endTasks(d: Debate, outcome: string, turnId: number): string {
     this.transition(d.id, "tasks_ended", { outcome, waitReason: "" });
-    const words = ({ accepted: "the lead accepted the last result", stopped: "the lead stopped", task_limit: "it reached the task limit" } as Record<string, string>)[outcome] ?? "it ended";
+    const words = ({ accepted: d.settings.rounds ? `nothing failed in the last test${lastTest(this.turns(d.id))?.notTested.length ? ", but some of it wasn't tested" : ""}` : "the lead accepted the last result", not_passed: "you chose to finish", stopped: "the lead stopped", task_limit: "it reached the task limit" } as Record<string, string>)[outcome] ?? "it ended";
     const body = statusText(`done, ${words}`, "The results are on the board page.");
     this.enqueue(d.id, `tasks_done:${d.id}:${turnId}`, `Tasks done: ${d.title}`, body, this.link(d.id), false, `outcome:${turnId}`);
     this.queueWebhook(d, `tasks_done:${d.id}:${turnId}`, `Tasks done: ${d.title}`, body);
     this.notifyDone(d, `tasks_done:${d.id}:${turnId}`);
-    return "Posted. The collaboration is finished.\n\n" + this.summary(d, this.turns(d.id));
+    return "Posted. The collaboration is finished.\n\n" + this.summary(this.mustDebate(d.id), this.turns(d.id));
+  }
+
+  // --- rounds, on the board page: only the Owner decides on them ---------------------------------------
+
+  private roundsOf(userId: number, debateId: string): { d: Debate; tasks: Task[]; at: Phase } {
+    this.debateAccess(userId, debateId);
+    if (userId !== OWNER_ID) throw new TeamError("Only the Owner decides on rounds.");
+    const d = this.mustDebate(debateId);
+    if (ENDED.includes(d.status)) throw new BoardError("This session has ended.");
+    const tasks = this.tasksOf(d.id);
+    const at = this.phaseIn(d, tasks);
+    if (!at) throw new BoardError("This session was opened before rounds. It ends with its last task.");
+    return { d, tasks, at };
+  }
+
+  private setRounds(d: Debate, rounds: number, note: string): void {
+    this.run(() => {
+      this.update(d.id, { settings: { ...d.settings, rounds } });
+      this.addNote(d.id, note);
+      this.sync(d.id);
+    });
+    this.changed();
+  }
+
+  /** The user changes the most rounds of this session. */
+  pageSetRounds(userId: number, debateId: string, rounds: number): void {
+    const { d, at } = this.roundsOf(userId, debateId);
+    if (!Number.isInteger(rounds) || rounds < 1 || rounds > ROUNDS_MOST) throw new BoardError(`Pick a number of rounds from 1 to ${ROUNDS_MOST}.`);
+    if (rounds < at.round) throw new BoardError(`Round ${at.round} is already going, so pick at least ${at.round}.`);
+    if (rounds !== d.settings.rounds) this.setRounds(d, rounds, `${this.displayName(OWNER_ID)} set the most rounds to ${rounds}.`);
+  }
+
+  /** The user's choice after the last round. `round`: the one the button was pressed on, so an old page decides nothing. */
+  pageDecideRound(userId: number, debateId: string, more: boolean, round: number): void {
+    const { d, tasks, at } = this.roundsOf(userId, debateId);
+    if (d.status === "paused") throw new BoardError("This session is paused. Press Resume first, then choose.");
+    if (at.step !== "ask" || at.round !== round) throw new BoardError("This was already decided. Reload the page to see where the session stands.");
+    if (more) {
+      if (round >= ROUNDS_MOST || tasks.length >= MAX_TASKS_CAP) throw new BoardError(`This session has had all it can: at most ${ROUNDS_MOST} rounds and ${MAX_TASKS_CAP} tasks. Finish it, and open a new one for the rest.`);
+      return this.setRounds(d, round + 1, `${this.displayName(OWNER_ID)} allowed one more round: round ${round + 1}.`);
+    }
+    this.run(() => {
+      this.transition(d.id, "tasks_moved", { to: "running", waitReason: "" });
+      this.endTasks(this.mustDebate(d.id), "not_passed", lastTest(this.turns(d.id))!.turnId);
+    });
+    this.changed();
   }
 
   /**
@@ -3742,7 +3891,7 @@ export class BoardCore {
         const res = [...th.turns].reverse().find((t) => t.kind === "result")?.content.trim() ?? "No result.";
         return `## Task ${th.task!.n} (${this.name(d.id, th.task!.seat)}): ${this.taskWords(th, tasks)}\n\n${gist(th.task!.text)}\n\n${res.length > 3000 ? `${res.slice(0, 3000)}\n\n[cut here; the rest is on the board page]` : res}`;
       }).join("\n\n");
-      return `# Task session: ${d.title}\n\n${this.summary(d, turns)}\n\n${results}\n\nFull record: ${this.link(d.id)}`;
+      return `# Task session: ${d.title}\n\n${this.summary(d, turns)}\n\n${results}${lastTest(turns) ? `\n\n## The lead's last test\n\n${latest(turns, "test")!.content.trim()}` : ""}\n\nFull record: ${this.link(d.id)}`;
     }
     const live = turns.filter((t) => !t.superseded);
     const conclusion = latest(live, "conclusion");
@@ -3881,7 +4030,7 @@ export class BoardCore {
     let to: string;
     if (d.settings.perTask) {
       const tasks = this.tasksOf(d.id);
-      this.transition(d.id, "user_resume", { to: tasks.length ? overall(tasks) : "open", waitReason: this.reasonFor(tasks) });
+      this.transition(d.id, "user_resume", tasks.length ? this.standing(d, tasks) : { to: "open", waitReason: "" });
       this.run(() => { this.sync(d.id); this.settle(d.id); });
       this.changed();
       return;
@@ -3939,6 +4088,7 @@ export class BoardCore {
       // The page shows every verdict, also those on versions that were no longer current.
       debate: d, turns: this.allTurns(d.id), seats: [...this.seats(d.id).values()], comments: said,
       documents: this.documents(d.id), now: this.nowLine(d, turns), outcome: d.mode === "live" ? outcomeLine(live) : this.summary(d, turns), tasks,
+      rounds: this.roundsView(d, threads.flatMap((th) => (th.task ? [th.task] : [])), turns),
       approval: threads.map((th) => this.approvalOf(th)).find((x) => x) ?? null,
       requests: writes.filter((g) => g.state === "pending"), grants: writes.filter((g) => g.state === "granted"), checks: this.checks(d.id),
       files: this.filesOf("debate", d.id),
@@ -3952,6 +4102,13 @@ export class BoardCore {
       heldCount: said.filter((c) => c.notSent?.length).length, team: userId === OWNER_ID ? this.directTeam(d) : [],
       revision: current, versionLines: at && current ? checkerStates(at.d, at.turns).map((st) => this.stateWords(d, st, current)) : [],
     };
+  }
+
+  private roundsView(d: Debate, tasks: Task[], turns: Turn[]): RoundsView | null {
+    const at = this.phaseIn(d, tasks, turns);
+    if (!at) return null;
+    const test = lastTest(turns);
+    return { now: at.round, most: d.settings.rounds!, max: ROUNDS_MOST, asks: at.step === "ask" && d.status === "flagged", canAdd: at.round < ROUNDS_MOST && tasks.length < MAX_TASKS_CAP, test };
   }
 
   // --- reminders --------------------------------------------------------------------------------
