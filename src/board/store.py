@@ -23,7 +23,7 @@ from board.transitions import TransitionRefused
 if TYPE_CHECKING:
     from board.sleep import Sleep
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 # Every row belongs to one user. A self-hosted board has a single user, the owner, with id 1; rows from
 # before accounts existed belong to the owner too.
@@ -55,7 +55,27 @@ CREATE TABLE IF NOT EXISTS saved_contexts (
 );
 """
 
-SCHEMA = """
+# The programs on the user's computer, each key kept only as a hash. kind worker: tied to one seat of one session.
+# kind runner: tied to one project, and to no session.
+WORKER_KEYS = """
+CREATE TABLE IF NOT EXISTS worker_keys (
+    id INTEGER PRIMARY KEY,
+    debate_id TEXT REFERENCES debates(id) ON DELETE CASCADE,
+    seat_key TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    created_at REAL NOT NULL,
+    revoked_at REAL,
+    instance TEXT NOT NULL DEFAULT '',
+    lease_until REAL NOT NULL DEFAULT 0,
+    seen_at REAL,
+    state TEXT NOT NULL DEFAULT '',
+    until REAL,
+    kind TEXT NOT NULL DEFAULT 'worker',
+    project_id INTEGER
+);
+"""
+
+SCHEMA = WORKER_KEYS + """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY,
@@ -326,19 +346,31 @@ CREATE TABLE IF NOT EXISTS files (
     UNIQUE (owner_kind, owner_id, key, version)
 );
 CREATE INDEX IF NOT EXISTS files_owner ON files (owner_kind, owner_id, key, version);
--- The worker program on the user's computer: each key is tied to one seat of one session, kept only as a hash.
-CREATE TABLE IF NOT EXISTS worker_keys (
-    id INTEGER PRIMARY KEY,
-    debate_id TEXT NOT NULL REFERENCES debates(id) ON DELETE CASCADE,
-    seat_key TEXT NOT NULL,
-    key_hash TEXT NOT NULL UNIQUE,
-    created_at REAL NOT NULL,
-    revoked_at REAL,
-    instance TEXT NOT NULL DEFAULT '',
-    lease_until REAL NOT NULL DEFAULT 0,
-    seen_at REAL,
-    state TEXT NOT NULL DEFAULT '',
-    until REAL
+-- Projects (version 11): the actions of each, which list the Owner put them in, and every change to that.
+CREATE TABLE IF NOT EXISTS projects (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    client_id INTEGER,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS project_actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    place TEXT NOT NULL,
+    command TEXT NOT NULL DEFAULT '',
+    list TEXT NOT NULL DEFAULT 'ask',
+    changed_by TEXT NOT NULL DEFAULT '',
+    changed_at REAL NOT NULL,
+    removed_at REAL,
+    UNIQUE (project_id, place, name)
+);
+CREATE TABLE IF NOT EXISTS project_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    at REAL NOT NULL,
+    by TEXT NOT NULL,
+    what TEXT NOT NULL
 );
 -- One row per step a worker posted, so the same answer sent twice is taken once.
 CREATE TABLE IF NOT EXISTS worker_posts (
@@ -650,6 +682,38 @@ def _add_v10(conn: sqlite3.Connection, upgrading: bool) -> dict | None:
             .fetchone()[0]}
 
 
+_V11_COLUMNS = {
+    "debates": [("project_id", "INTEGER")],
+    # A grant with a project approves one action: its exact command, commit and result version.
+    "grants": [("project_id", "INTEGER"), ("action_id", "INTEGER"), ("command", "TEXT NOT NULL DEFAULT ''"),
+               ("commit_id", "TEXT NOT NULL DEFAULT ''"), ("revision", "TEXT NOT NULL DEFAULT ''"),
+               ("seat_key", "TEXT NOT NULL DEFAULT ''"), ("expires_at", "REAL"), ("finished_at", "REAL"),
+               ("outcome", "TEXT NOT NULL DEFAULT ''")],
+}
+
+
+def _add_v11(conn: sqlite3.Connection, upgrading: bool) -> dict | None:
+    """Files from schema version 10 and older: projects, and approvals of single actions. Sessions from before belong to
+    no project and work as they did. worker_keys is made again, with the same rows: a runner's key has no session."""
+    for table, cols in _V11_COLUMNS.items():
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for name, kind in cols:
+            if name not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+    old = [r[1] for r in conn.execute("PRAGMA table_info(worker_keys)")]
+    if "kind" not in old:
+        if not conn.in_transaction:
+            conn.execute("BEGIN")  # all of it or nothing, if the board stops halfway
+        conn.execute("ALTER TABLE worker_keys RENAME TO worker_keys_v10")
+        conn.execute(WORKER_KEYS)
+        names = ", ".join(old)
+        conn.execute(f"INSERT INTO worker_keys ({names}) SELECT {names} FROM worker_keys_v10")
+        conn.execute("DROP TABLE worker_keys_v10")
+    if not upgrading:
+        return None
+    return {"worker_keys_kept": conn.execute("SELECT COUNT(*) FROM worker_keys").fetchone()[0]}
+
+
 def stored_version(path: Path) -> int | None:
     """The schema version a board file was written with: None for a new or empty file, 0 for one older than
     the version marker."""
@@ -722,10 +786,11 @@ class Store:
             moved = _add_v8(conn, clock(), version is not None and version < 8)
             revisions = _add_v9(conn, version is not None and version < 9)
             directs = _add_v10(conn, version is not None and version < 10)
-            if moved is not None or revisions is not None or directs is not None:
+            projects = _add_v11(conn, version is not None and version < 11)
+            if moved is not None or revisions is not None or directs is not None or projects is not None:
                 note = {"from": version, "to": SCHEMA_VERSION, "at": clock(),
                         "backup": str(self.backup) if self.backup else "", **(moved or {}),
-                        "revisions": revisions or {}, **(directs or {})}
+                        "revisions": revisions or {}, **(directs or {}), **(projects or {})}
                 conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (f"migration_v{SCHEMA_VERSION}", json.dumps(note)))
             conn.execute("INSERT OR IGNORE INTO users (id, email, name, created_at) VALUES (?, NULL, 'Owner', ?)",
                          (OWNER_ID, clock()))
@@ -1010,6 +1075,7 @@ class Store:
             wait_reason=row["wait_reason"], failures=row["failures"], limit_waits=row["limit_waits"],
             last_error=row["last_error"], created_at=row["created_at"], updated_at=row["updated_at"],
             outcome=row["outcome"], client_id=row["client_id"], partner=row["partner"] or "",
+            project_id=row["project_id"],
         )
 
     def _with_decision(self, c: sqlite3.Connection, d: Debate) -> Debate:
@@ -1557,8 +1623,18 @@ class Store:
         with self._use(c) as c:
             r = c.execute("""SELECT source, state, decided_turns FROM grants WHERE debate_id = ? AND source LIKE 'turn:%'
                              AND state != 'pending' ORDER BY granted_at DESC, id DESC LIMIT 1""", (debate_id,)).fetchone()
-        if r is None:
-            return None
+            if r is None:
+                return None
+            from board.project_board import action_grants
+            from board.projects import unsettled
+
+            actions = action_grants(self, "debate_id = ? AND source = ?", (debate_id, r["source"]), c)
+        if actions:
+            # In a project each action is decided, and run, by itself: the session goes on once none is left.
+            if any(unsettled(g) for g in actions):
+                return None
+            some = any(g.state == "granted" and (g.used_at is not None or g.revoked_at is None) for g in actions)
+            return Decision(int(r["source"][5:]), "approved" if some else "declined", r["decided_turns"] or 0)
         return Decision(int(r["source"][5:]), "approved" if r["state"] == "granted" else "declined",
                         r["decided_turns"] or 0)
 

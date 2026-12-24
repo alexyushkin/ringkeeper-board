@@ -193,6 +193,7 @@ def task_text(store: Store, d: Debate, st: Step, turns: list[Turn], me: str) -> 
     them = d.name(opposite(d, me))
     n = task_count(turns, d)
     parts = []
+    from board import project_board
     from board.live import team_comments
 
     block, required = team_comments(store, d, me)
@@ -219,12 +220,17 @@ def task_text(store: Store, d: Debate, st: Step, turns: list[Turn], me: str) -> 
                                         for c in back))
         if last.kind == "review" and approval_state(d, turns, len(turns) - 1) == "approved":
             res = next(t for t in turns if d.decision and t.id == d.decision.result_turn_id)
-            parts.append(f"The {them} chat accepted your result and the user APPROVED these actions on the "
-                         "board page. Do them now, then report what you did:\n"
-                         + "\n".join(f"- {x}" for x in res.open_issues))
+            if d.project_id is not None:
+                parts.append(project_board.decided_text(store, d, turns, me))
+            else:
+                parts.append(f"The {them} chat accepted your result and the user APPROVED these actions on the "
+                             "board page. Do them now, then report what you did:\n"
+                             + "\n".join(f"- {x}" for x in res.open_issues))
         writes = approvals.write_note(store, d, turns)
         if writes:
             parts.append(writes)
+        if d.project_id is not None:
+            parts.append(project_board.project_text(store, d, me))
         parts.append("Do the work now in this chat, with your own tools and access. Never spend money, contact "
                      "anyone outside, or change production systems unless the user approved it on the board; "
                      "list such steps under Needs approval instead. The lead reviews your result first, then the "
@@ -234,9 +240,9 @@ def task_text(store: Store, d: Debate, st: Step, turns: list[Turn], me: str) -> 
         result = next(t for t in reversed(turns) if t.kind == "result")
         left = d.settings.max_rounds - n
         if turns[-1].kind == "review":  # the user declined what the lead had accepted
-            parts.append("The user DECLINED the actions you accepted:\n"
-                         + "\n".join(f"- {x}" for x in result.open_issues)
-                         + f"\n\nDecide what is next: accept with the next task toward the goal ({left} more "
+            said = (project_board.decided_text(store, d, turns, me) if d.project_id is not None else
+                    "The user DECLINED the actions you accepted:\n" + "\n".join(f"- {x}" for x in result.open_issues))
+            parts.append(said + f"\n\nDecide what is next: accept with the next task toward the goal ({left} more "
                            f"task(s) allowed) or stop.\n\n```markdown\n{REVIEW_FORMAT}{replies}```")
         else:
             rev_left = MAX_REVISIONS - revisions(turns)
@@ -322,6 +328,10 @@ def post(store: Store, s: Settings, d: Debate, st: Step, me: str, content: str, 
             seat_id=seat_id, name=d.name(me), revision=revision, files=files), c=c)
         read, answered = after_turn(d, me, store.comments(d.id, c=c) if shown is None else shown, content)
         store.mark_comments_read(d.id, me, turn.id, read, answered, c=c)
+        if st.kind == "result" and d.project_id is not None:
+            from board.project_board import hands_used
+
+            hands_used(store, d.id, c)
         if status == "open":
             store.transition(d.id, "start_turn", c=c)
         turns = [*before, turn]
@@ -560,6 +570,8 @@ def decide(store: Store, debate_id: str, approve: bool, note: str = "", by: int 
     from board.debates import DebateError
 
     d = store.get_debate(debate_id)
+    if d is not None and d.project_id is not None:
+        raise DebateError("In a project you approve each action by itself.")
     turns = store.turns(debate_id) if d else []
     pending = waiting_for_approval(d, turns) if d and d.mode == "tasks" and d.status == "waiting_approval" else None
     if pending is None:

@@ -169,7 +169,7 @@ def run(runner, debate_id: str, key: str):
             if result.status != "ok":
                 break
             try:
-                parsed = live.parse_for(st, result.text, turns, d)
+                parsed = live.parse_for(store, st, result.text, turns, d)
                 missing = check_replies(result.text, required)
                 if missing:
                     raise FormatError(missing)

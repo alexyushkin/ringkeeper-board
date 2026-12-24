@@ -26,7 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 
-from board import approvals, debates, files, live, notify, tasks, team, tools, vault, web, worker_seats
+from board import approvals, debates, files, live, notify, project_board, tasks, team, tools, vault, web, worker_seats
 from board import seats as seats_mod
 from board.checklist import CHECKLIST
 from board.auth import AGENT_SIDES, BoardOAuth, Sessions, agent_side, check_password, user_of
@@ -814,7 +814,11 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
                                                       and current_result(turns) else ""),
                                             version_lines=tasks.version_lines(d, turns), top=top,
                                             workers={x.key: worker_seats.line(st, d.id, x.key) for x in seats
-                                                     if x.kind == "worker"}),
+                                                     if x.kind == "worker"},
+                                            project=project_board.project(store, d.project_id),
+                                            projects=(project_board.all_projects(store) if a.user_id == OWNER_ID
+                                                      and d.mode == "tasks" else []),
+                                            actions=project_board.cards(st, d.id)),
                             status_code=code, headers={"Content-Security-Policy": web.PAGE_CSP,
                                                         **({"Cache-Control": "no-store"} if top else {})})
 
@@ -1033,6 +1037,11 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
             return can_not(uid, debate_id, e)
         return RedirectResponse(f"/d/{debate_id}", status_code=303)
 
+    @mcp.custom_route("/d/{debate_id}/seat/{key}/free", methods=["POST"])
+    async def seat_free(request: Request) -> Response:
+        return await session_change(request, lambda a, debate_id, form: project_board.page_free_seat(
+            store, a.user_id, debate_id, request.path_params["key"]))
+
     async def worker_call(request: Request, post: bool) -> Response:
         """The worker program on the user's computer: its own key, tied to one seat, and JSON both ways. The cloud
         board answers the same calls the same way (cloud/src/worker.ts)."""
@@ -1054,7 +1063,7 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         else:
             until = body.get("until")
             answer = await asyncio.to_thread(worker_seats.worker_next, st, w, text("instance"), {
-                "state": text("state"), "have": text("have"),
+                "state": text("state"), "have": text("have"), "commands": body.get("commands"),
                 "until": until if isinstance(until, (int, float)) and until > 0 else None})
             if text("state") == "failed":
                 await asyncio.to_thread(runner.flush_outbox)
@@ -1067,6 +1076,163 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
     @mcp.custom_route("/worker/post", methods=["POST"])
     async def worker_post(request: Request) -> Response:
         return await worker_call(request, True)
+
+    # --- the runner: a program in the user's own account that runs approved commands (action_runner.py) -------------
+    # It signs in with a runner key (made on the project page), which works for one project: it can't approve, read
+    # sessions or change a list. The cloud board answers the same calls the same way (cloud/src/runner.ts).
+
+    async def runner_call(request: Request, what: str) -> Response:
+        key = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+        size = request.headers.get("content-length", "0")
+        if not size.isdigit() or int(size) > 50_000:
+            return JSONResponse({"error": "That is too long for the board."}, status_code=413)
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "The body isn't a JSON object."}, status_code=400)
+        text = lambda name: body[name] if isinstance(body.get(name), str) else ""  # noqa: E731
+        whole = lambda name: body[name] if type(body.get(name)) is int else None  # noqa: E731
+        try:
+            if what == "next":
+                answer = await asyncio.to_thread(project_board.runner_next, store, key, body.get("actions"))
+            elif what == "start":
+                answer = await asyncio.to_thread(project_board.runner_start, store, key, whole("id") or 0, text("command"),
+                                                 text("commit"), text("revision"))
+            else:
+                answer = await asyncio.to_thread(project_board.runner_done, store, key, whole("id") or 0, text("outcome"),
+                                                 whole("code"), text("reason"))
+                await asyncio.to_thread(runner.flush_outbox)
+        except (debates.DebateError, OverflowError) as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+        if answer is None:
+            return JSONResponse({"error": "This runner key is wrong or was replaced. Make a new one on the project page and "
+                                          "add it to the runner again."}, status_code=401)
+        return JSONResponse(answer, headers={"cache-control": "no-store"})
+
+    @mcp.custom_route("/runner/next", methods=["POST"])
+    async def runner_next(request: Request) -> Response:
+        return await runner_call(request, "next")
+
+    @mcp.custom_route("/runner/start", methods=["POST"])
+    async def runner_start(request: Request) -> Response:
+        return await runner_call(request, "start")
+
+    @mcp.custom_route("/runner/done", methods=["POST"])
+    async def runner_done(request: Request) -> Response:
+        return await runner_call(request, "done")
+
+    # --- projects: the Owner only. The three lists change here and nowhere else ------------------------------------
+
+    def projects_view(error: str = "") -> Response:
+        return HTMLResponse(web.projects_page(project_board.page_projects(store, OWNER_ID), store.clients(), error),
+                            status_code=400 if error else 200)
+
+    def project_page_view(project_id: int, error: str = "", top: str = "") -> Response:
+        return HTMLResponse(web.project_page(project_board.project_view(store, OWNER_ID, project_id), error, top),
+                            status_code=400 if error else 200, headers={"Cache-Control": "no-store"} if top else {})
+
+    def number(raw: object) -> int:
+        """A row's number from an address or a form; anything else is no row of ours."""
+        return int(str(raw)) if re.fullmatch(r"[0-9]{1,12}", str(raw or "")) else 0
+
+    @mcp.custom_route("/projects", methods=["GET", "POST"])
+    async def projects_list(request: Request) -> Response:
+        uid = who(request)
+        if uid is None:
+            return to_login(request) if request.method == "GET" else RedirectResponse("/login", status_code=303)
+        if not team.is_owner(uid):
+            return not_found(uid)
+        if request.method == "GET":
+            return projects_view()
+        form = await request.form()
+        try:
+            made = project_board.page_add_project(store, uid, str(form.get("name", "")), number(form.get("client")) or None)
+        except debates.DebateError as e:
+            return projects_view(str(e))
+        return RedirectResponse(f"/projects/{made}", status_code=303)
+
+    @mcp.custom_route("/projects/{project_id}", methods=["GET"])
+    async def project_show(request: Request) -> Response:
+        uid = who(request)
+        if uid is None:
+            return to_login(request)
+        try:
+            if not team.is_owner(uid):
+                raise team.NotFound("There is no such project.")
+            return project_page_view(number(request.path_params["project_id"]))
+        except team.NotFound as e:
+            return not_found(uid, str(e))
+
+    async def project_change(request: Request, change) -> Response:
+        """One change on the project page: change(uid, project_id, form). It may return the page to show itself."""
+        uid = who(request)
+        if uid is None:
+            return RedirectResponse("/login", status_code=303)
+        project_id = number(request.path_params["project_id"])
+        try:
+            shown = change(uid, project_id, await request.form())
+        except team.NotFound as e:
+            return not_found(uid, str(e))
+        except debates.DebateError as e:
+            return project_page_view(project_id, str(e))
+        return shown or RedirectResponse(f"/projects/{project_id}", status_code=303)
+
+    @mcp.custom_route("/projects/{project_id}/add", methods=["POST"])
+    async def project_add(request: Request) -> Response:
+        return await project_change(request, lambda uid, pid, form: project_board.page_add_hand(
+            store, uid, pid, str(form.get("name", ""))))
+
+    @mcp.custom_route("/projects/{project_id}/runner", methods=["POST"])
+    async def project_runner(request: Request) -> Response:
+        return await project_change(request, lambda uid, pid, form: project_page_view(pid, top=web.runner_key_card(
+            project_board.make_runner_key(store, uid, pid), s.public_url)))
+
+    @mcp.custom_route("/projects/{project_id}/runner/remove", methods=["POST"])
+    async def project_runner_remove(request: Request) -> Response:
+        return await project_change(request, lambda uid, pid, form: project_board.page_remove_runner(store, uid, pid))
+
+    @mcp.custom_route("/projects/{project_id}/action/{action_id}", methods=["POST"])
+    async def project_list(request: Request) -> Response:
+        return await project_change(request, lambda uid, pid, form: project_board.page_set_list(
+            store, uid, pid, number(request.path_params["action_id"]), str(form.get("list", ""))))
+
+    @mcp.custom_route("/projects/{project_id}/action/{action_id}/remove", methods=["POST"])
+    async def project_take_out(request: Request) -> Response:
+        return await project_change(request, lambda uid, pid, form: project_board.page_remove_action(
+            store, uid, pid, number(request.path_params["action_id"])))
+
+    async def session_change(request: Request, change) -> Response:
+        """The Owner puts a session in a project, or adds a seat to it, on the session page."""
+        uid = who(request)
+        if uid is None:
+            return RedirectResponse("/login", status_code=303)
+        debate_id = request.path_params["debate_id"]
+        try:
+            a = team.debate_access(store, uid, debate_id)
+            change(a, debate_id, await request.form())
+        except team.NotFound as e:
+            return not_found(uid, str(e))
+        except team.TeamError as e:
+            return refused(uid, e, f"/d/{debate_id}")
+        except (debates.DebateError, NotYours) as e:
+            d, text, status = _thread(a, debate_id)
+            return thread_view(a, d, text, status, error=str(e), code=400) if d else not_found(uid)
+        runner.safe_transcript(debate_id)
+        return RedirectResponse(f"/d/{debate_id}", status_code=303)
+
+    @mcp.custom_route("/d/{debate_id}/project", methods=["POST"])
+    async def session_project(request: Request) -> Response:
+        return await session_change(request, lambda a, debate_id, form: project_board.page_set_project(
+            store, a.user_id, debate_id, number(form.get("project"))))
+
+    @mcp.custom_route("/d/{debate_id}/add-seat", methods=["POST"])
+    async def session_add_seat(request: Request) -> Response:
+        return await session_change(request, lambda a, debate_id, form: project_board.page_add_seat(
+            a.store, s, a.user_id, debate_id, str(form.get("app", "")), str(form.get("label", "")),
+            str(form.get("job", "")), gives_work=str(form.get("gives_out_work", "")) == "1",
+            must_pass=str(form.get("must_pass", "")) == "1"))
 
     @mcp.custom_route("/d/{debate_id}/{action}", methods=["POST"])
     async def act(request: Request) -> Response:
@@ -1129,7 +1295,8 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
             for debate_id in {g.debate_id for g in grants if g.debate_id}:
                 d = st.get_debate(debate_id)
                 titles[debate_id] = d.title if d else debate_id
-            return HTMLResponse(web.approvals_page(grants, st.checks(limit=50), titles, error),
+            actions = project_board.cards_for(store) if team.is_owner(uid) else []
+            return HTMLResponse(web.approvals_page(grants, st.checks(limit=50), titles, error, actions=actions),
                                 status_code=400 if error else 200)
         # A teammate sees the approvals and checks of their clients' sessions only, and approves only where they are
         # that client's Approver.
@@ -1139,7 +1306,8 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         grants = sorted((g for d in ds for g in store.grants(d.id, writes=True)), key=lambda g: g.id, reverse=True)
         checks = sorted((x for d in ds for x in store.checks(d.id)), key=lambda x: x.created_at, reverse=True)[:50]
         return HTMLResponse(web.approvals_page(grants, checks, {d.id: d.title for d in ds}, error=error,
-                                               owner=False, can_approve=lambda g: g.debate_id in can),
+                                               owner=False, can_approve=lambda g: g.debate_id in can,
+                                               actions=project_board.cards_for(store, [d.id for d in ds])),
                             status_code=400 if error else 200)
 
     @mcp.custom_route("/approvals", methods=["GET"])
@@ -1174,6 +1342,11 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         except team.TeamError as e:
             return refused(uid, e, back)
         except (approvals.ApprovalError, NotYours) as e:
+            m = re.fullmatch(r"/d/(d[0-9a-f]{8})", back)
+            if m and a.store.get_debate(m[1]):  # pressed on a session page: say it there
+                a = team.debate_access(store, uid, m[1])
+                d, text, status = _thread(a, m[1])
+                return thread_view(a, d, text, status, error=str(e), code=400)
             return approvals_view(uid, error=str(e))
         g = st.grant(int(raw))
         if g is not None and g.debate_id:
@@ -1661,6 +1834,7 @@ class RunnerLoop:
         """The debates to step now, each marked active. One pass of the loop, without the thread pool."""
         self.runner.watch.beat()
         due = self.store.due_debates(self.store.clock())
+        project_board.settle_all(self.store)  # approvals run out, and a command may never report back
         for debate_id in self.store.live_debates():
             # Live debates: the user's chats take the turns. Only when a chat has been away too long
             # does a fresh copy stand in; check() also reminds the user when a chat stops checking.

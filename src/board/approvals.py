@@ -46,6 +46,12 @@ def user_for_key(store: Store, key: str) -> int | None:
 
 def ask_for_steps(store: Store, debate_id: str, result: Turn, c) -> None:
     """Pending rows for the steps a result asks the user about, once the lead accepted it."""
+    d = store.get_debate(debate_id, c=c)
+    if d is not None and d.project_id is not None:
+        from board.project_board import ask_for_actions
+
+        ask_for_actions(store, d, result, c)
+        return
     for ask in result.open_issues:
         store.add_grant(c=c, debate_id=debate_id, action=ask, state="pending", source=f"turn:{result.id}",
                         request_text=ask)
@@ -53,9 +59,20 @@ def ask_for_steps(store: Store, debate_id: str, result: Turn, c) -> None:
 
 def wait_reason_for(store: Store, debate_id: str, c) -> str:
     pending = [g for g in store.grants(debate_id, c=c) if g.state == "pending"]
+    if not pending:
+        left = [g.action for g in _actions_left(store, debate_id, c)]
+        return ("Approved. Waiting for the runner on your computer: " + "; ".join(left))[:430]
     parts = [f"{g.action} on {g.connection_name or g.connection} ({g.environment})" if g.connection else g.action
              for g in pending]
     return ("Waiting for your approval: " + "; ".join(parts))[:430]
+
+
+def _actions_left(store: Store, debate_id: str, c) -> list:
+    """In a project: the actions this session still waits for, the user's decision or the runner."""
+    from board.project_board import of_debate
+    from board.projects import unsettled
+
+    return [g for g in of_debate(store, debate_id, c) if unsettled(g)]
 
 
 def after_decision(store: Store, debate_id: str, approved: bool, c) -> None:
@@ -63,7 +80,7 @@ def after_decision(store: Store, debate_id: str, approved: bool, c) -> None:
     d = store.get_debate(debate_id, c=c) if debate_id else None
     if d is None or d.status != "waiting_approval":
         return
-    if any(g.state == "pending" for g in store.grants(debate_id, c=c)):
+    if any(g.state == "pending" for g in store.grants(debate_id, c=c)) or _actions_left(store, debate_id, c):
         store.update_debate(debate_id, c=c, wait_reason=wait_reason_for(store, debate_id, c))
     else:
         store.transition(debate_id, "approved" if approved else "declined", c=c, wait_reason="")
@@ -198,9 +215,18 @@ def decide_write(store: Store, grant_id: int, approve: bool, scope: str = "once"
                  by: int = OWNER_ID) -> None:
     """Approve or Decline on one blocked write, by the Owner or the client's Approver (the web page checks who).
     Approve can keep or narrow the scope the request asked for, never widen it, and stays off when the request
-    names another environment than the connection's."""
+    names another environment than the connection's. In a project it is one action, and only the Owner decides."""
+    from board.project_board import action_grants, decide_action
+    from board.team import TeamError
+
+    if action_grants(store, "id = ?", (grant_id,)):
+        decide_action(store, by, grant_id, approve, note)
+        return
     with store.tx() as c:
         g = store.grant(grant_id, c=c)
+        d = store.get_debate(g.debate_id, c=c) if g is not None and g.debate_id else None
+        if by != OWNER_ID and d is not None and d.project_id is not None:
+            raise TeamError("In a project only the Owner approves.")
         if g is None or g.state != "pending" or not g.connection:
             raise ApprovalError("That request isn't waiting for your approval any more.")
         chosen = scope_of(scope)
@@ -227,7 +253,13 @@ def decide_write(store: Store, grant_id: int, approve: bool, scope: str = "once"
 
 def revoke(store: Store, grant_id: int, by: int = OWNER_ID) -> None:
     """Revoke takes effect for every write that hasn't been checked yet, queued or waiting included."""
+    from board.project_board import action_grants, revoke_action
+
     with store.tx() as c:
+        action = next(iter(action_grants(store, "id = ?", (grant_id,), c)), None)
+        if action is not None:
+            revoke_action(store, action, by, c)
+            return
         g = store.grant(grant_id, c=c)
         if g is None or g.state != "granted" or not g.connection:
             raise ApprovalError("There is no such approval.")

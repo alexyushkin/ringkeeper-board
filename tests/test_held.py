@@ -318,7 +318,7 @@ def test_the_move_to_version_10_keeps_a_copy_and_leaves_old_seats_open_to_everyo
     conn.close()
     store = Store(path, clock=room.env.clock)
     note = store.migration_note()
-    assert note["from"] == 9 and note["to"] == SCHEMA_VERSION == 10 and "before-v10" in note["backup"]
+    assert note["from"] == 9 and note["to"] == SCHEMA_VERSION and f"before-v{SCHEMA_VERSION}" in note["backup"]
     assert note["seats_everyone_directs"] == 2
     assert {x.direct.mode for x in store.seats(room.id).values()} == {"everyone"}
     c = team.add_comment(store, team.debate_access(store, room.dana, room.id), room.id, "@code use the new price list")

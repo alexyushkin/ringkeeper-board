@@ -14,12 +14,13 @@ import re
 import secrets
 from datetime import datetime, timezone
 
-from board import live
+from board import live, project_board
 from board.brief import Brief
 from board.debates import DebateError
 from board.engine import current_result, open_steps
 from board.models import Debate, Seat, Turn
 from board.notify import status_text
+from board.projects import offered
 from board.store import OWNER_ID, Store, new_handle
 from board.team import OWNER, Access, TeamError
 from board.transitions import ENDED
@@ -97,7 +98,7 @@ def remove(a: Access, debate_id: str, seat_key: str) -> None:
 
 def _row(store: Store, where: str, args: tuple, c=None) -> dict | None:
     with store._use(c) as c:
-        r = c.execute(f"SELECT * FROM worker_keys WHERE revoked_at IS NULL AND {where}", args).fetchone()
+        r = c.execute(f"SELECT * FROM worker_keys WHERE kind = 'worker' AND revoked_at IS NULL AND {where}", args).fetchone()
     return dict(r) if r else None
 
 
@@ -177,11 +178,22 @@ def worker_next(store: Store, w: dict, instance: str, report: dict | None = None
     if d is None or seat is None:
         return {"state": "over", "session": w["debate_id"], "title": "", "seat": "", "reason": "This session was deleted."}
     base = {"session": d.id, "title": d.title, "seat": seat.label}
+    p = project_board.project(store, d.project_id)
+    if p is not None:
+        base["project"] = p.name
     if d.status in ENDED:
         return {"state": "over", **base,
                 "reason": "You stopped this session." if d.status == "stopped" else "This session is over."}
     if not _hold(store, w, instance, report):
         return {"state": "busy", **base, "reason": "Another computer runs this seat right now."}
+    if p is not None:
+        mine = offered(report.get("commands"), "agent")
+        if mine is None:
+            return {"state": "wait", **base, "reason": "This session belongs to a project, and this worker is too old for "
+                                                       "that. Update Ringkeeper Board on this computer."}
+        project_board.sync_actions(store, p, "agent", mine)
+        base["commands"] = [a.command for a in project_board.actions(store, p.id)
+                            if a.place == "agent" and a.list == "ahead"]
     turns = store.turns(d.id)
     if d.status not in ("open", "running", "in_review"):
         return {"state": "wait", **base, "reason": now_line(store, d, turns, store.clock())}
@@ -193,7 +205,8 @@ def worker_next(store: Store, w: dict, instance: str, report: dict | None = None
         return {"state": "work", **base, "step": step}
     turn = _CALL.sub(lambda _: FOR_WORKER, live.task(store, d, st, turns, seat.key))
     return {"state": "work", **base, "step": step, "turn": turn, "context": _context(store, d, seat, turns),
-            "files": _files(store, d, seat, st, turns)}
+            "files": _files(store, d, seat, st, turns),
+            **({"approvals": project_board.told_approvals(store, d, turns)} if p is not None else {})}
 
 
 def worker_post(store: Store, s, runner, w: dict, instance: str, step: str, content: str) -> dict:
