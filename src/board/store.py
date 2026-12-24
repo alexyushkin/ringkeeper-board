@@ -325,6 +325,29 @@ CREATE TABLE IF NOT EXISTS files (
     UNIQUE (owner_kind, owner_id, key, version)
 );
 CREATE INDEX IF NOT EXISTS files_owner ON files (owner_kind, owner_id, key, version);
+-- The worker program on the user's computer: each key is tied to one seat of one session, kept only as a hash.
+CREATE TABLE IF NOT EXISTS worker_keys (
+    id INTEGER PRIMARY KEY,
+    debate_id TEXT NOT NULL REFERENCES debates(id) ON DELETE CASCADE,
+    seat_key TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    created_at REAL NOT NULL,
+    revoked_at REAL,
+    instance TEXT NOT NULL DEFAULT '',
+    lease_until REAL NOT NULL DEFAULT 0,
+    seen_at REAL,
+    state TEXT NOT NULL DEFAULT '',
+    until REAL
+);
+-- One row per step a worker posted, so the same answer sent twice is taken once.
+CREATE TABLE IF NOT EXISTS worker_posts (
+    debate_id TEXT NOT NULL REFERENCES debates(id) ON DELETE CASCADE,
+    seat_key TEXT NOT NULL,
+    step TEXT NOT NULL,
+    answer TEXT NOT NULL,
+    posted_at REAL NOT NULL,
+    PRIMARY KEY (debate_id, seat_key, step)
+);
 -- Multi-seat (version 8): any number of seats per session (up to MAX_SEATS), each with its own id, found by handle.
 CREATE TABLE IF NOT EXISTS session_seats (
     id INTEGER PRIMARY KEY,

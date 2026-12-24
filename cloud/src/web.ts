@@ -335,17 +335,38 @@ const SWITCH_LABELS: [keyof Pick<DebateView["seats"][number], "givesWork" | "mus
 ];
 
 /** Each seat with its job and switches; the Owner can change them, and undo a change another seat made. */
+/** Give a Claude seat of a task session to the worker program, or take it back. */
+function workerForms(d: DebateView["debate"], s: DebateView["seats"][number]): string {
+  if (d.mode !== "tasks" || s.app !== "claude" || s.key === d.origin || s.kind === "person" || s.kind === "headless") return "";
+  const at = `/d/${escape(d.id)}/seat/${escape(s.key)}/worker`;
+  if (s.kind === "worker") {
+    return `<div class="row"><form method="post" action="${at}" data-confirm="${escape(`Make a new worker key for ${s.label}? The one it uses now stops working at once.`)}"><button class="secondary">New worker key</button></form>
+<form method="post" action="${at}/remove" data-confirm="${escape(`Take ${s.label} back from the worker? Its key stops working at once, and the seat waits for a chat.`)}"><button class="secondary">Take it back from the worker</button></form></div>`;
+  }
+  const ask = s.joinedAt != null ? ` data-confirm="${escape(`Give ${s.label} to the worker? The chat that holds it now loses the seat.`)}"` : "";
+  return `<form method="post" action="${at}"${ask} style="margin:.25rem 0"><button class="secondary">Run it with the worker on my computer</button></form>`;
+}
+
+/** The new key, shown once, with what to do with it. */
+export function workerKeyCard(v: DebateView, seat: string, key: string, base: string): string {
+  const label = v.seats.find((s) => s.key === seat)?.label ?? seat;
+  return `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">${escape(label)} is ready for the worker</h2>
+<p>On the computer with the project, in the Ringkeeper Board folder, run <code>uv run board worker add</code>. It asks for these two, and for the folder the agent may work in:</p>
+<p>Board address: <code>${escape(base)}</code></p><p>Worker key (shown only now): <code>${escape(key)}</code></p>
+<p class="muted">Then start it with <code>uv run board worker run</code>. The key runs this one seat of this one session and nothing else: it can't lead, approve or read other sessions.</p></div>`;
+}
+
 export function seatsPanel(v: DebateView): string {
   const d = v.debate;
   const owner = v.role === "Owner";
   const ended = ENDED.includes(d.status);
   const rows = v.seats.map((s) => {
-    const kind = s.kind === "person" ? "person on the board page" : s.kind === "headless" ? "runs on its own" : s.kind === "code" ? "Claude Code" : `${s.app === "gpt" ? "ChatGPT" : "Claude"} chat`;
+    const kind = s.kind === "person" ? "person on the board page" : s.kind === "headless" ? "runs on its own" : s.kind === "code" ? "Claude Code" : s.kind === "worker" ? "Claude Code, run by the worker on your computer" : `${s.app === "gpt" ? "ChatGPT" : "Claude"} chat`;
     const role = s.key === d.origin ? (d.mode === "tasks" ? "lead" : "opened it") : s.key === d.partner ? (d.mode === "tasks" ? "does the work" : "other side") : "";
     const on = SWITCH_LABELS.filter(([k]) => s[k]).map(([, , label]) => label).join(", ");
     const view = `<strong>${escape(s.label)}</strong> <span class="muted">(${escape(kind)}${role ? `, ${role}` : ""})</span>
 <div>${s.job ? `Job: “${escape(s.job)}”` : `<span class="muted">No job set.</span>`}${s.jobBy ? ` <span class="muted">· set by ${escape(s.jobBy)}${s.jobAt ? `, ${time(s.jobAt)}` : ""}</span>` : ""}</div>
-${on ? `<div class="muted" style="font-size:.9rem">${escape(on)}</div>` : ""}`;
+${on ? `<div class="muted" style="font-size:.9rem">${escape(on)}</div>` : ""}${s.kind === "worker" ? `<div style="font-size:.9rem">${escape(`Now: ${v.workers?.[s.key] ?? ""}`)}.</div>` : ""}`;
     if (!owner || ended) return `<li>${view}</li>`;
     const boxes = SWITCH_LABELS.map(([k, name, label]) => {
       const off = name === "runs_on_its_own" && !v.headless;
@@ -355,13 +376,13 @@ ${on ? `<div class="muted" style="font-size:.9rem">${escape(on)}</div>` : ""}`;
     return `<li>${view}<details><summary>Change</summary><form method="post" action="/d/${escape(d.id)}/seat/${escape(s.key)}">
 <label>Job, in your words<textarea name="job" maxlength="2000">${escape(s.job)}</textarea></label><p class="row" style="font-size:.9rem">${boxes}</p>
 ${v.headless ? "" : `<p class="muted" style="font-size:.85rem">Runs on its own needs the Docker board, which runs Claude and ChatGPT in the background. This board only works while your chats are open.</p>`}
-<p><button>Save</button></p></form>${undo}</details></li>`;
+<p><button>Save</button></p></form>${undo}${workerForms(d, s)}</details></li>`;
   }).join("");
   return `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Seats</h2><ul class="list">${rows}</ul>
 <p class="muted" style="font-size:.85rem;margin-bottom:0">Tell a chat its job in your words ("your job here is to fact-check every claim"), or ask the lead to bring in another seat. A job never approves anything or changes access.</p></div>`;
 }
 
-export function debatePage(v: DebateView, error = ""): Response {
+export function debatePage(v: DebateView, error = "", top = ""): Response {
   const d = v.debate;
   const b = d.brief;
   const list = (xs: string[]) => (xs.length ? `<ul>${xs.map((x) => `<li>${escape(x)}</li>`).join("")}</ul>` : "<p>none</p>");
@@ -376,7 +397,7 @@ export function debatePage(v: DebateView, error = ""): Response {
   const controls = ended ? "" : `<div class="card">${form}
 ${CAN.control.includes(v.role) ? buttons(d) : ""}</div>`;
   return html(d.title, `<h1 style="font-size:1.4rem">${escape(d.title)}</h1>
-${error ? `<p class="error">${escape(error)}</p>` : ""}
+${error ? `<p class="error">${escape(error)}</p>` : ""}${top}
 <div id="live" data-src="/d/${escape(d.id)}/live">${thread(v)}</div>
 ${controls}
 ${seatsPanel(v)}

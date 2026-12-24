@@ -132,6 +132,8 @@ class Board {
     return { status: res.status, body: await res.text() };
   }
 
+  private workers: Record<string, { key: string; step: string }> = {};
+
   private async webStep(step: Step): Promise<string> {
     const who = step.web ?? step.comment ?? step.accept;
     let method = step.method ?? "GET";
@@ -270,6 +272,22 @@ class Board {
     if (step.set_my_job) {
       const seat = this.seats[step.set_my_job];
       return c.setMyJob(seat.app, seat.debate, seat.handle, step.job);
+    }
+    if (step.worker_key) {
+      const seat = c.debateView(this.debates[step.debate])!.seats.find((s) => s.label === step.seat)!;
+      this.workers[step.worker_key] = { key: await c.makeWorkerKey(OWNER_ID, this.debates[step.debate], seat.key), step: "" };
+      return null;
+    }
+    if (step.worker_next) {
+      const w = this.workers[step.worker_next];
+      const got = (await c.workerNext(w.key, step.pc, { state: step.state, have: step.have ? w.step : undefined }))!;
+      if (got.step) w.step = got.step;
+      return `${got.state}: ${got.reason ?? got.turn ?? ""}`;
+    }
+    if (step.worker_post) {
+      const w = this.workers[step.worker_post];
+      const got = (await c.workerPost(w.key, step.pc, w.step, TEXTS[step.text]))!;
+      return `${got.status}: ${got.message}`;
     }
     if (step.share) {
       // share_file from the named chat: a text file, by name, into its session.

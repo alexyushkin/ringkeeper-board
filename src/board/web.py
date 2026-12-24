@@ -4,6 +4,7 @@ comment, pause, resume, stop and finalize controls. Plain server-rendered HTML."
 from __future__ import annotations
 
 import html
+import json
 import re
 from datetime import datetime
 
@@ -344,7 +345,7 @@ maxlength="120"><input name="note" placeholder="Note (optional)" maxlength="500"
 def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4, turns=None, requests=(),
                 grants=(), role: str = "Owner", files=(), image_mb: float = 5, error: str = "", seats=(),
                 pending_checks=(), viewer_id: int | None = None, headless_reason: str = "", revision: str = "",
-                version_lines=()) -> str:
+                version_lines=(), top: str = "", workers: dict | None = None) -> str:
     from board.engine import waiting_for_approval
     from board.team import CAN, COMMENT_HINT
 
@@ -402,12 +403,12 @@ conclusion.</p><form method="post" action="/d/{d.id}/extend"><div class="row">
     err = f'<p class="error">{html.escape(error)}</p>' if error else ""
     panel = files_panel(d.id, list(files), can_comment, image_mb)
     if seats:
-        panel = seats_panel(d, list(seats), owner, headless_reason) + panel
+        panel = seats_panel(d, list(seats), owner, headless_reason, workers) + panel
     delete = (f'<form method="post" action="/d/{d.id}/delete" onsubmit="return confirm(\'Delete this session for good, '
               f'with its files? Approvals stay on record.\')"><p><button class="secondary">Delete this session</button> '
               f'<span class="muted">Deletes its turns, comments, documents and files. Approvals stay on record.</span>'
               f'</p></form>') if ended and owner else ""
-    return page(d.title, f'{err}{controls}<div id="live">{live}</div>{panel}{delete}',
+    return page(d.title, f'{err}{top}{controls}<div id="live">{live}</div>{panel}{delete}',
                 refresh_url=None if ended else f"/d/{d.id}/live", owner=owner, scripts=("/static/files.js",))
 
 
@@ -451,7 +452,37 @@ def review_card(d, seats, pending: list[str], viewer_id: int | None, can_approve
     return (f'<div class="card" style="border-color:var(--accent)"><strong>{head}</strong>{lines}{buttons}{check}</div>')
 
 
-def seats_panel(d, seats, owner: bool, headless_reason: str = "") -> str:
+def _worker_forms(d, x) -> str:
+    """Give a Claude seat of a task session to the worker program, or take it back."""
+    if d.mode != "tasks" or x.app != "claude" or x.key == d.origin or x.kind in ("person", "headless"):
+        return ""
+    at, label = f"/d/{d.id}/seat/{html.escape(x.key)}/worker", x.label
+
+    def form(action: str, button: str, ask: str = "") -> str:
+        sure = f' onsubmit="return confirm({html.escape(json.dumps(ask))})"' if ask else ""
+        return (f'<form method="post" action="{action}"{sure} style="margin:.25rem 0"><button class="secondary">{button}'
+                '</button></form>')
+
+    if x.kind == "worker":
+        return (form(at, "New worker key", f"Make a new worker key for {label}? The one it uses now stops working at once.")
+                + form(f"{at}/remove", "Take it back from the worker", f"Take {label} back from the worker? Its key stops "
+                       "working at once, and the seat waits for a chat."))
+    return form(at, "Run it with the worker on my computer",
+                f"Give {label} to the worker? The chat that holds it now loses the seat." if x.joined else "")
+
+
+def worker_key_card(label: str, key: str, base: str) -> str:
+    """The new worker key, shown once, with what to do with it."""
+    e = html.escape
+    return f"""<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">
+{e(label)} is ready for the worker</h2><p>On the computer with the project, in the Ringkeeper Board folder, run
+<code>uv run board worker add</code>. It asks for these two, and for the folder the agent may work in:</p>
+<p>Board address: <code>{e(base)}</code></p><p>Worker key (shown only now): <code>{e(key)}</code></p>
+<p class="muted">Then start it with <code>uv run board worker run</code>. The key runs this one seat of this one session
+and nothing else: it can't lead, approve or read other sessions.</p></div>"""
+
+
+def seats_panel(d, seats, owner: bool, headless_reason: str = "", workers: dict | None = None) -> str:
     """Each seat with its job and switches; the Owner can change them, and undo a change another seat made."""
     from board.models import partner_of
 
@@ -460,7 +491,8 @@ def seats_panel(d, seats, owner: bool, headless_reason: str = "") -> str:
     rows = []
     for x in seats:
         kind = ("person on the board page" if x.kind == "person" else "runs on its own" if x.kind == "headless"
-                else "Claude Code" if x.kind == "code" else f"{'ChatGPT' if x.app == 'gpt' else 'Claude'} chat")
+                else "Claude Code" if x.kind == "code" else "Claude Code, run by the worker on your computer"
+                if x.kind == "worker" else f"{'ChatGPT' if x.app == 'gpt' else 'Claude'} chat")
         role = ("lead" if d.mode == "tasks" else "opened it") if x.key == d.origin else (
             ("does the work" if d.mode == "tasks" else "other side") if x.key == partner_of(d) else "")
         on = ", ".join(label for k, _, label in SWITCH_LABELS if getattr(x, k))
@@ -469,7 +501,9 @@ def seats_panel(d, seats, owner: bool, headless_reason: str = "") -> str:
                 f'<div>{f"Job: &ldquo;{e(x.job)}&rdquo;" if x.job else "<span class=muted>No job set.</span>"}'
                 f'{f" <span class=muted>· set by {e(x.job_by)}{when}</span>" if x.job_by else ""}</div>'
                 + (f'<div class="muted" style="font-size:.9rem">{e(on)}</div>' if on else "")
-                + (f'<div class="muted" style="font-size:.9rem">{e(x.wait_reason)}</div>' if x.wait_reason else ""))
+                + (f'<div class="muted" style="font-size:.9rem">{e(x.wait_reason)}</div>' if x.wait_reason else "")
+                + (f'<div style="font-size:.9rem">Now: {e((workers or {}).get(x.key, ""))}.</div>'
+                   if x.kind == "worker" else ""))
         if not owner or ended:
             rows.append(f"<li>{view}</li>")
             continue
@@ -485,7 +519,7 @@ def seats_panel(d, seats, owner: bool, headless_reason: str = "") -> str:
         rows.append(f'<li>{view}<details><summary>Change</summary><form method="post" action="/d/{d.id}/seat/{e(x.key)}">'
                     f'<label>Job, in your words<textarea name="job" maxlength="2000">{e(x.job)}</textarea></label>'
                     f'<p class="row" style="font-size:.9rem">{boxes}</p>{why}<p><button>Save</button></p></form>{undo}'
-                    '</details></li>')
+                    f'{_worker_forms(d, x)}</details></li>')
     return ('<div class="card"><strong>Seats</strong><ul>' + "".join(rows) + '</ul><p class="muted" '
             'style="font-size:.85rem;margin-bottom:0">Tell a chat its job in your words ("your job here is to '
             'fact-check every claim"), or ask the lead to bring in another seat. A job never approves anything or '

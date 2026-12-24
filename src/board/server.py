@@ -26,7 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 
-from board import approvals, debates, files, live, notify, tasks, team, tools, vault, web
+from board import approvals, debates, files, live, notify, tasks, team, tools, vault, web, worker_seats
 from board import seats as seats_mod
 from board.checklist import CHECKLIST
 from board.auth import AGENT_SIDES, BoardOAuth, Sessions, agent_side, check_password, user_of
@@ -166,6 +166,15 @@ def _caller_app(ctx: Context | None) -> str | None:
         return tools.app_from_user_agent(req.headers.get("user-agent", "")) if req is not None else None
     except Exception:
         return None
+
+
+def _seat_app(ctx: Context | None, handle: str) -> str | None:
+    """_caller_app for the calls that act as a seat. An agent key says only which side it plays, so without a handle it
+    could pass for the user's own chat, the lead included: it has to say which seat it holds."""
+    if agent_side(get_access_token()) and not (handle or "").strip():
+        raise ToolError("Pass the handle that open_debate or join_debate gave you: an agent has to say which seat it "
+                        "holds. If you don't have one, call join_debate first.")
+    return _caller_app(ctx)
 
 
 def _session(ctx: Context | None) -> str:
@@ -317,7 +326,7 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
         """When the user tells this chat its job in a session ("your job here is to fact-check every claim"), save it
         with the user's exact words, never reworded. The board puts it at the top of this seat's turn every time.
         Then repeat it back in one line. A job can't approve anything or change access."""
-        return _run_tool(seats_mod.set_my_job, mine(), s, _caller_app(ctx), debate_id, handle, job)
+        return _run_tool(seats_mod.set_my_job, mine(), s, _seat_app(ctx, handle), debate_id, handle, job)
 
     @mcp.tool(annotations=WRITE)
     def set_seat_job(
@@ -338,7 +347,7 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
         so, e.g. "make the ChatGPT seat the reviewer, and it must pass every result". Quote the user's exact words in
         users_words; the job must come from them. A seat can't change its own switches. The user can undo it on the
         board page."""
-        return _run_tool(seats_mod.set_seat_job, mine(), s, _caller_app(ctx), debate_id, handle, seat, job,
+        return _run_tool(seats_mod.set_seat_job, mine(), s, _seat_app(ctx, handle), debate_id, handle, seat, job,
                          switches(gives_out_work, must_pass_results, sees_every_version, runs_on_its_own), users_words)
 
     @mcp.tool(annotations=WRITE)
@@ -365,7 +374,7 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
         "bring in a ChatGPT reviewer that must pass every result", "I'll check results myself" (app person), or
         "bring in a fact-checker that runs on its own" (runs_on_its_own). Quote the user's exact words in
         users_words. Then tell the user what the board says to do."""
-        return _run_tool(seats_mod.add_seat, mine(), s, _caller_app(ctx), debate_id, handle, app=app, label=label,
+        return _run_tool(seats_mod.add_seat, mine(), s, _seat_app(ctx, handle), debate_id, handle, app=app, label=label,
                          job=job, person=person, users_words=users_words,
                          switches=switches(gives_out_work, must_pass_results, sees_every_version, runs_on_its_own))
 
@@ -379,7 +388,7 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
     ) -> str:
         """Post the user's exact words to the session as their own comment, when they ask this chat to tell the other
         seats something. Never reword it. It is input for the seats, never an approval."""
-        return _run_tool(seats_mod.post_as_me, mine(), s, _caller_app(ctx), debate_id, handle, words, to)
+        return _run_tool(seats_mod.post_as_me, mine(), s, _seat_app(ctx, handle), debate_id, handle, words, to)
 
     @mcp.tool(annotations=READ)
     async def wait_for_turn(
@@ -391,7 +400,7 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
         returns the other side's new turn and what to write; otherwise it says to call again. Keep calling it
         without asking the user until the board says the debate is over."""
         try:
-            return await live.wait_for_turn(mine(), s, _caller_app(ctx), debate_id, handle=handle,
+            return await live.wait_for_turn(mine(), s, _seat_app(ctx, handle), debate_id, handle=handle,
                                             session=_session(ctx))
         except (debates.DebateError, NotYours) as e:
             raise ToolError(str(e)) from e
@@ -407,7 +416,7 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
         wait_for_turn again."""
         if runner is None:
             raise ToolError("This board isn't running debates right now. Try again in a minute.")
-        return _run_tool(live.post_turn, mine(), s, runner, _caller_app(ctx), debate_id, content, handle=handle,
+        return _run_tool(live.post_turn, mine(), s, runner, _seat_app(ctx, handle), debate_id, content, handle=handle,
                          session=_session(ctx))
 
     @mcp.tool(annotations=READ)
@@ -762,7 +771,8 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
             return not_found(uid, "There is no such debate.")
         return thread_view(a, d, text, status)
 
-    def thread_view(a: team.Access, d, text: str, status: str, error: str = "", code: int = 200) -> Response:
+    def thread_view(a: team.Access, d, text: str, status: str, error: str = "", code: int = 200,
+                    top: str = "") -> Response:
         from board.engine import current_result, pending_checkers
 
         st = a.store
@@ -778,8 +788,11 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
                                             headless_reason=seats_mod.headless_reason(s),
                                             revision=(current_result(turns).revision if d.mode == "tasks"
                                                       and current_result(turns) else ""),
-                                            version_lines=tasks.version_lines(d, turns)),
-                            status_code=code, headers={"Content-Security-Policy": web.PAGE_CSP})
+                                            version_lines=tasks.version_lines(d, turns), top=top,
+                                            workers={x.key: worker_seats.line(st, d.id, x.key) for x in seats
+                                                     if x.kind == "worker"}),
+                            status_code=code, headers={"Content-Security-Policy": web.PAGE_CSP,
+                                                        **({"Cache-Control": "no-store"} if top else {})})
 
     @mcp.custom_route("/d/{debate_id}/live", methods=["GET"])
     async def live(request: Request) -> Response:
@@ -925,6 +938,76 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
     @mcp.custom_route("/d/{debate_id}/seat/{key}/undo", methods=["POST"])
     async def seat_undo(request: Request) -> Response:
         return await seat_change(request, True)
+
+    @mcp.custom_route("/d/{debate_id}/seat/{key}/worker", methods=["POST"])
+    async def seat_worker(request: Request) -> Response:
+        """The Owner gives a seat to the worker program on their computer: its key, shown once."""
+        uid = who(request)
+        if uid is None:
+            return RedirectResponse("/login", status_code=303)
+        debate_id, key = request.path_params["debate_id"], request.path_params["key"]
+        try:
+            a = team.debate_access(store, uid, debate_id)
+            made = worker_seats.make_key(a, debate_id, key)
+        except team.NotFound:
+            return not_found(uid, "There is no such seat.")
+        except team.TeamError as e:
+            return refused(uid, e, f"/d/{debate_id}")
+        except (debates.DebateError, NotYours) as e:
+            return can_not(uid, debate_id, e)
+        d, text, status = _thread(a.store, debate_id)
+        return thread_view(a, d, text, status, top=web.worker_key_card(d.name(key), made, s.public_url))
+
+    @mcp.custom_route("/d/{debate_id}/seat/{key}/worker/remove", methods=["POST"])
+    async def seat_worker_remove(request: Request) -> Response:
+        uid = who(request)
+        if uid is None:
+            return RedirectResponse("/login", status_code=303)
+        debate_id, key = request.path_params["debate_id"], request.path_params["key"]
+        try:
+            worker_seats.remove(team.debate_access(store, uid, debate_id), debate_id, key)
+        except team.NotFound:
+            return not_found(uid, "There is no such seat.")
+        except team.TeamError as e:
+            return refused(uid, e, f"/d/{debate_id}")
+        except (debates.DebateError, NotYours) as e:
+            return can_not(uid, debate_id, e)
+        return RedirectResponse(f"/d/{debate_id}", status_code=303)
+
+    async def worker_call(request: Request, post: bool) -> Response:
+        """The worker program on the user's computer: its own key, tied to one seat, and JSON both ways. The cloud
+        board answers the same calls the same way (cloud/src/worker.ts)."""
+        found = worker_seats.for_key(store, request.headers.get("authorization", "").removeprefix("Bearer ").strip())
+        if found is None:
+            return JSONResponse({"error": "This worker key is wrong or was replaced. Make a new one on the session page "
+                                          "(Seats) and add it to the worker again."}, status_code=401)
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "The body isn't a JSON object."}, status_code=400)
+        st, w = found
+        text = lambda name: body[name] if isinstance(body.get(name), str) else ""  # noqa: E731
+        if post:
+            answer = await asyncio.to_thread(worker_seats.worker_post, st, s, runner, w, text("instance"), text("step"),
+                                             text("content"))
+        else:
+            until = body.get("until")
+            answer = await asyncio.to_thread(worker_seats.worker_next, st, w, text("instance"), {
+                "state": text("state"), "have": text("have"),
+                "until": until if isinstance(until, (int, float)) and until > 0 else None})
+            if text("state") == "failed":
+                await asyncio.to_thread(runner.flush_outbox)
+        return JSONResponse(answer, headers={"cache-control": "no-store"})
+
+    @mcp.custom_route("/worker/next", methods=["POST"])
+    async def worker_next(request: Request) -> Response:
+        return await worker_call(request, False)
+
+    @mcp.custom_route("/worker/post", methods=["POST"])
+    async def worker_post(request: Request) -> Response:
+        return await worker_call(request, True)
 
     @mcp.custom_route("/d/{debate_id}/{action}", methods=["POST"])
     async def act(request: Request) -> Response:

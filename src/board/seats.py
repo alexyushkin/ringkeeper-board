@@ -332,6 +332,8 @@ def page_undo_job(store: Store, a: Access, debate_id: str, key: str) -> None:
     if seat is None or seat.job_undo is None:
         raise DebateError("There is nothing to undo for this seat.")
     before = json.loads(seat.job_undo)
+    if seat.kind == "worker":
+        before["kind"] = "worker"
     owner = st.owner_name()
     with st.tx() as c:
         st.set_seat(debate_id, key, c=c, **before, job_by=owner, job_at=st.clock(), job_undo=None)

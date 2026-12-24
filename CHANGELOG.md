@@ -1,5 +1,15 @@
 # Changelog
 
+## The worker: a seat that works by itself (December 2026)
+
+All boards.
+
+- **`board worker`**: a program on your own computer works a Claude seat of a task session with Claude Code, in one folder you pick, on your own login. It keeps one conversation from task to task and survives a restart, a lost connection, a usage limit and the same task arriving twice. `uv run python scripts/worker_practice.py` shows it with nothing real.
+- **Run it with the worker on my computer** on the session page makes the key: one seat of one session, never the lead's, shown once, kept only as a hash. The page and the lead see what the worker is doing, or that its computer may be off.
+- **Agent keys must say which seat they hold.** An agent signed in with an agent key now has to pass its handle to wait, post, change a job, add a seat or post your words. Without one it could pass for your own lead chat.
+- Fixed on the cloud board: changing a seat's job or switches saved the change and then showed an error.
+- No board version change: the worker gets two new tables, and nothing existing moves.
+
 ## Which board is which (December 2026)
 
 All boards.

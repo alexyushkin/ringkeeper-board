@@ -55,6 +55,8 @@ def seat_label(seat: Seat | None, key: str, mine: bool = False) -> str:
     name = seat.label if seat is not None and seat.label else key_name(key)
     if seat is not None and seat.kind == "person":
         return f"{name} on the board page"
+    if seat is not None and seat.kind == "worker":
+        return f"the worker for {name}"
     if seat is not None and seat.headless:
         return f"{name} (the board runs it on its own)"
     if seat is None or not seat.joined:
@@ -252,7 +254,8 @@ def join(store: Store, s: Settings, caller_app: str | None, debate_id: str = "",
             raise LiveError(f"Debate {d.id} has no seat \"{seat.strip()}\". Its seats: "
                             + ", ".join(f'"{x.label}"' for x in every) + ".")
         if target.app != me or not joinable(target):
-            whose = ("a person on the board page" if target.kind == "person" else "the board itself"
+            whose = ("a person on the board page" if target.kind == "person"
+                     else "the worker program on the user's computer" if target.kind == "worker" else "the board itself"
                      if target.kind == "headless" else f"a {key_name(target.app)} chat")
             raise LiveError(f"The seat \"{target.label}\" is for {whose}, not this {DISPLAY[me]} chat.")
         if target.key == d.origin:
@@ -576,6 +579,11 @@ def _check_seat(store: Store, s: Settings, notifier, d: Debate, st: Step, seat: 
         return True
     if seat.joined and seat.nudged_for != len(turns) and away >= s.live_nudge and silent >= s.live_nudge:
         store.set_seat(d.id, st.author, nudged_for=len(turns))
+        if seat.kind == "worker":
+            _notify(store, notifier, f"nudge:{d.id}:{st.author}:{len(turns)}", f"The worker isn't running: {d.title}",
+                    f"{name} has work, but its worker hasn't asked the board for {s.live_nudge // 60} minutes. Turn that "
+                    "computer on, or start the worker there.", s, d.id)
+            return False
         _notify(store, notifier, f"nudge:{d.id}:{st.author}:{len(turns)}", f"Your {name} chat stopped: {d.title}",
                 f"It's your {name} chat's turn, but it stopped checking the board. Open it and say: continue the "
                 f"board debate {d.id}."
@@ -628,6 +636,10 @@ def status_line(store: Store, d: Debate, st: Step | None) -> str | None:
         return None
     seat = seats.get(st.author)
     job = step_job(st)
+    if seat is not None and seat.kind == "worker":
+        from board import worker_seats
+
+        return f"{seat.label}: {worker_seats.line(store, d.id, seat.key)}."
     if seat is None or (not seat.joined and joinable(seat)):
         return f"Waiting for {seat_label(seat, st.author)}: open it and say \"join the board debate {d.id}\"."
     who = seat_label(seat, st.author)
