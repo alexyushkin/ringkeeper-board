@@ -347,3 +347,12 @@ Production deploys of the cloud board (`ringkeeper-board` on Cloudflare), newest
 - **Not seen:** the `board_migrated` line, because the live log missed it, so the counts (the 6 leftover seat rows should be gone) are not confirmed. The record is kept in the board's `meta` table as `migration_v9`.
 - **Not checked live:** the project page (needs the owner's sign-in), a real runner and a real second account.
 - **Roll back the code:** `npx wrangler rollback 9a2b5a02-e5e4-4278-b8f1-c6e60a3ee2af` (in `cloud/`). The old code ignores the new tables and columns, so the data does not need restoring, but it also ignores the project rules, so stop any runner first.
+
+### 2026-12-24: Grok can hold a seat on the online board (PR 29), board version stays 9 (cloud)
+
+- **Live before:** Worker version `dd5634d8-bf2a-4ede-9122-35058a1746fc`, board version 9.
+- **Deployed:** `main` at `04041cc`, at 2026-12-24T19:30Z, as Worker version `cfbdebb7-0e19-4326-8ab8-82dccf6806df`. Only the online board: the Python board's part (PR 30) was not merged yet. No change to stored data.
+- **Checked first:** all four CI checks passed on the PR, and the merged `cloud/` was the same as the tested branch. On a temporary copy (`ringkeeper-board-bench`, deleted afterwards with its sign-in storage), all 69 end-to-end checks passed, and a debate and a three-app session with a Grok checker ran with pretend chats: at most 4 ms of computing time per recorded request in the Worker and 15 ms in the board's storage. The recording missed some requests in the first of the two runs. The copy didn't have the small fix that came after it (a comment sent to Grok says "to Grok").
+- **Checks after the deploy:** the smoke suite's checks without sign-in all passed; made-up keys were refused (401) by `/runner/next`, `/runner/start`, `/runner/done`, `/worker/next`, `/worker/post`, `/agent/mcp` and `/grants/check`; `list_debates` through the real connector answered. The four secrets are still set.
+- **Not tested:** a real Grok chat (its usage limit was reached). Planned for 2026-12-30: how long it waits, whether it keeps taking turns, whether it asks before each post, and under which name the Grok Bot app signs in.
+- **Roll back the code:** `npx wrangler rollback dd5634d8-bf2a-4ede-9122-35058a1746fc` (in `cloud/`). The old code doesn't know Grok, so stop any session with a Grok seat first.
