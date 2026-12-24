@@ -274,7 +274,17 @@ All three priced; the spend is the user's call.
   check(!!reviewed && look.text.includes("task 2"), "the lead reviews task 2 while task 1 goes on");
   await call(claude, "post_turn", { debate_id: sid, handle: leads, content: `## Reviewed\n${reviewed}\n\n## Verdict\naccept\n\n## Notes\nMeets the criteria.\n` });
   check((await ask(1, "next", { state: "idle", commands: [] })).state === "wait", "task 3 waits for task 1");
-  await ask(0, "post", { step: w1.step, content: answer });
+  // The first worker asks, the lead passes it on, and the answer from the page reaches the worker.
+  check((await ask(0, "post", { step: w1.step, content: "## Question\nShould the export have prices with cents?\n\n## Why it matters\nThe format depends on it. I would write cents.\n" })).status === "posted", "a worker posts a question");
+  const asked = await call(claude, "wait_for_turn", { debate_id: sid, handle: leads });
+  check(asked.text.includes("prices with cents") && asked.text.includes("## Answers\ntask 1, question 1"), "the lead gets the question");
+  await call(claude, "post_turn", { debate_id: sid, handle: leads, content: "## Answers\ntask 1, question 1\n\n## Pass to the user\nThe brief doesn't say.\n" });
+  check((await (await page(`/d/${sid}`)).text()).includes("Export has a question for you"), "the page shows the question that was passed on");
+  const saidIt = await page(`/d/${sid}/answer`, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ task: "1", question: "1", text: "Yes, always two digits." }) });
+  check(saidIt.status === 303, "the user answers on the page");
+  const w1b = await ask(0, "next", { state: "idle", commands: [] });
+  check(w1b.state === "work" && w1b.step !== w1.step && w1b.turn.includes("always two digits"), "the worker goes on with the answer");
+  await ask(0, "post", { step: w1b.step, content: answer });
   const look1 = await call(claude, "wait_for_turn", { debate_id: sid, handle: leads });
   await call(claude, "post_turn", { debate_id: sid, handle: leads, content: `## Reviewed\n${look1.text.match(/## Reviewed\n(v\d+-[0-9a-f]{12})/)?.[1]}\n\n## Verdict\naccept\n\n## Notes\nMeets the criteria.\n` });
   const w3 = await ask(1, "next", { state: "idle", commands: [] });

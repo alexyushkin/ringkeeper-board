@@ -10,6 +10,7 @@ import { envChanged, envLabel, envMismatch, person, scopeLabel, scopeMeans } fro
 import { CAN, COMMENT_HINT, ROLES } from "./team";
 import type { Role } from "./team";
 import { commentLabel } from "./rules";
+import { canDirect } from "./direct";
 import type { Check, Grant } from "./grants";
 
 export const escape = (value: string) => String(value).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -62,7 +63,7 @@ drop.addEventListener("drop",function(ev){put(ev.dataTransfer&&ev.dataTransfer.f
 document.addEventListener("paste",function(ev){var t=ev.target;if(t&&(t.tagName==="TEXTAREA"||t.tagName==="INPUT"))return;var f=ev.clipboardData&&ev.clipboardData.files;if(f&&f.length){ev.preventDefault();put(f);}});}
 document.querySelectorAll("time[datetime]").forEach(function(t){t.textContent=new Date(t.getAttribute("datetime")).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"});});
 var live=document.getElementById("live");
-if(live&&live.dataset.src){setInterval(function(){if(live.contains(document.activeElement))return;fetch(live.dataset.src,{credentials:"same-origin"}).then(function(r){return r.ok?r.text():null}).then(function(t){if(t!==null&&t!==live.innerHTML){live.innerHTML=t;live.querySelectorAll("time[datetime]").forEach(function(x){x.textContent=new Date(x.getAttribute("datetime")).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"});});}}).catch(function(){});},10000);}`;
+if(live&&live.dataset.src){setInterval(function(){if(live.contains(document.activeElement)||[].some.call(live.querySelectorAll("textarea"),function(x){return x.value!==x.defaultValue}))return;fetch(live.dataset.src,{credentials:"same-origin"}).then(function(r){return r.ok?r.text():null}).then(function(t){if(t!==null&&t!==live.innerHTML){live.innerHTML=t;live.querySelectorAll("time[datetime]").forEach(function(x){x.textContent=new Date(x.getAttribute("datetime")).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"});});}}).catch(function(){});},10000);}`;
 
 /** A turn's text, escaped, with its markdown headings shown in bold. */
 const body = (text: string) => escape(text).replace(/^#{1,4}\s+(.+)$/gm, "<strong>$1</strong>");
@@ -148,6 +149,9 @@ function heading(t: { kind: string; round: number; author: string; role: string;
     case "signoff": return `${who}'s sign-off: ${t.sections.Verdict ?? ""}`;
     case "task": return `Task ${t.round}, from ${who}`;
     case "result": return `${who}'s result for task ${t.round}${v ? `, version ${v}` : ""}${t.revision && current && t.revision !== current ? " (not current)" : ""}`;
+    case "question": return `${who}'s question in task ${t.round}`;
+    case "answer": return t.author === "user" ? `${(t.sections.By || "you").replace(/^\w/, (c) => c.toUpperCase())} answered the question in task ${t.round}` : `${who}'s answer in task ${t.round}`;
+    case "passed": return `${who} passed the question in task ${t.round} to you`;
     default: return `${who}'s review of task ${t.round}: ${t.sections.Verdict ?? ""}`;
   }
 }
@@ -229,6 +233,22 @@ function tasksCard(v: DebateView, name: (k: string) => string): string {
   return `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Tasks</h2><ul class="list" style="overflow-wrap:anywhere">${rows}</ul></div>`;
 }
 
+/** A question a task waits for. The user can answer it at any time: it needs them only once the lead passed it on. */
+function questionCard(v: DebateView, t: TaskView, name: (k: string) => string): string {
+  const q = t.question!;
+  const seat = v.seats.find((s) => s.key === t.seat);
+  const may = v.role === "Owner" || (v.role === "Approver" && !!seat && canDirect({ userId: v.viewerId, role: v.role }, seat.direct));
+  const mine = q.passed !== null;
+  const who = escape(name(t.seat));
+  const quote = (text: string) => `<div class="turn" style="border-left:3px solid var(--line);padding-left:.75rem">${body(text)}</div>`;
+  return `<div class="card"${mine ? ` style="border-color:var(--accent)"` : ""}><h2 style="font-size:1.1rem;margin-top:0">Task ${t.n}: ${mine ? (may ? `${who} has a question for you` : `${who}'s question waits for an answer`) : `${who} asked a question`}</h2>
+${mine ? "" : `<p class="muted">${escape(name(v.debate.origin))} has it now and answers it, or passes it to you.${may ? " You can also answer it here." : ""}</p>`}${quote(q.text)}
+<p class="muted" style="margin-bottom:.25rem">Why it matters:</p>${quote(q.why)}
+${q.passed ? `<p class="muted" style="margin-bottom:.25rem">${escape(name(v.debate.origin))} couldn't answer it:</p>${quote(q.passed)}` : ""}
+${may ? `<form method="post" action="/d/${escape(v.debate.id)}/answer"><input type="hidden" name="task" value="${t.n}"><input type="hidden" name="question" value="${q.n}"><label style="display:block;margin-top:1rem">Your answer<textarea name="text" required maxlength="4000"></textarea></label><p><button>Send the answer</button></p></form>
+<p class="muted" style="font-size:.85rem">Only this task waits for it. An answer approves nothing: approvals have their own buttons. Don't write passwords or keys here.</p>` : `<p class="muted">Only the Owner, or an Approver who can direct ${who}, can answer it.</p>`}</div>`;
+}
+
 /** A result being checked, or flagged for the user: Accept anyway, Send back, and a person seat's own check. */
 function reviewCard(v: DebateView, p: Piece, name: (k: string) => string, canApprove: boolean): string {
   const id = escape(v.debate.id);
@@ -292,7 +312,9 @@ ${a!.leadNotes ? `<p class="muted">Your ${escape(name(d.origin))} chat reviewed 
 ${canApprove ? `<form method="post" action="/d/${escape(d.id)}/approve">${n ? `<input type="hidden" name="task" value="${n}">` : ""}<label>Optional note for the chats<textarea name="note" maxlength="1000"></textarea></label>
 <p class="row"><button>Approve</button> <button class="secondary" formaction="/d/${escape(d.id)}/decline">Decline</button></p></form>
 <p class="muted">Only the Owner or this client's Approver can approve these. The chats cannot, and a comment saying "approved" doesn't count.</p>` : WAIT_FOR_APPROVER}</div>`).join("");
-  const review = cards.filter((p) => p.status === "in_review" || p.status === "flagged").map((p) => reviewCard(v, p, name, canApprove)).join("");
+  const questions = (v.tasks ?? []).filter((t) => t.question).sort((a, b) => Number(b.question!.passed !== null) - Number(a.question!.passed !== null)).map((t) => questionCard(v, t, name)).join("");
+  const asks = new Set((v.tasks ?? []).filter((t) => t.question).map((t) => t.n));
+  const review = cards.filter((p) => (p.status === "in_review" || p.status === "flagged") && !asks.has(p.n)).map((p) => reviewCard(v, p, name, canApprove)).join("");
   const word = d.mode === "tasks" && d.status === "running" ? "Working" : STATUS_WORDS[d.status];
   const back = `/d/${d.id}`;
   const requests = v.requests.map((g) => requestCard(g, back, canApprove)).join("");
@@ -300,7 +322,7 @@ ${canApprove ? `<form method="post" action="/d/${escape(d.id)}/approve">${n ? `<
   const actions = (v.actions ?? []).filter((g) => g.state === "pending").map((g) => [g, cards.find((p) => p.approval && `turn:${p.approval.turnId}` === g.source)] as const).map(([g, p]) => actionCard(g, back, v.role === "Owner", p?.approval?.result ?? "", p?.title)).join("");
   const done = (v.actions ?? []).filter((g) => g.state !== "pending");
   const history = inProject && done.length ? `<div class="card"><h2 style="font-size:1.05rem;margin-top:0">Actions you decided on</h2><ul class="list">${done.map((g) => actionRow(g, back, "", v.role === "Owner")).join("")}</ul></div>` : "";
-  return `${requests}${review}${actions}${approval}${grants}${history}<div class="card"><p style="margin-top:0"><span class="pill">${escape(word)}</span> ${escape(reason)}</p>
+  return `${requests}${questions}${review}${actions}${approval}${grants}${history}<div class="card"><p style="margin-top:0"><span class="pill">${escape(word)}</span> ${escape(reason)}</p>
 ${v.outcome && d.status === "done" ? `<p><strong>${escape(v.outcome)}</strong></p>` : ""}
 <ul>${seats}</ul><p class="muted">${d.mode === "tasks" ? `Task session, up to ${d.settings.maxRounds} task(s)` : `Up to ${d.settings.maxRounds} round(s)`}. Started ${time(d.createdAt)} from ${escape(name(d.origin))}.</p>
 ${v.heldCount ? `<p><strong>${v.heldCount} message${v.heldCount === 1 ? "" : "s"} held</strong> <span class="muted">See below which seat didn't get it, and why.</span></p>` : ""}

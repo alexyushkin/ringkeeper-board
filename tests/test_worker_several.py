@@ -279,3 +279,41 @@ def test_a_setup_from_before_there_could_be_several_goes_on(home):
     assert not (worker.home() / "state.json").exists()
     w.tick()
     assert w.board.posts == [RESULT] and worker.Worker(seats[0], board=w.board, claude=["x"]).st.session == "s-1"
+
+
+# --- a question in the middle of a task ---------------------------------------------------------------------------
+
+
+def test_a_question_is_posted_and_its_answer_goes_on_in_the_same_conversation(home):
+    question = "## Question\nShould the export have prices with cents?\n\n## Why it matters\nThe format depends on it.\n"
+
+    class Asked(FakeBoard):
+        """Its first post is a question; the seat waits until somebody answers, then gets the task again with the answer."""
+
+        answer = ""
+
+        def next(self, state, have="", until=None, commands=None):
+            got = super().next(state, have, until, commands)
+            if len(self.posts) == 1 and not self.answer:
+                return {"state": "wait", "session": "d00000000", "title": "Menu export", "seat": self.seat,
+                        "reason": "Export asked a question."}
+            return {**got, "turn": f"Your question was answered: {self.answer}\n\n{got['turn']}"} if len(self.posts) == 1 else got
+
+    board = Asked("Export", steps=2)
+    cfg = seat(home, 1)
+    (home / "cc" / "script.json").write_text(json.dumps([{"do": "ok", "text": question}, {"do": "ok", "text": RESULT}]), "utf-8")
+    w = worker.Worker(cfg, board=board, claude=[sys.executable, str(FAKE)], poll=0.02)
+    wait_for(lambda: w.tick() is not None and len(board.posts) == 1)
+    for _ in range(5):
+        w.tick()  # nothing runs while it waits
+    calls = lambda: [json.loads(x) for x in (home / "cc" / "calls.jsonl").read_text("utf-8").splitlines()]  # noqa: E731
+    assert board.posts == [question.strip()] or board.posts == [question]
+    assert len(calls()) == 1
+    board.answer = "Yes, two digits."
+    # The computer was off in between: a new start of the worker goes on in the same conversation.
+    w = worker.Worker(cfg, board=board, claude=[sys.executable, str(FAKE)], poll=0.02)
+    wait_for(lambda: w.tick() is not None and len(board.posts) == 2)
+    first, second = calls()
+    assert second["args"][second["args"].index("--resume") + 1] == first["args"][first["args"].index("--session-id") + 1]
+    assert "Yes, two digits." in second["prompt"]
+    assert "you may post a question" in first["prompt"].replace("\n  ", " ")
