@@ -2,7 +2,7 @@
 // worker key (made on the session page), which is tied to one seat of one session: it can't lead, approve, or read
 // anything else. The Python board answers the same calls the same way (src/board/server.py).
 //
-//   POST /worker/next  {"instance", "state": "idle|working|limit|failed", "until": <unix seconds>, "have": "<step>",
+//   POST /worker/next  {"instance", "state": "idle|working|queued|limit|failed", "until": <unix seconds>, "have": "<step>",
 //                       "commands": ["npm test"]}  (what the owner allowed on that computer; needed in a project)
 //     -> {"state": "work|wait|busy|over", "session", "title", "seat", "reason", "step", "turn", "context", "files",
 //         "project", "commands", "approvals"}  (the last three only in a project)

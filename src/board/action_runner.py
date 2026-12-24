@@ -520,10 +520,11 @@ def add(args) -> int:
                 lines.append(line)
             if not lines and old:
                 lines = [f"{n} = {c}" for n, c in old.commands.items()]
-        if old and old.key != key:  # a new key for the project is for all its folders
-            for p in others:
-                if (p.board, p.key) == (old.board, old.key):
-                    p.board, p.key = address, key
+        same = [p for p in others if old and old.key != key and (p.board, p.key) == (old.board, old.key)]
+        if same and _ask(f"Is that a new key for the same project? Its other folders use the old one: {', '.join(p.folder for p in same)}. "
+                         "(yes/no) ").lower() in ("y", "yes"):
+            for p in same:
+                p.board, p.key = address, key
         rest = [p for p in others if (p.board, p.key) == (address, key)]
         try:
             source = git_folder(folder)

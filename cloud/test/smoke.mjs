@@ -249,6 +249,41 @@ All three priced; the spend is the user's call.
   check((await page(`/contexts/${ctxId}/delete`, { method: "POST" })).status === 303, "a saved context can be deleted from the page");
   check(!(await (await page("/contexts")).text()).includes("Website numbers"), "and it is gone");
 
+  // Several tasks at once: two seats worked by the worker program, side by side, and a task that waits for another.
+  const several = await call(claude, "open_debate", { title: "Menu export", brief: BRIEF, mode: "tasks", other_app: "claude", other_label: "Export" });
+  const sid = several.text.match(/Task session (d[0-9a-f]{8})/)?.[1];
+  const leads = several.text.match(/h-[0-9a-f]+/)?.[0];
+  const second = await call(claude, "add_seat", { debate_id: sid, app: "claude", label: "Demo site", users_words: "add a worker for the demo site", handle: leads });
+  check(!!sid && !second.error, `Claude opens a session with two Claude workers (${sid})`);
+  const seatKeys = [...new Set([...(await (await page(`/d/${sid}`)).text()).matchAll(new RegExp(`/d/${sid}/seat/([a-z0-9]+)/worker"`, "g"))].map((m) => m[1]))];
+  const workerKeys = [];
+  for (const k of seatKeys) workerKeys.push((await (await page(`/d/${sid}/seat/${k}/worker`, { method: "POST" })).text()).match(/rbw_[0-9a-f]{64}/)?.[0]);
+  check(workerKeys.length === 2 && workerKeys.every(Boolean), "each worker seat gets a key of its own");
+  const ask = async (i, path, body) => (await fetch(`${base}/worker/${path}`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${workerKeys[i]}` }, body: JSON.stringify({ instance: "pc-smoke", ...body }) })).json();
+  const one = (what, who, waits = "") => `## Task\n${what}, exactly as the brief describes it.\n\n## For\n${who}\n\n${waits && `## Waits for\n${waits}\n\n`}## Acceptance criteria\n- it does what the brief says\n\n`;
+  const given = await call(claude, "post_turn", { debate_id: sid, handle: leads, content: one("Write the export", "Export") + one("Draw the demo page", "Demo site") + one("Show the export on the demo page", "Demo site", "task 1") });
+  check(!given.error, "the lead gives out three tasks in one post");
+  const [w1, w2] = [await ask(0, "next", { state: "idle", commands: [] }), await ask(1, "next", { state: "idle", commands: [] })];
+  check(w1.state === "work" && w2.state === "work" && w1.step !== w2.step, "both workers get their task at the same time");
+  const quiet = await ask(0, "next", { state: "working", have: w1.step, commands: [] });
+  check(quiet.state === "work" && !quiet.turn, "a sign of life gets a short answer");
+  const answer = "## Result\nDone as asked, with the test output. It is ready for a look.\n\n## Needs approval\n- none\n";
+  check((await ask(1, "post", { step: w2.step, content: answer })).status === "posted", "the second worker answers first");
+  const look = await call(claude, "wait_for_turn", { debate_id: sid, handle: leads });
+  const reviewed = look.text.match(/## Reviewed\n(v\d+-[0-9a-f]{12})/)?.[1];
+  check(!!reviewed && look.text.includes("task 2"), "the lead reviews task 2 while task 1 goes on");
+  await call(claude, "post_turn", { debate_id: sid, handle: leads, content: `## Reviewed\n${reviewed}\n\n## Verdict\naccept\n\n## Notes\nMeets the criteria.\n` });
+  check((await ask(1, "next", { state: "idle", commands: [] })).state === "wait", "task 3 waits for task 1");
+  await ask(0, "post", { step: w1.step, content: answer });
+  const look1 = await call(claude, "wait_for_turn", { debate_id: sid, handle: leads });
+  await call(claude, "post_turn", { debate_id: sid, handle: leads, content: `## Reviewed\n${look1.text.match(/## Reviewed\n(v\d+-[0-9a-f]{12})/)?.[1]}\n\n## Verdict\naccept\n\n## Notes\nMeets the criteria.\n` });
+  const w3 = await ask(1, "next", { state: "idle", commands: [] });
+  check(w3.state === "work" && w3.turn.includes("Show the export"), "once task 1 is accepted, task 3 starts");
+  const three = await (await page(`/d/${sid}`)).text();
+  check(three.includes("Show the export on the demo page") && three.includes("Write the export"), "the session page lists the tasks");
+  await page(`/d/${sid}/stop`, { method: "POST" });
+  check((await ask(0, "next", { state: "idle", commands: [] })).state === "over", "Stop reaches the workers");
+
   // Grok holds a seat like the other two; an app the board doesn't know holds none.
   const grok = await signIn("Grok");
   const tools = (await rpc(claude, "tools/list")).json.result?.tools ?? [];

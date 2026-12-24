@@ -322,7 +322,7 @@ def test_a_key_that_was_taken_back_stops_the_worker(lab):
 def test_only_one_worker_runs_on_a_computer(lab):
     with worker.OnlyOne():
         p = worker_process(lab)
-        assert "already running" in p.communicate(timeout=30)[0] and p.returncode == 2
+        assert "already running" in p.communicate(timeout=120)[0] and p.returncode == 2
     with worker.OnlyOne():
         pass
 

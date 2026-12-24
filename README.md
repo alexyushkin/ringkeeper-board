@@ -35,13 +35,25 @@ If Claude or ChatGPT was connected before Grok was added and doesn't offer Grok,
 
 ### Tasks: one chat assigns work, the other does it
 
-Say "have Claude do this and check the result" (or the other way round). Your chat leads: it writes a task with acceptance criteria, your chat in the other app (brought in the same way, with "join the board debate") does the work with its own files and tools, and the lead reviews the result: accept and assign the next task, send it back (at most twice), or stop. Up to 5 tasks per session by default (at most 10), without reconnecting the chats.
+Say "have Claude do this and check the result" (or the other way round). Your chat leads: it writes a task with acceptance criteria, your chat in the other app (brought in the same way, with "join the board debate") does the work with its own files and tools, and the lead reviews the result: accept and assign the next task, send it back (at most twice), or stop. Up to 5 tasks per session by default (at most 30 on the online board, 10 on the others), without reconnecting the chats.
 
 Anything that would spend money, contact anyone outside, or change production systems is listed under "Needs approval". The lead reviews the result first; only if it accepts does the session wait for you: your phone gets an alert and the board page shows Approve and Decline, with the lead's assessment. Approved: the worker does those actions and reports back. Declined: the lead decides what's next. Only you can approve; the lead chat can't. In task mode no fresh copy ever stands in, since a copy can't do your real work; a quiet chat just gets you a reminder.
 
+### Several tasks at the same time (online board)
+
+One session can have several workers, each on its own task. Example: one Claude Code works on your export package, another on the demo site.
+
+1. In your Claude chat: "Lead a task session for the menu export. One Claude Code does the export, a second one does the demo site." The lead opens the session and adds the seats.
+2. The lead gives out several tasks in one post. Each names the seat that does it and, if needed, the task it waits for: "the demo page needs the new export first".
+3. Each task has its own results, checks and approvals, so an approval you haven't decided yet holds up only that task and what waits for it. The other seats go on.
+
+"Waits for task 1" means the lead accepted task 1 and what you approved for it, such as publishing, finished well. If task 1 ends without that, the lead decides: drop the waiting task, start it anyway, or give out something else. A seat finishes one task before it starts its next. A session has at most 30 tasks (5 unless the lead sets another number) and 8 seats, and its page lists every task with who has it and what it waits for.
+
+Sessions opened before this version finish the old way, one task at a time. The Docker board and the desktop app still work one task at a time; they get this later.
+
 ### Give each chat a job
 
-A task session can have more than two seats (four by default, `MAX_SEATS`), and each seat's job is whatever you tell it, in your own words. No list of roles: "review every result against the spec", "fact-check every claim with real sources", "edit for plain English" or "translate to Russian" all work, and so does a job nobody thought of.
+A task session can have more than two seats (up to eight on the online board and four on the others, unless you change `MAX_SEATS`), and each seat's job is whatever you tell it, in your own words. No list of roles: "review every result against the spec", "fact-check every claim with real sources", "edit for plain English" or "translate to Russian" all work, and so does a job nobody thought of.
 
 Example: this Claude chat leads, Claude Code does the work, a ChatGPT chat fact-checks and another Claude chat reviews.
 
@@ -134,11 +146,18 @@ What it can't do:
 
 ### The worker: a seat that works by itself
 
-A Claude chat or Claude Code only does board work while someone keeps it going. The worker is a small program on your own computer that does it for you: it asks the board every 15 seconds whether its seat has work, runs Claude Code in the folder you picked until the answer is on the board, and keeps one Claude Code conversation from task to task. It uses your own Claude login. It works with every board, runs one seat at a time, and the computer has to be on; if it isn't, the session page says so and your phone gets a message.
+A Claude chat or Claude Code only does board work while someone keeps it going. The worker is a small program on your own computer that does it for you: it asks the board every 15 seconds whether its seat has work, runs Claude Code in the folder you picked until the answer is on the board, and keeps one Claude Code conversation from task to task. It uses your own Claude login. It works with every board, and the computer has to be on; if it isn't, the session page says so and your phone gets a message.
 
 1. Your lead chat opens a task session with a Claude seat for the work. On the session page, open **Seats**, then that seat, and press **Run it with the worker on my computer**. The page shows the board address and a key, once.
 2. On the computer with the project, in this folder, run `uv run board worker add`. It asks for the address, the key, the one folder the agent may work in, and the commands it may run there, such as `npm test`. It can also start from a copy of an existing Claude Code conversation's memory.
 3. Run `uv run board worker run`. Stop it with Ctrl+C; it goes on where it was next time. On Windows, `uv run board worker autostart on` starts it when you sign in (off until you turn it on).
+
+**Several seats:** run `uv run board worker add` again for each one. One `uv run board worker run` then works them all, each in its own folder.
+
+- **Two seats never work in the same folder.** If you pick a folder another seat has, or one inside the same git repo, it offers to make a second working folder of that repo (a git worktree) next to it, on a branch of its own. Files git leaves out, such as installed packages, aren't in it, so install them again.
+- **At most two seats run Claude Code at the same time**, because they all use the same Claude plan. `uv run board worker at-once 3` changes that. When one seat meets the usage limit, all of them wait for it.
+- `uv run board worker list` shows the seats, and `uv run board worker remove 2` takes one off this computer. Once a seat's session is over, another seat can have its folder. Your folders always stay.
+- **Seats in one computer account can reach each other's folders** through the commands you allow. If two projects must stay apart, use a separate account for each.
 
 It survives a restart, a lost connection and a usage limit (it waits until the limit ends). After three failures in a row it stops and your phone gets a message. It never runs on an API key, and it won't go on into paid extra usage when Claude Code warns that this is turned on, but turn extra usage off in your Claude settings to be sure.
 
@@ -163,6 +182,8 @@ When the lead accepts a result that asks for something, such as pushing to main,
 3. **In the agent's account,** set up [the worker](#the-worker-a-seat-that-works-by-itself) with that folder.
 4. **In your own account,** press **Set up the runner** on the project page, then run `uv run board runner add` in this folder. It asks for the address, the key, the agent's folder, the git address that "origin" stands for (type the real one, such as `https://github.com/you/bakery.git`), and the commands you may want to approve, each with a name: `push main = git push origin HEAD:refs/heads/main`.
 5. Keep both going: `uv run board worker run` in the agent's account, `uv run board runner run` in yours.
+
+If the project has several folders, such as an export package and a demo site, run `uv run board runner add` once for each and say which project it belongs to; it doesn't ask for the key again. Give every command its own name, such as "publish export" and "publish demo". Each command runs only with a commit from its own folder.
 
 Don't open the agent's folder or run git in it from your own account: settings the agent left there could run with your sign-ins. The runner never works in that folder. It makes a clean copy of exactly the approved commit and runs the command there.
 

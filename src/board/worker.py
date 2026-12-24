@@ -968,12 +968,7 @@ def work_all(workers: list[Worker], shared: Shared) -> list[Exception]:
 
     def one(w: Worker) -> None:
         try:
-            w.say(w.run())
-            forget_lock.acquire()
-            try:
-                forget(w.cfg)  # its session is over, so its folder is free again
-            finally:
-                forget_lock.release()
+            w.say(w.run())  # the seat stays set up: a finished session can be extended
         except Stopping:
             pass
         except Exception as e:
@@ -981,7 +976,6 @@ def work_all(workers: list[Worker], shared: Shared) -> list[Exception]:
             if len(workers) > 1:
                 w.say(str(e) if isinstance(e, WorkerError) else f"This seat stopped with a problem: {type(e).__name__}. Start the worker again.")
 
-    forget_lock = threading.Lock()
     threads = [threading.Thread(target=one, args=(w,), daemon=True) for w in workers]
     for t in threads:
         t.start()

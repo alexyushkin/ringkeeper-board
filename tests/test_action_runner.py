@@ -476,10 +476,12 @@ def test_adding_one_more_folder_uses_the_projects_key_and_names_must_differ(lab,
     assert [list(p.commands) for p in saved] == [["push main"], ["push demo"]] and len({p.key for p in saved}) == 1
     assert lab.board.offers == {"push main": PUSH, "push demo": PUSH}
     assert "now with 2 folders" in capsys.readouterr().out
-    # A new key for one folder is the project's new key.
-    new = "rbr_" + "2" * 64
-    monkeypatch.setattr(ar.getpass, "getpass", lambda q: new)
-    add(lab.agent, f"push main = {PUSH}")
-    assert {p.key for p in ar.load()} == {new} and len(ar.load()) == 2
+    # A folder that moves to another project leaves the others where they are; a new key for the project is for them all.
+    for answer, new, keys in (("no", "rbr_" + "2" * 64, 2), ("", "rbr_" + "0" * 64, 1), ("yes", "rbr_" + "3" * 64, 1)):
+        monkeypatch.setattr(ar.getpass, "getpass", lambda q, new=new: new)
+        monkeypatch.setattr(ar, "_ask", lambda q, answer=answer: answer)
+        add(lab.agent, f"push main = {PUSH}")
+        assert len({p.key for p in ar.load()}) == keys and len(ar.load()) == 2
+    monkeypatch.setattr(ar, "_ask", lambda q: "")
     with pytest.raises(worker.WorkerError, match="has no project"):
         add(demo.tmp, f"push demo = {PUSH}", "Another")

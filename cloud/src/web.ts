@@ -224,7 +224,8 @@ function pieces(v: DebateView): Piece[] {
 /** The session's tasks, each with who does it and where it stands. */
 function tasksCard(v: DebateView, name: (k: string) => string): string {
   if ((v.tasks?.length ?? 0) < 2) return "";
-  const rows = v.tasks!.map((t) => `<li><details><summary><strong>Task ${t.n}</strong> · ${escape(name(t.seat))}${t.revision ? ` · ${escape(shortRev(t.revision))}` : ""}<br>${escape(t.words)}</summary><div class="turn">${body(t.text)}</div></details></li>`).join("");
+  const what = (t: TaskView) => { const s = t.text.replace(/^#.*$/m, "").split(/^#/m)[0].replace(/\s+/g, " ").trim(); return s.length > 100 ? `${s.slice(0, 100)}…` : s; };
+  const rows = v.tasks!.map((t) => `<li><details><summary><strong>Task ${t.n}</strong>: ${escape(what(t))}<br><span class="muted">${escape(name(t.seat))}${t.revision ? ` · ${escape(shortRev(t.revision))}` : ""} · ${escape(t.words.startsWith(`${name(t.seat)}: `) ? t.words.slice(name(t.seat).length + 2) : t.words)}</span></summary><div class="turn">${body(t.text)}</div></details></li>`).join("");
   return `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Tasks</h2><ul class="list" style="overflow-wrap:anywhere">${rows}</ul></div>`;
 }
 
@@ -296,7 +297,7 @@ ${canApprove ? `<form method="post" action="/d/${escape(d.id)}/approve">${n ? `<
   const back = `/d/${d.id}`;
   const requests = v.requests.map((g) => requestCard(g, back, canApprove)).join("");
   const grants = v.grants.length ? `<div class="card"><h2 style="font-size:1.05rem;margin-top:0">Approved writes in this session</h2><ul class="list">${v.grants.map((g) => grantRow(g, back, "", canApprove)).join("")}</ul></div>` : "";
-  const actions = (v.actions ?? []).filter((g) => g.state === "pending").map((g) => actionCard(g, back, v.role === "Owner", cards.map((p) => p.approval).find((a) => a && `turn:${a.turnId}` === g.source)?.result ?? "")).join("");
+  const actions = (v.actions ?? []).filter((g) => g.state === "pending").map((g) => [g, cards.find((p) => p.approval && `turn:${p.approval.turnId}` === g.source)] as const).map(([g, p]) => actionCard(g, back, v.role === "Owner", p?.approval?.result ?? "", p?.title)).join("");
   const done = (v.actions ?? []).filter((g) => g.state !== "pending");
   const history = inProject && done.length ? `<div class="card"><h2 style="font-size:1.05rem;margin-top:0">Actions you decided on</h2><ul class="list">${done.map((g) => actionRow(g, back, "", v.role === "Owner")).join("")}</ul></div>` : "";
   return `${requests}${review}${actions}${approval}${grants}${history}<div class="card"><p style="margin-top:0"><span class="pill">${escape(word)}</span> ${escape(reason)}</p>
@@ -340,12 +341,12 @@ function actionTarget(g: ActionCard): string {
 }
 
 /** One action waiting for the Owner, with exactly what it is for. */
-export function actionCard(g: ActionCard, back: string, owner: boolean, result = ""): string {
+export function actionCard(g: ActionCard, back: string, owner: boolean, result = "", title = ""): string {
   const buttons = owner ? `<form method="post" action="/grants/${g.id}/approve"><input type="hidden" name="back" value="${escape(back)}">
 <label>Optional note for the agent<textarea name="note" maxlength="1000"></textarea></label>
 <p class="row"><button${g.problem ? " disabled" : ""}>Approve</button> <button class="secondary" formaction="/grants/${g.id}/decline">Decline</button></p></form>
 <p class="muted">It works once, for this version only, and ends after 24 hours.${g.command ? " The runner runs it in your own account, with your sign-ins, and so does any code in that commit it starts." : ""}</p>` : `<p class="muted">Only the Owner can approve this. A comment saying "approved" doesn't count.</p>`;
-  return `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">${owner ? "Your approval is needed" : "Waiting for approval"}: ${escape(g.action)}</h2>
+  return `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">${title}${owner ? "Your approval is needed" : "Waiting for approval"}: ${escape(g.action)}</h2>
 ${back === "/approvals" ? `<p>In <a href="/d/${escape(g.debateId)}">${escape(g.title)}</a></p>` : ""}${actionTarget(g)}
 ${g.problem ? `<p class="error"><strong>${escape(g.problem)}.</strong> Approve is off. Decline it, and let the chats ask again.</p>` : ""}
 ${result ? `<details><summary><strong>The result it is for</strong> <span class="muted">(the full report)</span></summary><div class="turn" style="border-left:3px solid var(--line);padding-left:.75rem">${body(result)}</div></details>` : ""}${buttons}</div>`;
@@ -499,7 +500,7 @@ export function seatsPanel(v: DebateView): string {
   const ended = ENDED.includes(d.status);
   const rows = v.seats.map((s) => {
     const kind = s.kind === "person" ? "person on the board page" : s.kind === "headless" ? "runs on its own" : s.kind === "code" ? "Claude Code" : s.kind === "worker" ? "Claude Code, run by the worker on your computer" : `${isApp(s.app) ? DISPLAY[s.app] : "Claude"} chat`;
-    const role = s.key === d.origin ? (d.mode === "tasks" ? "lead" : "opened it") : s.key === d.partner ? (d.mode === "tasks" ? "does the work" : "other side") : "";
+    const role = s.key === d.origin ? (d.mode === "tasks" ? "lead" : "opened it") : s.key === d.partner ? (d.mode === "tasks" ? "does the work" : "other side") : v.tasks?.some((t) => t.seat === s.key) ? "does the work" : "";
     const on = SWITCH_LABELS.filter(([k]) => s[k]).map(([, , label]) => label).join(", ");
     const view = `<strong>${escape(s.label)}</strong> <span class="muted">(${escape(kind)}${role ? `, ${role}` : ""})</span>
 <div>${s.job ? `Job: “${escape(s.job)}”` : `<span class="muted">No job set.</span>`}${s.jobBy ? ` <span class="muted">· set by ${escape(s.jobBy)}${s.jobAt ? `, ${time(s.jobAt)}` : ""}</span>` : ""}</div>

@@ -94,8 +94,7 @@ def test_every_seat_gets_its_work_done_and_at_most_two_run_at_once(home, monkeyp
     assert most[0] == 2
     assert any("queued" in w.board.states for w in workers)
     assert "Seat 3: New work" in capsys.readouterr().out
-    # Every session is over, so nothing of them is left on this computer but the folders.
-    assert worker.load_seats() == ([], 2) and not list(worker.home().glob("state-*"))
+    assert len(worker.load_seats()[0]) == 4  # a finished session can be extended, so its seat stays set up
 
 
 def test_the_seats_take_turns_in_the_order_they_came(home):
@@ -141,7 +140,6 @@ def test_one_seat_with_a_problem_doesnt_stop_the_other(home, monkeypatch, capsys
     assert [type(e) for e in worker.work_all([bad, good], shared)] == [worker.WrongKey]
     assert len(good.board.posts) == 1
     assert "Seat 1: The board doesn't take" in capsys.readouterr().out
-    assert [c.name for c in worker.load_seats()[0]] == ["Seat 1"]
 
 
 def test_a_stop_ends_every_run_and_each_goes_on_later(home):
@@ -237,7 +235,7 @@ def test_adding_seats_keeps_the_ones_there_and_offers_a_second_folder(home, monk
     assert add(top) == 0
     seats = worker.load_seats()[0]
     assert len(seats) == 2 and next(c for c in seats if c.key == first.key).instance == first.instance
-    # A seat whose session is over gives its folder free.
+    # A seat whose session is over gives up its folder when another one wants it.
     boards["1"].over, boards["1"].steps = True, 0
     adding(monkeypatch, 3, boards)
     assert add(top) == 0
