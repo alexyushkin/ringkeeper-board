@@ -18,7 +18,7 @@ export type BoardApi = {
   [K in "signInLocked" | "wrongPassword" | "rightPassword" | "sessionOk" | "isTeammate" | "myClients" | "listView" | "topic" | "sendTest"
     | "contextsView" | "deleteContextAs" | "grantsViewAs" | "newCheckKey" | "checkKeyMade" | "decideWriteAs" | "revokeAs" | "debateView" | "comment"
     | "control" | "decideSteps" | "person" | "clients" | "teamView" | "addClient" | "renameClient" | "invite" | "setRole" | "remove"
-    | "signInFor" | "signInLink" | "linkInfo" | "useLink" | "updatePerson" | "email" | "fileForPage" | "shareFileFromForm" | "deleteDebateAs" | "setSeatAs" | "undoJobAs" | "acceptAnywayAs" | "makeWorkerKeyAs" | "removeWorkerAs" | "sendBackAs" | "checkAs"
+    | "signInFor" | "signInLink" | "linkInfo" | "useLink" | "updatePerson" | "email" | "fileForPage" | "shareFileFromForm" | "deleteDebateAs" | "setSeatAs" | "setDirectAs" | "sendOnAs" | "undoJobAs" | "acceptAnywayAs" | "makeWorkerKeyAs" | "removeWorkerAs" | "sendBackAs" | "checkAs"
     | "agentsView" | "makeAgentKey" | "revokeAgentKey"]: (...args: any[]) => Maybe<any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 };
 
@@ -173,7 +173,7 @@ export async function boardPages(request: Request, b: BoardApi, password: string
     });
     return new Response(bytes, { headers });
   }
-  const sm = path.match(/^\/d\/(d[0-9a-f]{8})\/(?:seat\/([a-z0-9]{1,12})(\/undo|\/worker|\/worker\/remove)?|(accept-anyway|send-back|check))$/);
+  const sm = path.match(/^\/d\/(d[0-9a-f]{8})\/(?:seat\/([a-z0-9]{1,12})(\/undo|\/worker|\/worker\/remove|\/direct)?|(accept-anyway|send-back|check))$/);
   if (sm && request.method === "POST") {
     const [, id, key, what, act] = sm;
     const form = await formOf(request);
@@ -186,7 +186,8 @@ export async function boardPages(request: Request, b: BoardApi, password: string
       const view = made.ok ? await b.debateView(id, uid) : null;
       if (made.ok && view) return debatePage(view, "", workerKeyCard(view, key, made.value, base));
       r = made as PageResult;
-    } else if (what === "/worker/remove") r = await b.removeWorkerAs(uid, id, key, base);
+    } else if (what === "/direct") r = await b.setDirectAs(uid, id, key, String(form.get("mode") ?? ""), form.getAll("person").map(Number), base);
+    else if (what === "/worker/remove") r = await b.removeWorkerAs(uid, id, key, base);
     else if (what) r = await b.undoJobAs(uid, id, key, base);
     else if (key) r = await b.setSeatAs(uid, id, key, String(form.get("job") ?? ""), { givesWork: on("gives_out_work"), mustPass: on("must_pass"), seesEveryVersion: on("every_version"), runsOnItsOwn: on("runs_on_its_own") }, base);
     else if (act === "accept-anyway") r = await b.acceptAnywayAs(uid, id, String(form.get("note") ?? ""), base, rev);
@@ -210,6 +211,13 @@ export async function boardPages(request: Request, b: BoardApi, password: string
     const r: PageResult<string> = await b.shareFileFromForm(uid, id, request, base);
     if (!r.ok) return r.kind === "invalid" ? view(r.message) : failed(r, owner, `/d/${id}`);
     return redirect(`/d/${id}`);
+  }
+  const on = path.match(/^\/d\/(d[0-9a-f]{8})\/comment\/(\d{1,12})\/send$/);
+  if (on && request.method === "POST") {
+    const r: PageResult = await b.sendOnAs(uid, on[1], Number(on[2]), String((await formOf(request)).get("seat") ?? ""), base);
+    if (r.ok) return redirect(`/d/${on[1]}`);
+    const view = r.kind === "invalid" ? await b.debateView(on[1], uid) : null;
+    return view ? debatePage(view, (r as { message: string }).message) : failed(r, owner, `/d/${on[1]}`);
   }
   const m = path.match(/^\/d\/(d[0-9a-f]{8})(\/live|\/stop|\/pause|\/resume|\/finalize|\/note|\/comment|\/approve|\/decline)?$/);
   if (!m) return notFound(owner);

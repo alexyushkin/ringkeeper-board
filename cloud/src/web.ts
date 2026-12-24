@@ -15,7 +15,7 @@ export const escape = (value: string) => String(value).replace(/[&<>"']/g, (c) =
 const STYLE = `:root{--bg:#0b1020;--card:#141a2e;--text:#e8ecf7;--muted:#9aa4bf;--accent:#7c5cff;--cyan:#22d3ee;--line:#26304d;--bad:#f87171}
 @media (prefers-color-scheme: light){:root{--bg:#f6f7fb;--card:#fff;--text:#141a2e;--muted:#5b647d;--line:#e3e6ef;--bad:#b42318}}
 *{box-sizing:border-box}body{margin:0;font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif;background:var(--bg);color:var(--text)}
-header{display:flex;align-items:center;gap:1rem;padding:1rem 1.5rem;border-bottom:1px solid var(--line)}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem 1rem;padding:1rem 1.5rem;border-bottom:1px solid var(--line)}
 header a{color:var(--text);text-decoration:none;font-weight:600}header .sp{flex:1}
 main{max-width:56rem;margin:0 auto;padding:1.5rem}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:1rem 1.25rem;margin:0 0 1rem}
@@ -230,6 +230,14 @@ function reviewCard(v: DebateView, name: (k: string) => string, canApprove: bool
   return `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">${head}</h2>${lines}${buttons}${check}</div>`;
 }
 
+/** Under a message: the seats it wasn't sent to and why, with Send it on, and the seats someone sent it on to. */
+function notSentLines(debateId: string, c: DebateView["comments"][number]): string {
+  const held = (c.notSent ?? []).map((h) => `<div class="row" style="margin-top:.5rem"><span class="muted" style="flex:1 1 14rem">${escape(h.why)}</span>${h.canSend
+    ? `<form method="post" action="/d/${escape(debateId)}/comment/${c.id}/send"><input type="hidden" name="seat" value="${escape(h.key)}"><button class="secondary">Send it on</button></form>` : ""}</div>`);
+  const on = (c.passedOn ?? []).map((p) => `<div class="muted" style="margin-top:.5rem">Sent on to ${escape(p.label)} by ${escape(p.by)}, ${time(p.at)}.</div>`);
+  return [...held, ...on].join("");
+}
+
 /** The part of a debate page that refreshes itself. */
 export function thread(v: DebateView): string {
   const d = v.debate;
@@ -242,7 +250,7 @@ export function thread(v: DebateView): string {
   });
   const notes = v.comments.map((c) => ({
     at: c.createdAt,
-    html: `<div class="card"><strong>${escape(c.authorId == null ? "Note from the board" : commentLabel(c))}</strong>${c.authorId == null ? "" : ` <span class="pill">${escape(c.status ?? "waiting")}</span>`} <span class="muted">· ${time(c.createdAt)}</span><div class="turn">${escape(c.text)}</div></div>`,
+    html: `<div class="card"><strong>${escape(c.authorId == null ? "Note from the board" : commentLabel(c))}</strong>${c.authorId == null ? "" : ` <span class="pill">${escape(c.status ?? "waiting")}</span>`} <span class="muted">· ${time(c.createdAt)}</span><div class="turn">${escape(c.text)}</div>${notSentLines(d.id, c)}</div>`,
   }));
   const canApprove = CAN.approve.includes(v.role);
   const events = [...turns, ...notes, ...v.checks.map(checkEvent)].sort((a, b) => a.at - b.at).map((e) => e.html).join("");
@@ -270,6 +278,7 @@ ${canApprove ? `<form method="post" action="/d/${escape(d.id)}/approve"><label>O
   return `${requests}${review}${approval}${grants}<div class="card"><p style="margin-top:0"><span class="pill">${escape(word)}</span> ${escape(reason)}</p>
 ${v.outcome && d.status === "done" ? `<p><strong>${escape(v.outcome)}</strong></p>` : ""}
 <ul>${seats}</ul><p class="muted">${d.mode === "tasks" ? `Task session, up to ${d.settings.maxRounds} task(s)` : `Up to ${d.settings.maxRounds} round(s)`}. Started ${time(d.createdAt)} from ${escape(name(d.origin))}.</p>
+${v.heldCount ? `<p><strong>${v.heldCount} message${v.heldCount === 1 ? "" : "s"} held</strong> <span class="muted">See below which seat didn't get it, and why.</span></p>` : ""}
 ${ended ? "" : `<p class="muted">If a chat stopped (its reply ended or you closed it), open it and say "continue the board debate ${escape(d.id)}".</p>`}</div>
 ${events || `<p class="muted">No turns yet.</p>`}`;
 }
@@ -324,7 +333,7 @@ ${f.note ? `<div style="font-size:.9rem">${escape(f.note)}</div>` : ""}
 <div class="row" style="font-size:.85rem">${f.kind === "link" ? "" : `<a href="/files/${f.id}?download=1">Download</a>`}${f.kind === "text" ? `<a href="/files/${f.id}">Open</a>` : ""}${older ? `<span class="muted">Older: ${older}</span>` : ""}</div></div>`;
   }).join("");
   const add = canAdd ? `<form method="post" action="/d/${escape(id)}/files" enctype="multipart/form-data"><div class="drop" id="drop">
-<p class="muted" style="margin:0 0 .4rem">Drop a file here, paste an image, or pick one. Images up to the board's limit (5 MB unless changed), text files up to 1 MB. Every chat in the session can read it.</p>
+<p class="muted" style="margin:0 0 .4rem">Drop a file here, paste an image, or pick one. Images up to the board's limit (5 MB unless changed), text files up to 1 MB. Every seat you can direct can read it.</p>
 <p class="row" style="margin:0"><input type="file" name="file" required><input name="name" placeholder="Name (optional)" maxlength="120"><input name="note" placeholder="Note (optional)" maxlength="500"><button>Add file</button></p></div></form>` : "";
   return `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Files</h2>${files.length ? `<div class="files">${cards}</div>` : `<p class="muted">No files yet. A chat shares one with share_file, or add one here.</p>`}${add}</div>`;
 }
@@ -356,6 +365,19 @@ export function workerKeyCard(v: DebateView, seat: string, key: string, base: st
 <p class="muted">Then start it with <code>uv run board worker run</code>. The key runs this one seat of this one session and nothing else: it can't lead, approve or read other sessions.</p></div>`;
 }
 
+const DIRECT_CHOICES: [string, string][] = [
+  ["everyone", "Everyone in the session (me, and this client's Commenters and Approvers)"], ["approvers", "Me and Approvers"], ["owner", "Only me"], ["custom", "People I pick:"],
+];
+
+/** The Owner chooses who can direct a seat. */
+function directForm(v: DebateView, s: DebateView["seats"][number]): string {
+  const picks = v.team.map((m) => `<label style="display:block;margin-left:1.5rem"><input type="checkbox" name="person" value="${m.userId}"${s.direct.mode === "custom" && s.direct.people.includes(m.userId) ? " checked" : ""}> ${escape(m.name)} <span class="muted">(${escape(m.role)})</span></label>`).join("")
+    || `<div class="muted" style="margin-left:1.5rem">No Commenters or Approvers on this client's team yet.</div>`;
+  return `<form method="post" action="/d/${escape(v.debate.id)}/seat/${escape(s.key)}/direct"><fieldset style="border:1px solid var(--line);border-radius:8px;margin:.5rem 0;min-width:0"><legend>Who can direct this seat</legend>
+${DIRECT_CHOICES.map(([mode, words]) => `<label style="display:block"><input type="radio" name="mode" value="${mode}"${s.direct.mode === mode ? " checked" : ""}${mode === "custom" && !v.team.length ? " disabled" : ""}> ${words}</label>`).join("")}${picks}
+<p class="muted" style="font-size:.85rem">Messages from anyone else stay on this page until you press Send it on. You can always direct every seat. Directing never approves anything.</p><p><button>Save who can direct it</button></p></fieldset></form>`;
+}
+
 export function seatsPanel(v: DebateView): string {
   const d = v.debate;
   const owner = v.role === "Owner";
@@ -366,7 +388,7 @@ export function seatsPanel(v: DebateView): string {
     const on = SWITCH_LABELS.filter(([k]) => s[k]).map(([, , label]) => label).join(", ");
     const view = `<strong>${escape(s.label)}</strong> <span class="muted">(${escape(kind)}${role ? `, ${role}` : ""})</span>
 <div>${s.job ? `Job: “${escape(s.job)}”` : `<span class="muted">No job set.</span>`}${s.jobBy ? ` <span class="muted">· set by ${escape(s.jobBy)}${s.jobAt ? `, ${time(s.jobAt)}` : ""}</span>` : ""}</div>
-${on ? `<div class="muted" style="font-size:.9rem">${escape(on)}</div>` : ""}${s.kind === "worker" ? `<div style="font-size:.9rem">${escape(`Now: ${v.workers?.[s.key] ?? ""}`)}.</div>` : ""}`;
+${on ? `<div class="muted" style="font-size:.9rem">${escape(on)}</div>` : ""}${v.directWords[s.key] ? `<div class="muted" style="font-size:.9rem">Who can direct this seat: ${escape(v.directWords[s.key])}</div>` : ""}${s.kind === "worker" ? `<div style="font-size:.9rem">${escape(`Now: ${v.workers?.[s.key] ?? ""}`)}.</div>` : ""}`;
     if (!owner || ended) return `<li>${view}</li>`;
     const boxes = SWITCH_LABELS.map(([k, name, label]) => {
       const off = name === "runs_on_its_own" && !v.headless;
@@ -376,7 +398,7 @@ ${on ? `<div class="muted" style="font-size:.9rem">${escape(on)}</div>` : ""}${s
     return `<li>${view}<details><summary>Change</summary><form method="post" action="/d/${escape(d.id)}/seat/${escape(s.key)}">
 <label>Job, in your words<textarea name="job" maxlength="2000">${escape(s.job)}</textarea></label><p class="row" style="font-size:.9rem">${boxes}</p>
 ${v.headless ? "" : `<p class="muted" style="font-size:.85rem">Runs on its own needs the Docker board, which runs Claude and ChatGPT in the background. This board only works while your chats are open.</p>`}
-<p><button>Save</button></p></form>${undo}${workerForms(d, s)}</details></li>`;
+<p><button>Save</button></p></form>${s.kind === "person" ? "" : directForm(v, s)}${undo}${workerForms(d, s)}</details></li>`;
   }).join("");
   return `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Seats</h2><ul class="list">${rows}</ul>
 <p class="muted" style="font-size:.85rem;margin-bottom:0">Tell a chat its job in your words ("your job here is to fact-check every claim"), or ask the lead to bring in another seat. A job never approves anything or changes access.</p></div>`;

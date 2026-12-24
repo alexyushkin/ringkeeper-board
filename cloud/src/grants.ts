@@ -131,7 +131,8 @@ const short = (s: string, n = 200) => {
  * to it since. */
 export function history(g: Grant, now: number): string {
   const where = `${g.environment} only, on ${g.connectionName || g.connection}${g.scope === "once" ? ", once" : ""}`;
-  const said = short(g.note || g.requestText);
+  // A teammate's note isn't quoted: it reaches a seat as their own message, if they can direct it (direct.ts).
+  const said = short((g.grantedByUser ?? 1) === 1 && g.note ? g.note : g.requestText);
   let line = `${approvedLine(g)} for ${where}${said ? `: '${said}'` : ""}.`;
   if (g.usedAt != null && g.usedAt <= now) line += ` Used ${stampOn(g.usedAt)}.`;
   if (g.revokedAt != null && g.revokedAt <= now) line += ` ${revokedLine(g)}.`;

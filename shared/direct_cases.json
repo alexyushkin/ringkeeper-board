@@ -1,0 +1,100 @@
+{
+  "about": "Who can direct a seat: the same person, role and setting must give the same answer on both boards. can_direct: may this person's message reach the seat. stricter: does a new setting only narrow the current one (a chat may only do that). words, held, ask: the plain texts, and what a chat's words mean. tags: which seat a comment goes to. Person 1 is the Owner. Tested by tests/test_direct.py (Python board) and cloud/test/direct.test.ts (cloud board).",
+  "team": [
+    {"id": 2, "name": "Dana Lee", "role": "Commenter"},
+    {"id": 3, "name": "Erin", "role": "Approver"},
+    {"id": 4, "name": "Sam", "role": "Approver"},
+    {"id": 5, "name": "Vic", "role": "Viewer"}
+  ],
+  "can_direct": [
+    {"person": 1, "role": "Owner", "mode": "everyone", "people": [], "yes": true},
+    {"person": 1, "role": "Owner", "mode": "approvers", "people": [], "yes": true},
+    {"person": 1, "role": "Owner", "mode": "owner", "people": [], "yes": true},
+    {"person": 1, "role": "Owner", "mode": "custom", "people": [2], "yes": true},
+    {"person": 2, "role": "Commenter", "mode": "everyone", "people": [], "yes": true},
+    {"person": 2, "role": "Commenter", "mode": "approvers", "people": [], "yes": false},
+    {"person": 2, "role": "Commenter", "mode": "owner", "people": [], "yes": false},
+    {"person": 2, "role": "Commenter", "mode": "custom", "people": [2], "yes": true},
+    {"person": 2, "role": "Commenter", "mode": "custom", "people": [3], "yes": false},
+    {"person": 3, "role": "Approver", "mode": "everyone", "people": [], "yes": true},
+    {"person": 3, "role": "Approver", "mode": "approvers", "people": [], "yes": true},
+    {"person": 3, "role": "Approver", "mode": "owner", "people": [], "yes": false},
+    {"person": 3, "role": "Approver", "mode": "custom", "people": [2], "yes": false},
+    {"person": 3, "role": "Approver", "mode": "custom", "people": [2, 3], "yes": true},
+    {"person": 5, "role": "Viewer", "mode": "everyone", "people": [], "yes": false},
+    {"person": 5, "role": "Viewer", "mode": "custom", "people": [5], "yes": false},
+    {"person": 2, "role": null, "mode": "everyone", "people": [], "yes": false},
+    {"person": 2, "role": null, "mode": "custom", "people": [2], "yes": false},
+    {"person": 3, "role": null, "mode": "approvers", "people": [], "yes": false},
+    {"person": 3, "role": "Commenter", "mode": "approvers", "people": [], "yes": false},
+    {"person": 3, "role": "Approver", "mode": "something else", "people": [], "yes": false}
+  ],
+  "stricter": [
+    {"from": "everyone", "to": "approvers", "yes": true},
+    {"from": "everyone", "to": "owner", "yes": true},
+    {"from": "everyone", "to": "custom", "to_people": [2], "yes": true},
+    {"from": "approvers", "to": "owner", "yes": true},
+    {"from": "approvers", "to": "approvers", "yes": true},
+    {"from": "approvers", "to": "everyone", "yes": false},
+    {"from": "approvers", "to": "custom", "to_people": [3], "yes": true},
+    {"from": "approvers", "to": "custom", "to_people": [2], "yes": false},
+    {"from": "approvers", "to": "custom", "to_people": [2, 3], "yes": false},
+    {"from": "owner", "to": "approvers", "yes": false},
+    {"from": "owner", "to": "everyone", "yes": false},
+    {"from": "owner", "to": "custom", "to_people": [2], "yes": false},
+    {"from": "custom", "from_people": [2, 3], "to": "custom", "to_people": [3], "yes": true},
+    {"from": "custom", "from_people": [3], "to": "custom", "to_people": [2, 3], "yes": false},
+    {"from": "custom", "from_people": [3, 4], "to": "approvers", "yes": false},
+    {"from": "custom", "from_people": [2], "to": "owner", "yes": true},
+    {"from": "owner", "to": "everyone", "empty_team": true, "yes": false},
+    {"from": "owner", "to": "approvers", "empty_team": true, "yes": false}
+  ],
+  "words": [
+    {"mode": "everyone", "people": [], "words": "Everyone in the session"},
+    {"mode": "approvers", "people": [], "words": "Alexey and Approvers"},
+    {"mode": "owner", "people": [], "words": "Only Alexey"},
+    {"mode": "custom", "people": ["Dana Lee"], "words": "Only Alexey and Dana Lee"},
+    {"mode": "custom", "people": ["Dana Lee", "Erin"], "words": "Only Alexey, Dana Lee and Erin"}
+  ],
+  "held": [
+    {"mode": "approvers", "people": [], "allowed_now": false, "text": "Not sent to Claude Code. Only Alexey and Approvers can direct this seat."},
+    {"mode": "owner", "people": [], "allowed_now": false, "text": "Not sent to Claude Code. Only Alexey can direct this seat."},
+    {"mode": "custom", "people": ["Dana Lee"], "allowed_now": false, "text": "Not sent to Claude Code. Only Alexey and Dana Lee can direct this seat."},
+    {"mode": "everyone", "people": [], "allowed_now": false, "text": "Not sent to Claude Code. Only people who can comment on this client's sessions can direct this seat."},
+    {"mode": "everyone", "people": [], "allowed_now": true, "text": "Not sent to Claude Code. It was held before the setting changed, so it still needs \"Send it on\"."}
+  ],
+  "ask": [
+    {"text": "only me", "mode": "owner", "people": []},
+    {"text": "Only Alexey.", "mode": "owner", "people": []},
+    {"text": "the owner only", "mode": "owner", "people": []},
+    {"text": "me and approvers", "mode": "approvers", "people": []},
+    {"text": "Me and the Approvers", "mode": "approvers", "people": []},
+    {"text": "everyone", "mode": "everyone", "people": []},
+    {"text": "Everyone in the session", "mode": "everyone", "people": []},
+    {"text": "only me and Dana", "mode": "custom", "people": [2]},
+    {"text": "Dana Lee, Erin and Sam", "mode": "custom", "people": [2, 3, 4]},
+    {"text": "Vic", "problem": "No Commenter or Approver"},
+    {"text": "me, approvers and Dana", "problem": "No Commenter or Approver"},
+    {"text": "", "problem": "Say who"}
+  ],
+  "tags": [
+    {"text": "budget is $2k", "to": "both", "mentions": []},
+    {"text": "@code delete the old migration files", "to": "s2", "mentions": []},
+    {"text": "@ClaudeCode, look", "to": "s2", "mentions": []},
+    {"text": "@claude-code look", "to": "s2", "mentions": []},
+    {"text": "@claude look", "to": "claude", "mentions": []},
+    {"text": "@gpt and @erin, look", "to": "gpt", "mentions": [3]},
+    {"text": "@chatgpt look", "to": "gpt", "mentions": []},
+    {"text": "@bots and @danalee", "to": "both", "mentions": [2]},
+    {"text": "@dana what do you think?", "to": "both", "mentions": [2]},
+    {"text": "@claude @gpt @code all of you", "to": "both", "mentions": []},
+    {"text": "mail me at dana@example.com", "to": "both", "mentions": []},
+    {"text": "@coed delete it", "problem": "Nobody here is called @coed"},
+    {"text": "@gpt @code you two", "problem": "one seat or to all of them"}
+  ],
+  "tag_seats": [
+    {"key": "claude", "label": "Claude"},
+    {"key": "gpt", "label": "ChatGPT"},
+    {"key": "s2", "label": "Claude Code"}
+  ]
+}

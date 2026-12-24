@@ -204,19 +204,19 @@ export class Board extends DurableObject<Env> {
   saveContext(app: App | null, a: ContextArgs, base: string) { return this.run(base, () => this.core.saveContext(app, a)); }
   listContexts(search: string, app: App | undefined, base: string) { return this.run(base, () => this.core.listContexts(search, app)); }
   readContext(name: string, app: App | undefined, base: string) { return this.run(base, () => this.core.readContext(name, app)); }
-  setMyJob(app: App, id: string, handle: string, job: string, base: string) { return this.asSeat(handle, base, () => this.core.setMyJob(app, id, handle, job)); }
-  setSeatJob(app: App, id: string, handle: string, seat: string, job: string | undefined, sw: Switches, words: string, base: string) {
-    return this.asSeat(handle, base, () => this.core.setSeatJob(app, id, handle, seat, job, sw, words));
+  setMyJob(app: App, id: string, handle: string, job: string, base: string, direct = "") { return this.asSeat(handle, base, () => this.core.setMyJob(app, id, handle, job, direct)); }
+  setSeatJob(app: App, id: string, handle: string, seat: string, job: string | undefined, sw: Switches, words: string, base: string, direct = "") {
+    return this.asSeat(handle, base, () => this.core.setSeatJob(app, id, handle, seat, job, sw, words, direct));
   }
   addSeat(app: App, id: string, handle: string, a: Parameters<BoardCore["addSeat"]>[3], base: string) { return this.asSeat(handle, base, () => this.core.addSeat(app, id, handle, a)); }
   postAsMe(app: App, id: string, handle: string, words: string, to: string, base: string) { return this.asSeat(handle, base, () => this.core.postAsMe(app, id, handle, words, to)); }
   shareFile(app: App | null, a: ShareArgs, base: string) { return this.run(base, () => this.core.shareFile(app, a, this.limits())); }
-  listFiles(debateId: string | undefined, context: string | undefined, base: string) { return this.run(base, () => this.core.listFiles(debateId, context)); }
-  readFile(debateId: string | undefined, context: string | undefined, name: string, version: number, offset: number, part: number, base: string) {
-    return this.run(base, () => this.core.readFile(debateId, context, name, version, offset, part));
+  listFiles(debateId: string | undefined, context: string | undefined, base: string, app: App | null = null, handle = "") { return this.run(base, () => this.core.listFiles(debateId, context, app, handle)); }
+  readFile(debateId: string | undefined, context: string | undefined, name: string, version: number, offset: number, part: number, base: string, app: App | null = null, handle = "") {
+    return this.run(base, () => this.core.readFile(debateId, context, name, version, offset, part, app, handle));
   }
-  compareVersions(debateId: string | undefined, context: string | undefined, name: string, from: number, to: number, base: string) {
-    return this.run(base, () => this.core.compareVersions(debateId, context, name, from, to));
+  compareVersions(debateId: string | undefined, context: string | undefined, name: string, from: number, to: number, base: string, app: App | null = null, handle = "") {
+    return this.run(base, () => this.core.compareVersions(debateId, context, name, from, to, app, handle));
   }
 
   // --- board page, as a person (the Owner is user 1) ---
@@ -245,6 +245,8 @@ export class Board extends DurableObject<Env> {
   }
   deleteDebateAs(userId: number, id: string) { return asResult(() => this.core.pageDeleteDebate(userId, id)); }
   setSeatAs(userId: number, id: string, key: string, job: string, sw: Switches, base: string) { return this.run(base, () => asResult(() => this.core.pageSetSeat(userId, id, key, job, sw))); }
+  setDirectAs(userId: number, id: string, key: string, mode: string, people: number[], base: string) { return this.run(base, () => asResult(() => this.core.pageSetDirect(userId, id, key, mode, people))); }
+  sendOnAs(userId: number, id: string, commentId: number, key: string, base: string) { return this.run(base, () => asResult(() => this.core.pageSendOn(userId, id, commentId, key))); }
   undoJobAs(userId: number, id: string, key: string, base: string) { return this.run(base, () => asResult(() => this.core.pageUndoJob(userId, id, key))); }
   makeWorkerKeyAs(userId: number, id: string, key: string, base: string) { return this.run(base, () => asResultAsync(() => this.core.makeWorkerKey(userId, id, key))); }
   removeWorkerAs(userId: number, id: string, key: string, base: string) { return this.run(base, () => asResult(() => this.core.pageRemoveWorker(userId, id, key))); }

@@ -89,6 +89,8 @@ class Board {
       comment: (u: number, id: string, t: string) => asResult(() => c.pageComment(u, id, t)),
       control: (u: number, id: string, a: "stop") => asResult(() => c.pageControl(u, id, a)),
       decideSteps: (u: number, id: string, a: boolean, n: string) => asResult(() => c.pageDecide(u, id, a, n)),
+      setDirectAs: (u: number, id: string, k: string, m: string, ps: number[]) => asResult(() => c.pageSetDirect(u, id, k, m, ps)),
+      sendOnAs: (u: number, id: string, n: number, k: string) => asResult(() => c.pageSendOn(u, id, n, k)),
       person: (u: number) => c.person(u), clients: () => c.clients(), teamView: (id: number) => c.teamView(id),
       addClient: (by: number, n: string) => asResult(() => c.addClient(by, n)), renameClient: (by: number, id: number, n: string) => asResult(() => c.renameClient(by, id, n)),
       invite: (by: number, id: number, e: string, n: string, r: string) => asResultAsync(() => c.invite(by, id, e, n, r)),
@@ -121,11 +123,11 @@ class Board {
   }
 
   /** One request to the board's page routes as `who`, the way the browser sends it. */
-  async web(who: string, method: string, path: string, form?: Record<string, string>): Promise<{ status: number; body: string }> {
+  async web(who: string, method: string, path: string, form?: Record<string, string | string[]>): Promise<{ status: number; body: string }> {
     if (who === "owner" && !this.cookies.owner) this.cookies.owner = await makeSession(PASSWORD, this.t);
     const headers = new Headers({ "Content-Type": "application/x-www-form-urlencoded" });
     if (this.cookies[who]) headers.set("Cookie", `__Host-board=${this.cookies[who]}`);
-    const request = new Request(ORIGIN + path, { method, headers, body: method === "POST" ? new URLSearchParams(form ?? {}).toString() : undefined });
+    const request = new Request(ORIGIN + path, { method, headers, body: method === "POST" ? new URLSearchParams(Object.entries(form ?? {}).flatMap(([k, v]) => [v].flat().map((x) => [k, x]))).toString() : undefined });
     const res = await boardPages(request, this.api, PASSWORD, new URL(request.url), true, () => this.t);
     const cookie = res.headers.get("Set-Cookie")?.match(/__Host-board=([^;]*)/);
     if (cookie && cookie[1]) this.cookies[who] = cookie[1];
@@ -135,12 +137,21 @@ class Board {
   private workers: Record<string, { key: string; step: string }> = {};
 
   private async webStep(step: Step): Promise<string> {
-    const who = step.web ?? step.comment ?? step.accept;
+    const who = step.web ?? step.comment ?? step.accept ?? step.send_on ?? step.by ?? "owner";
     let method = step.method ?? "GET";
     let path = step.path;
     let form = step.form;
     if (step.comment) [method, path, form] = ["POST", `/d/{${step.debate}}/comment`, { text: TEXTS[step.text] ?? step.text }];
     if (step.accept) [method, path, form] = ["POST", `/join/${this.links[who]}`, {}];
+    if (step.direct) {
+      // Who can direct a seat, and Send it on, as the page's buttons send them.
+      const people = (step.people ?? []).map((p: string) => this.path(`{user:${p}}`));
+      [method, path, form] = ["POST", `/d/{${step.direct}}/seat/${this.keyOf(step.direct, step.seat)}/direct`, { mode: step.mode, person: people }];
+    }
+    if (step.send_on) {
+      const said = this.core.debateView(this.debates[step.debate])!.comments.find((c) => c.authorId != null && c.text.includes(step.text))!;
+      [method, path, form] = ["POST", `/d/{${step.debate}}/comment/${said.id}/send`, { seat: this.keyOf(step.debate, step.seat) }];
+    }
     const { status, body } = await this.web(who, method, this.path(path), form);
     const where = JSON.stringify(step);
     // Signed out (removed, or never signed in): this board shows the sign-in page in place of the page asked for.
@@ -150,6 +161,10 @@ class Board {
     for (const words of step.expect_text ?? []) expect(body, where).toContain(words);
     for (const words of step.expect_no_text ?? []) expect(body, where).not.toContain(words);
     return body;
+  }
+
+  private keyOf(debate: string, label: string): string {
+    return this.core.debateView(this.debates[debate])!.seats.find((x) => x.label === label)!.key;
   }
 
   private async invite(step: Step): Promise<string> {
@@ -213,7 +228,17 @@ class Board {
   private async act(step: Step): Promise<string | null> {
     const c = this.core;
     if (step.invite) return this.invite(step);
-    if (step.web || step.comment || step.accept) return this.webStep(step);
+    if (step.web || step.comment || step.accept || step.direct || step.send_on) return this.webStep(step);
+    if (step.reads) {
+      // Everything the board gives this seat: its turn or wait, the status, the files list, and the running sessions.
+      const s = this.seats[step.reads];
+      return [await c.waitForTurn(s.app, s.debate, 0, s.handle), c.getStatus(s.debate), c.listFiles(s.debate, undefined, s.app, s.handle), c.listDebates(undefined)].join("\n");
+    }
+    if (step.read_context) return c.readContext(step.read_context, undefined);
+    if (step.as_me) {
+      const s = this.seats[step.as_me];
+      return c.postAsMe(s.app, s.debate, s.handle, step.words, step.to ?? "");
+    }
     if (step.comments_burst) {
       for (let i = 0; i < step.comments_burst; i++) await this.webStep({ comment: step.by, debate: step.debate, text: `${step.text} ${i + 1}` });
       return null;
@@ -267,11 +292,11 @@ class Board {
     }
     if (step.set_seat_job) {
       const seat = this.seats[step.set_seat_job];
-      return c.setSeatJob(seat.app, seat.debate, seat.handle, step.seat, step.job, sw(step.switches), step.users_words);
+      return c.setSeatJob(seat.app, seat.debate, seat.handle, step.seat, step.job, sw(step.switches), step.users_words, step.who_can_direct ?? "");
     }
     if (step.set_my_job) {
       const seat = this.seats[step.set_my_job];
-      return c.setMyJob(seat.app, seat.debate, seat.handle, step.job);
+      return c.setMyJob(seat.app, seat.debate, seat.handle, step.job ?? "", step.who_can_direct ?? "");
     }
     if (step.worker_key) {
       const seat = c.debateView(this.debates[step.debate])!.seats.find((s) => s.label === step.seat)!;
@@ -413,6 +438,7 @@ class Board {
     if (want.comment_text) expect(view.comments.some((x) => x.text.includes(want.comment_text)), where).toBe(true);
     const comments = view.comments.filter((x) => x.authorId != null);
     if (want.comments !== undefined) expect(comments.length, where).toBe(want.comments);
+    if (want.held !== undefined) expect(view.heldCount, where).toBe(want.held);
     if (want.unanswered !== undefined) expect(comments.filter((x) => x.answeredTurn == null).length, where).toBe(want.unanswered);
     if (want.last_comment) {
       const last = comments[comments.length - 1];
@@ -432,6 +458,14 @@ class Board {
       for (const r of turns.filter((t) => t.kind === "result")) {
         expect(this.core.deliveries(id).filter((x) => x.resultId === `result:${r.id}` && x.target === this.target(label)).length, `${where} result ${r.id}`).toBe(n);
       }
+    }
+  }
+
+  /** A seat was never handed a message its sender couldn't direct it with, unless someone sent it on: a message is
+   * shown or read, or held, never both. */
+  directInvariants(): void {
+    for (const r of this.sql("SELECT * FROM comment_reads WHERE held_at IS NOT NULL AND sent_at IS NULL")) {
+      expect([r.shown_at, r.read_turn], `held message ${r.comment_id} reached ${r.seat_key}`).toEqual([null, null]);
     }
   }
 
@@ -468,6 +502,7 @@ class Board {
       expect(done.length, `${id}: the done notification went out more than once`).toBeLessThanOrEqual(Math.max(1, notified));
     }
     this.grantInvariants();
+    this.directInvariants();
     this.teamInvariants();
     const bad = this.changes.filter(([, a, b]) => NEVER.has(`${a}>${b}`));
     expect(bad, "forbidden status changes").toEqual([]);
