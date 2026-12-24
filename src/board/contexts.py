@@ -1,6 +1,6 @@
-"""Saved contexts: a Claude or ChatGPT chat saves what it knows (summary, key points, decisions, open
-questions, documents) under a name. The other app can then read it, and a debate can take it as shared
-background, so both models start from what the user already discussed in either app.
+"""Saved contexts: a Claude, ChatGPT or Grok chat saves what it knows (summary, key points, decisions, open
+questions, documents) under a name. The other apps can then read it, and a debate can take it as shared
+background, so both models start from what the user already discussed in any of them.
 
 The board cannot read the apps' chat histories itself: each chat saves its own context through the
 save_context tool when the user asks."""

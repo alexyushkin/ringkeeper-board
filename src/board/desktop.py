@@ -219,11 +219,11 @@ def setup_form(error: str = "", autostart: bool = True, offer_take_over: bool = 
     take_over = ("<p><label><input type='checkbox' name='take_over'> Take over the address for the board</label></p>"
                  if offer_take_over else "")
     return _page(f"Set up {APP}", f"""{err}
-<p>This runs your board on this PC, so your Claude and ChatGPT chats can talk to each other.
-It uses the Tailscale app on this PC to give the board a web address the two apps can reach.</p>
+<p>This runs your board on this PC, so your Claude, ChatGPT and Grok chats can talk to each other.
+It uses the Tailscale app on this PC to give the board a web address the apps can reach.</p>
 <form method="post">
-<label>Choose a board password (at least 10 characters). Claude and ChatGPT ask for it once when you connect
-them.</label>
+<label>Choose a board password (at least 10 characters). Each app asks for it once when you connect
+it.</label>
 <input type="password" name="password" required minlength="10" autocomplete="new-password">
 <label>Type it again</label>
 <input type="password" name="again" required minlength="10" autocomplete="new-password">
@@ -243,8 +243,11 @@ def connect_steps(public_url: str) -> str:
 address above, then sign in with your board password.</li>
 <li><b>ChatGPT</b>: Settings &rsaquo; Plugins, add a custom one with the same address, then sign in with your
 board password.</li>
-<li>In either app, say: <i>"use Ringkeeper Board to discuss this with ChatGPT"</i> (or Claude).</li>
+<li><b>Grok</b>: on grok.com/connectors, New Connector &rsaquo; Custom, with the same address and password.</li>
+<li>In any of them, say: <i>"use Ringkeeper Board to discuss this with ChatGPT"</i> (or Claude, or Grok).</li>
 </ol>
+<p>Two apps are enough. What a session holds (its brief, messages and files) goes to the company behind each app that
+joins it: Anthropic, OpenAI or xAI.</p>
 <p>The board runs in the background with a tray icon. Right-click the icon to open the board or copy this
 address again.</p>"""
 

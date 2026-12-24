@@ -140,7 +140,7 @@ def test_chat_apps_are_unchanged(board):
     other = sign_in(base, BOT)
     assert raw_call(base, other, "list_debates", {}, path="/mcp").status_code == 400  # no session yet
     _, res = asyncio.run(call(base, other, BOT, "open_debate", {"title": "x", "brief": GOOD_BRIEF}))
-    assert res.is_error and "Live debates work from Claude and ChatGPT" in text(res)
+    assert res.is_error and "Live debates work from Claude, ChatGPT and Grok" in text(res)
     claude = sign_in(base, "Claude-User")
     asyncio.run(call(base, claude, "Claude-User", "open_debate", {"title": "x", "brief": GOOD_BRIEF}))
     d = store.list_debates()[0]

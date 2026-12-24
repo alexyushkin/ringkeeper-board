@@ -6,10 +6,10 @@ each chat loops on its own: wait_for_turn blocks up to about 50 seconds and hand
 turn when it is this chat's turn; the chat writes its answer from everything it knows and calls post_turn.
 That is the copy-paste the user used to do by hand.
 
-Neither app lets the board type into a chat, so a chat that stops (its reply ended, or the user closed it)
+None of the apps lets the board type into a chat, so a chat that stops (its reply ended, or the user closed it)
 only comes back when the user says "continue" there. The board reminds the user, and after a while a fresh
-copy stands in for that side so the debate never stalls. When the chat calls wait_for_turn again, it takes its
-side back."""
+copy stands in for that side so the debate never stalls (not for Grok, which the board can't run). When the chat
+calls wait_for_turn again, it takes its side back."""
 
 from __future__ import annotations
 
@@ -23,14 +23,14 @@ from board.comments import check_replies, live_block, must_answer, reply_format,
 from board.config import Settings
 from board.context import CONCLUSION_FORMAT, SIGNOFF_FORMAT, TURN_FORMAT
 from board.engine import Step, open_steps
-from board.models import DISPLAY, AUTHORS, Debate, Seat, Turn, key_name, opposite, other, partner_of
+from board.models import AUTHORS, BACKGROUND_APPS, DISPLAY, Debate, Seat, Turn, key_name, opposite, other, partner_of
 from board.store import Store
 from board.transitions import STATUS_WORDS, TransitionRefused
 from board.turnfmt import FormatError, parse_conclusion, parse_signoff, parse_turn
 
 LIVE_RULES = """\
 How a live debate works:
-- Two of the user's own chats debate: one in Claude, one in ChatGPT. You speak for this chat, from everything
+- Two of the user's own chats debate, usually in two different apps. You speak for this chat, from everything
   you know here, including what the user and you worked out before.
 - Each round has a proposer and a critic; the roles swap every round. The proposer refines the plan and takes
   the latest criticism seriously. The critic names at least 2 concrete weaknesses or better alternatives with
@@ -71,7 +71,7 @@ def seat_label(seat: Seat | None, key: str, mine: bool = False) -> str:
 
 def _me(caller_app: str | None) -> str:
     if caller_app not in AUTHORS:
-        raise LiveError("Live debates work from Claude and ChatGPT for now. This app wasn't recognized, so "
+        raise LiveError("Live debates work from Claude, ChatGPT and Grok. This app wasn't recognized, so "
                         "start a handoff debate instead (mode \"handoff\").")
     return caller_app
 
@@ -89,7 +89,7 @@ def _debate(store: Store, debate_id: str) -> Debate:
 # --- seats and handles ----------------------------------------------------------------------------
 #
 # A seat belongs to one session. The board issues each seat a handle when a chat takes it, and the chat passes the
-# handle back on every call: neither app tells the board which chat is calling, so the handle is what keeps results
+# handle back on every call: no app tells the board which chat is calling, so the handle is what keeps results
 # going to the right chat (and lets two chats of the same app hold two seats). ChatGPT's x-openai-session header is
 # checked as well, but only logged when it differs, since it isn't documented.
 
@@ -191,7 +191,7 @@ def open_seats(store: Store, s: Settings, d: Debate, other_chat: str = "", other
            else f" your {DISPLAY[app]} chat{target}")
     if notifier is not None:
         body = f"Open your {DISPLAY[app]} chat{target} and say: join the board debate {d.id}."
-        if d.mode == "live" and not s.live_only:
+        if d.mode == "live" and can_stand_in(s, app):
             body += (f" If it doesn't join within {s.live_wait // 60} minutes, a fresh {DISPLAY[app]} copy "
                      f"takes that side.")
         try:
@@ -204,13 +204,19 @@ def open_seats(store: Store, s: Settings, d: Debate, other_chat: str = "", other
                 f"\"join the board debate {d.id}\".\n\n{tasks.TASK_RULES}\n"
                 f"Now call wait_for_turn with debate_id \"{d.id}\" and handle \"{handle}\", and write the first task."
                 + handle_line(d, seat))
-    fallback = ("" if s.live_only else f" If it doesn't join within {s.live_wait // 60} minutes, a fresh "
+    fallback = ("" if not can_stand_in(s, app) else f" If it doesn't join within {s.live_wait // 60} minutes, a fresh "
                 f"{DISPLAY[app]} copy takes that side, working from the brief.")
     return (f"This chat holds the {DISPLAY[me]} side of live debate {d.id} and proposes first.\n\n"
             f"Tell the user: open{how}, the one whose context should be used, and "
             f"say \"join the board debate {d.id}\".{fallback}\n\n{LIVE_RULES}\n"
             f"Now call wait_for_turn with debate_id \"{d.id}\" and handle \"{handle}\": it is your turn first."
             + handle_line(d, seat))
+
+
+def can_stand_in(s: Settings, app: str) -> bool:
+    """Whether a fresh copy can take over from a chat that is away in a live debate. Never for Grok: the board can't
+    run it, so it only reminds the user."""
+    return not s.live_only and app in BACKGROUND_APPS
 
 
 def joinable(seat: Seat) -> bool:
@@ -266,8 +272,9 @@ def join(store: Store, s: Settings, caller_app: str | None, debate_id: str = "",
     if target is None:
         origin = next((x for x in every if x.key == d.origin), None)
         if origin is not None and origin.app == me:
+            partner = next((x for x in every if x.key == partner_of(d)), None)
             raise LiveError(f"The {DISPLAY[me]} side of debate {d.id} is the chat that opened it. Join from "
-                            f"{DISPLAY[other(me)]} instead.")
+                            f"{DISPLAY.get(partner.app if partner else '', DISPLAY[other(me)])} instead.")
         raise LiveError(f"No seat in debate {d.id} is waiting for a {DISPLAY[me]} chat. Its seats: "
                         + ", ".join(f'"{x.label}" ({key_name(x.app)})' for x in every) + ".")
     if d.project_id is not None and target.joined and not (session and target.openai_session == session):
@@ -575,7 +582,8 @@ def check(store: Store, s: Settings, notifier, debate_id: str, now: float | None
 
 def _check_seat(store: Store, s: Settings, notifier, d: Debate, st: Step, seat: Seat, turns: list[Turn],
                 now: float) -> bool:
-    stand_ins = d.mode == "live" and not s.live_only  # never for a task worker, nor on a live-only board
+    # Never for a task worker, on a live-only board, or for a Grok chat.
+    stand_ins = d.mode == "live" and can_stand_in(s, seat.app or st.author)
     if seat.stand_in and stand_ins:
         return True
     ready = _turn_ready_at(d, turns)

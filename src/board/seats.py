@@ -25,7 +25,7 @@ from board.config import Settings
 from board.debates import DebateError
 from board.direct import MODES, Direct, can_direct, direct_words, is_stricter, parse_direct
 from board.engine import checker_states, current_result, open_steps, pending_checkers, task_count
-from board.models import DISPLAY, USER_KEY, Debate, Seat, Turn, partner_of
+from board.models import BACKGROUND_APPS, DISPLAY, USER_KEY, Debate, Seat, Turn, partner_of
 from board.project_board import only_on_the_page
 from board.revision import short_rev
 from board.store import OWNER_ID, Store
@@ -37,11 +37,14 @@ from board.turnfmt import FormatError, parse_check
 
 NO_HEADLESS = ("Runs on its own needs the Docker board, which runs Claude and ChatGPT in the background. This board "
                "only works while your chats are open, so the seat stays a chat.")
+NO_HEADLESS_GROK = "The board can only run Claude and ChatGPT seats on its own, so a Grok seat stays a chat."
 
 
 def headless_reason(s: Settings, app: str = "") -> str:
     """Why a seat can't run on its own on this board, or "" when it can. The Docker board runs `claude -p` and
     `codex exec`; the desktop app (live-only) and a board without those CLIs can't."""
+    if app and app not in BACKGROUND_APPS:
+        return NO_HEADLESS_GROK
     if s.live_only:
         return NO_HEADLESS
     for name, cmd, word in (("claude", s.claude_bin, "Claude Code (the claude command)"),
@@ -324,9 +327,10 @@ def add_seat(store: Store, s: Settings, caller_app: str | None, debate_id: str, 
     job = (job or "").strip()[:2000]
     if job and not quoted(job, words):
         raise DebateError("The job must be the user's own words, taken from users_words. Nothing changed.")
-    app = {"chatgpt": "gpt", "gpt": "gpt", "claude": "claude", "person": "person"}.get((app or "").strip().lower(), "")
+    app = {"chatgpt": "gpt", "gpt": "gpt", "claude": "claude", "grok": "grok",
+           "person": "person"}.get((app or "").strip().lower(), "")
     if not app:
-        raise DebateError("app must be claude, chatgpt or person.")
+        raise DebateError("app must be claude, chatgpt, grok or person.")
     label = _one(label)[:60] or ("You" if app == "person" else DISPLAY[app])
     if any(x.label.lower() == label.lower() for x in every):
         raise DebateError(f"There is already a seat named \"{label}\". Pick another name.")

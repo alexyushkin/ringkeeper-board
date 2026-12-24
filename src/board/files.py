@@ -285,7 +285,7 @@ def owner_of(store: Store, debate_id: str | None = None, context: str | None = N
         if not found:
             raise FileError(f'No saved context is named "{context.strip()}". Call list_contexts to find the right name.')
         if len(found) > 1:
-            raise FileError(f'Both apps saved a context named "{found[0].name}". Ask the user which one, or save this '
+            raise FileError(f'Two apps saved a context named "{found[0].name}". Ask the user which one, or save this '
                             "one under a clearer name.")
         return Owner("context", str(found[0].id), f'saved context "{found[0].name}"')
     raise FileError("Say where the file is: pass debate_id for a session, or context for a saved context.")

@@ -103,8 +103,8 @@ If that doesn't open the app, add the topic <code>{html.escape(topic)}</code> by
 
 def list_page(debates, phone: str = "", owner: bool = True, clients=()) -> str:
     if not debates:
-        rows = ('<p class="muted">No debates yet. Start one from a Claude or ChatGPT chat: ask it to bring in '
-                'the other model.</p>')
+        rows = ('<p class="muted">No debates yet. Start one from a Claude, ChatGPT or Grok chat: ask it to '
+                'bring in one of the others.</p>')
     else:
         rows = "".join(
             f'<div class="card"><a href="/d/{d.id}"><strong>{html.escape(d.title)}</strong></a><br>'
@@ -122,8 +122,8 @@ def list_page(debates, phone: str = "", owner: bool = True, clients=()) -> str:
 def contexts_page(items, owner: bool = True) -> str:
     from board.contexts import where
 
-    intro = ('<p class="muted">What your Claude and ChatGPT chats saved for each other. In a chat, say '
-             '"save this chat to Ringkeeper Board"; in the other app, ask it to read that saved context or to '
+    intro = ('<p class="muted">What your Claude, ChatGPT and Grok chats saved for each other. In a chat, say '
+             '"save this chat to Ringkeeper Board"; in another app, ask it to read that saved context or to '
              'start a debate with it as background.</p>')
     if not items:
         return page("Saved contexts", f"<h1>Saved contexts</h1>{intro}<p>Nothing has been saved yet.</p>", owner=owner)
@@ -460,8 +460,9 @@ def _add_seat_form(d, owner: bool) -> str:
         return ""
     return (f'<details><summary>Add a seat</summary><form method="post" action="/d/{d.id}/add-seat"><p class="row"><input '
             'name="label" placeholder="Name, such as Reviewer" maxlength="60" required><select name="app" aria-label="Who holds '
-            'it"><option value="claude">Claude</option><option value="gpt">ChatGPT</option><option value="person">Me, on this '
-            'page</option></select></p><label>Job, in your words<textarea name="job" maxlength="2000"></textarea></label>'
+            'it"><option value="claude">Claude</option><option value="gpt">ChatGPT</option><option value="grok">Grok</option>'
+            '<option value="person">Me, on this page</option></select></p>'
+            '<label>Job, in your words<textarea name="job" maxlength="2000"></textarea></label>'
             '<p class="row" style="font-size:.9rem"><label><input type="checkbox" name="must_pass" value="1"> Must pass '
             'results</label><label><input type="checkbox" name="gives_out_work" value="1"> Gives out work</label></p>'
             '<p><button>Add seat</button></p></form></details>')
@@ -721,15 +722,17 @@ def _direct_form(d, x, crew) -> str:
 def seats_panel(d, seats, owner: bool, headless_reason: str = "", workers: dict | None = None,
                 direct: dict | None = None, crew=(), in_project: bool = False) -> str:
     """Each seat with its job and switches; the Owner can change them, and undo a change another seat made."""
-    from board.models import partner_of
+    from board.models import DISPLAY, partner_of
+    from board.seats import NO_HEADLESS_GROK
 
     e = html.escape
     ended = d.status in ("done", "stopped", "failed")
     rows = []
     for x in seats:
+        not_alone = NO_HEADLESS_GROK if x.app == "grok" else headless_reason
         kind = ("person on the board page" if x.kind == "person" else "runs on its own" if x.kind == "headless"
                 else "Claude Code" if x.kind == "code" else "Claude Code, run by the worker on your computer"
-                if x.kind == "worker" else f"{'ChatGPT' if x.app == 'gpt' else 'Claude'} chat")
+                if x.kind == "worker" else f"{DISPLAY.get(x.app, 'Claude')} chat")
         role = ("lead" if d.mode == "tasks" else "opened it") if x.key == d.origin else (
             ("does the work" if d.mode == "tasks" else "other side") if x.key == partner_of(d) else "")
         on = ", ".join(label for k, _, label in SWITCH_LABELS if getattr(x, k))
@@ -749,11 +752,11 @@ def seats_panel(d, seats, owner: bool, headless_reason: str = "", workers: dict 
         if d.mode not in ("live", "tasks"):  # a background debate: its two sides have no jobs or switches
             rows.append(f"<li>{view}<details><summary>Change</summary>{_direct_form(d, x, crew)}</details></li>")
             continue
-        off = ' disabled title="Runs on its own needs the Docker board"'
+        off = f' disabled title="{e(not_alone)}"'
         boxes = "".join(
             f'<label style="margin-right:.75rem"><input type="checkbox" name="{name}" value="1"'
             + (" checked" if getattr(x, k) else "")
-            + (off if name == "runs_on_its_own" and headless_reason and not x.runs_headless else "")
+            + (off if name == "runs_on_its_own" and not_alone and not x.runs_headless else "")
             + f'> {label}</label>' for k, name, label in SWITCH_LABELS)
         undo = (f'<form method="post" action="/d/{d.id}/seat/{e(x.key)}/undo" style="margin:.25rem 0"><button '
                 f'class="secondary">Undo the last change</button></form>' if x.job_undo is not None else "")
@@ -761,7 +764,7 @@ def seats_panel(d, seats, owner: bool, headless_reason: str = "", workers: dict 
                 + _ask_first(f"Let another chat take {x.label}? The chat that holds it now loses the seat.")
                 + '><button class="secondary">Let another chat take it</button></form>'
                 if in_project and x.key != d.origin and x.joined and x.kind in ("chat", "code", "agent") else "")
-        why = f'<p class="muted" style="font-size:.85rem">{e(headless_reason)}</p>' if headless_reason else ""
+        why = f'<p class="muted" style="font-size:.85rem">{e(not_alone)}</p>' if not_alone else ""
         rows.append(f'<li>{view}<details><summary>Change</summary><form method="post" action="/d/{d.id}/seat/{e(x.key)}">'
                     f'<label>Job, in your words<textarea name="job" maxlength="2000">{e(x.job)}</textarea></label>'
                     f'<p class="row" style="font-size:.9rem">{boxes}</p>{why}<p><button>Save</button></p></form>'

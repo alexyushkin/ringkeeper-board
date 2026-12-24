@@ -89,7 +89,7 @@ def test_who_can_join(env):
     _, d = open_live(env)
     with pytest.raises(debates.DebateError, match="chat that opened it"):
         live.join(env.store, env.settings, "gpt", d.id)
-    with pytest.raises(debates.DebateError, match="Claude and ChatGPT"):
+    with pytest.raises(debates.DebateError, match="Claude, ChatGPT and Grok"):
         live.join(env.store, env.settings, None, d.id)
     assert "No live debate is waiting for a ChatGPT chat" in live.join(env.store, env.settings, "gpt")
 

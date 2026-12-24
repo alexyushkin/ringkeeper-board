@@ -44,7 +44,7 @@ def board(env):
     server.should_exit = True
 
 
-def sign_in(base: str, user_agent: str, password: str = PASSWORD) -> str:
+def sign_in(base: str, user_agent: str, password: str = PASSWORD, name: str = "Claude", scope: str = "") -> str:
     """Walk discovery, registration, the password page and the token exchange like a chat app."""
     c = httpx2.Client(timeout=10, follow_redirects=False)
     r = c.post(f"{base}/mcp", json={})
@@ -52,17 +52,19 @@ def sign_in(base: str, user_agent: str, password: str = PASSWORD) -> str:
     meta = c.get(f"{base}/.well-known/oauth-protected-resource/mcp").json()
     assert meta["resource"] == f"{base}/mcp"
     redirect = "https://claude.ai/api/mcp/auth_callback"
-    reg = c.post(f"{base}/register", json={"client_name": "Claude", "redirect_uris": [redirect],
+    reg = c.post(f"{base}/register", json={"client_name": name, "redirect_uris": [redirect],
                                            "grant_types": ["authorization_code", "refresh_token"],
-                                           "response_types": ["code"], "token_endpoint_auth_method": "none"}).json()
+                                           "response_types": ["code"], "token_endpoint_auth_method": "none",
+                                           **({"scope": scope} if scope else {})}).json()
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
     r = c.get(f"{base}/authorize", params={"response_type": "code", "client_id": reg["client_id"],
                                            "redirect_uri": redirect, "code_challenge": challenge,
-                                           "code_challenge_method": "S256", "state": "s1"})
+                                           "code_challenge_method": "S256", "state": "s1",
+                                           **({"scope": scope} if scope else {})})
     req = re.search(r"req=([^&]+)", r.headers["location"]).group(1)
     page = c.get(f"{base}/oauth/login?req={req}")
-    assert "Claude wants to use your board" in page.text
+    assert f"{name} wants to use your board" in page.text
     r = c.post(f"{base}/oauth/login", data={"req": req, "password": password})
     if r.status_code != 302:
         return ""

@@ -1,7 +1,7 @@
 """Sign-in for the chat apps (OAuth 2.1 with dynamic client registration and PKCE) and for the web
 page (a session cookie).
 
-Claude and ChatGPT both register themselves, send the person to the board's sign-in page, and get
+Claude, ChatGPT and Grok register themselves, send the person to the board's sign-in page, and get
 tokens. Every token and session carries the id of the user who signed in, and the chat tools and web
 page only see that user's data. A self-hosted board has one user, the owner, who signs in with the
 board password. Tokens are stored hashed in SQLite, so restarts keep apps connected and a copied
@@ -28,6 +28,7 @@ from mcp.server.auth.provider import (
 )
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
+from board.models import is_grok
 from board.store import OWNER_ID
 
 ACCESS_TTL = 24 * 3600
@@ -51,6 +52,7 @@ CREATE TABLE IF NOT EXISTS agent_keys (id INTEGER PRIMARY KEY, user_id INTEGER N
 AGENT_KEY_PREFIX = "rbk_"
 AGENT_SIDES = {"claude": "Claude", "gpt": "ChatGPT"}
 AGENT_CLIENT = "agent-key:"
+_APP_SCOPE = "app:"  # added to a sign-in when it is read, from the name the app registered with; never stored
 _USED_EVERY = 60  # how often a key's "last used" time is written
 
 
@@ -64,6 +66,13 @@ def agent_side(token: AccessToken | None) -> str | None:
         return None
     side = next((x.removeprefix("side:") for x in token.scopes if x.startswith("side:")), None)
     return side if side in AGENT_SIDES else None
+
+
+def signed_in_app(token: AccessToken | None) -> str | None:
+    """"grok" when the app signed in under Grok's name. Claude and ChatGPT are recognized by their User-Agent."""
+    if token is None or (token.client_id or "").startswith(AGENT_CLIENT):
+        return None
+    return next((x.removeprefix(_APP_SCOPE) for x in token.scopes if x.startswith(_APP_SCOPE)), None)
 
 
 def check_password(given: str, expected: str) -> bool:
@@ -203,7 +212,15 @@ class BoardOAuth:
         if token.startswith(AGENT_KEY_PREFIX):
             return self.agent_token(token)
         raw = self._load(token, "access")
-        return AccessToken.model_validate_json(raw).model_copy(update={"token": token}) if raw else None
+        if not raw:
+            return None
+        tok = AccessToken.model_validate_json(raw)
+        client = await self.get_client(tok.client_id)
+        # An app can ask for any scope, so only the board's own reading of its name counts here.
+        scopes = [x for x in tok.scopes if not x.startswith(_APP_SCOPE)]
+        if client is not None and is_grok(client.client_name or ""):
+            scopes.append(_APP_SCOPE + "grok")
+        return tok.model_copy(update={"token": token, "scopes": scopes})
 
     async def revoke_token(self, token) -> None:
         with self._db() as c:

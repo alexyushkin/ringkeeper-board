@@ -2,29 +2,45 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Literal
 
 from board.direct import Direct
 
-Author = str  # a seat key: "claude" or "gpt" for a session's first seat of each app, "s2", "s3"... for more
+Author = str  # a seat key: "claude", "gpt" or "grok" for a session's first seat of each app, "s2"... for more
 Status = Literal["open", "running", "waiting_limit", "waiting_approval", "in_review", "flagged", "paused", "finalizing",
                  "done", "stopped", "failed"]
 TurnKind = Literal["turn", "conclusion", "signoff", "task", "result", "review", "check"]
 SeatKind = Literal["chat", "code", "agent", "headless", "person"]
 
-AUTHORS: tuple[str, str] = ("claude", "gpt")
-DISPLAY = {"claude": "Claude", "gpt": "ChatGPT"}
+AUTHORS: tuple[str, ...] = ("claude", "gpt", "grok")
+DISPLAY = {"claude": "Claude", "gpt": "ChatGPT", "grok": "Grok"}
+# The apps the board can run itself (`claude -p`, `codex exec`): background debates, stand-ins, seats that run on
+# their own. Not Grok: only the user's own Grok chats hold a Grok seat.
+BACKGROUND_APPS: tuple[str, ...] = ("claude", "gpt")
 # The author of the user's own pass or send-back from the board page (Accept anyway, Send back).
 USER_KEY = "user"
 
 
 def other(author: str) -> str:
+    """The app of the other chat when the user names none: Claude and ChatGPT pick each other, Grok picks Claude."""
     return "gpt" if author == "claude" else "claude"
 
 
+def is_grok(said: str) -> bool:
+    """Whether an app's name for itself is Grok's. grok.com signs in as "Grok" (seen 2026-12-23)."""
+    return bool(re.search(r"\b(grok|xai)\b", (said or "").lower()))
+
+
+def or_list(names) -> str:
+    """"ChatGPT or Grok"; "Claude, ChatGPT or Grok"."""
+    names = list(names)
+    return " or ".join(x for x in (", ".join(names[:-1]), names[-1]) if x) if names else ""
+
+
 def key_name(key: str) -> str:
-    """A seat's name for texts when no label is known: the app for "claude" and "gpt", otherwise the key."""
+    """A seat's name for texts when no label is known: the app for "claude", "gpt" and "grok", otherwise the key."""
     return DISPLAY.get(key, key)
 
 
@@ -79,15 +95,15 @@ class Document:
     kind: str = "document"  # document: a file in docs/ | context: a saved chat context, shown inline
 
 
-APP_LABELS = {"claude": "Claude", "gpt": "ChatGPT", "other": "another app"}
+APP_LABELS = {**DISPLAY, "other": "another app"}
 
 
 @dataclass
 class SavedContext:
-    """What a Claude or ChatGPT chat saved about itself, so a debate or the other app can use it."""
+    """What a Claude, ChatGPT or Grok chat saved about itself, so a debate or the other apps can use it."""
 
     name: str
-    app: str  # claude | gpt | other: the app that saved it
+    app: str  # claude | gpt | grok | other: the app that saved it
     summary: str
     project: str = ""
     chat: str = ""
@@ -104,15 +120,15 @@ class SavedContext:
 @dataclass
 class Seat:
     """One seat in a session and who holds it: a chat window, Claude Code or another agent, a CLI the board runs
-    itself (the Docker board only), or a person on the board page. Each seat has its own id and a key ("claude" and
-    "gpt" for a session's first seat of each app, so older sessions keep theirs; "s2", "s3"... for more). The handle
+    itself (the Docker board only), or a person on the board page. Each seat has its own id and a key ("claude", "gpt"
+    and "grok" for a session's first seat of each app, so older sessions keep theirs; "s2", "s3"... for more). The handle
     is the board-issued key the chat passes back on every call; it is what identifies the chat, since neither app
     tells the board which chat is calling."""
 
     debate_id: str
     key: str
     id: int | None = None
-    app: str = ""  # claude | gpt | person
+    app: str = ""  # claude | gpt | grok | person
     kind: str = "chat"  # chat | code | agent | headless | worker (the program on the user's computer) | person
     label: str = ""
     job: str = ""  # the user's instructions for this seat, in their exact words
