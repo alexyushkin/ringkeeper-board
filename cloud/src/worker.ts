@@ -2,8 +2,10 @@
 // worker key (made on the session page), which is tied to one seat of one session: it can't lead, approve, or read
 // anything else. The Python board answers the same calls the same way (src/board/server.py).
 //
-//   POST /worker/next  {"instance", "state": "idle|working|limit|failed", "until": <unix seconds>, "have": "<step>"}
-//     -> {"state": "work|wait|busy|over", "session", "title", "seat", "reason", "step", "turn", "context", "files"}
+//   POST /worker/next  {"instance", "state": "idle|working|limit|failed", "until": <unix seconds>, "have": "<step>",
+//                       "commands": ["npm test"]}  (what the owner allowed on that computer; needed in a project)
+//     -> {"state": "work|wait|busy|over", "session", "title", "seat", "reason", "step", "turn", "context", "files",
+//         "project", "commands", "approvals"}  (the last three only in a project)
 //   POST /worker/post  {"instance", "step", "content"}
 //     -> {"status": "posted|already|rejected|moved|busy", "message"}
 import type { WorkerAnswer, WorkerPosted, WorkerReport } from "./core";
@@ -33,7 +35,7 @@ export async function workerCall(request: Request, path: string, board: WorkerBo
   }
   const text = (name: string) => (typeof body[name] === "string" ? (body[name] as string) : "");
   const answer = path === "/worker/next"
-    ? await board.workerNext(key, text("instance"), { state: text("state"), until: Number(body.until) > 0 ? Number(body.until) * 1000 : undefined, have: text("have") || undefined }, base)
+    ? await board.workerNext(key, text("instance"), { state: text("state"), until: Number(body.until) > 0 ? Number(body.until) * 1000 : undefined, have: text("have") || undefined, commands: body.commands }, base)
     : await board.workerPost(key, text("instance"), text("step"), text("content"), base);
   return answer ? json(answer) : json({ error: WRONG_KEY }, 401);
 }

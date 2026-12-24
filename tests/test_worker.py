@@ -113,7 +113,7 @@ def test_claude_code_runs_restricted_in_its_folder_with_only_the_listed_commands
     assert not {"ANTHROPIC_API_KEY", "GITHUB_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "BOARD_WORKER_HOME"} & set(call["env"])
     assert lab.key not in json.dumps(call)
     lab.cfg.commands = []
-    assert "Bash" not in " ".join(worker.claude_args(lab.cfg, Path("x"), []))
+    assert "Bash" not in " ".join(worker.claude_args(lab.cfg, Path("x"), [], []))
 
 
 def test_the_seat_can_start_from_a_copy_of_an_existing_conversation(lab):
@@ -203,11 +203,11 @@ def test_lost_connection_during_a_run_and_a_reply_that_never_arrives(lab):
     w = lab.worker()
     real_next, real_post, lost = w.board.next, w.board.post, []
 
-    def next_(state, *a):
+    def next_(state, *a, **kw):
         if state == "working":
             lost.append(1)
             raise worker.Offline("no network")
-        return real_next(state, *a)
+        return real_next(state, *a, **kw)
 
     def post(*a):
         real_post(*a)  # the board has it, but the worker never hears
@@ -244,7 +244,7 @@ def test_the_same_task_arriving_twice_is_done_once(lab):
     w = lab.worker()
     first = w.board.next("idle")
     lab.until(w, lambda: lab.results())
-    w.board.next = lambda *a: first  # the board's old answer comes again, late
+    w.board.next = lambda *a, **kw: first  # the board's old answer comes again, late
     w.tick()
     w.tick()
     assert len(lab.results()) == 1 and w.st.step == ""

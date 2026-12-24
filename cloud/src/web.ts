@@ -2,7 +2,9 @@ import { DISPLAY } from "./rules";
 import { shortRev } from "./revision";
 import { ENDED, STATUS_WORDS, offered } from "./transitions";
 import type { DebateView, SavedContext } from "./board";
-import type { SharedFile } from "./core";
+import type { ActionCard, ProjectView, SharedFile } from "./core";
+import { LIST_WORDS, PLACE_WORDS, listsFor } from "./projects";
+import type { Listed } from "./projects";
 import { sizeText, typeWord } from "./files";
 import { envChanged, envLabel, envMismatch, person, scopeLabel, scopeMeans } from "./grants";
 import { CAN, COMMENT_HINT, ROLES } from "./team";
@@ -40,7 +42,7 @@ export function html(title: string, body: string, opts: { signedIn?: boolean; st
   headers.set("X-Frame-Options", "DENY");
   headers.set("Referrer-Policy", "same-origin");
   headers.set("Cache-Control", "no-store");
-  const team = opts.owner === false ? "" : `<a href="/team">Team</a>`;
+  const team = opts.owner === false ? "" : `<a href="/projects">Projects</a><a href="/team">Team</a>`;
   const nav = opts.signedIn ? `<a href="/">Debates</a><a href="/approvals">Approvals</a><a href="/contexts">Saved contexts</a>${team}<a href="/me">Settings</a><a class="muted" href="/signout">Sign out</a>` : "";
   return new Response(
     `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
@@ -261,7 +263,8 @@ export function thread(v: DebateView): string {
   }).join("");
   const ended = ENDED.includes(d.status);
   const reason = d.status === "failed" ? d.waitReason : ended ? "" : v.now;
-  const approval = v.approval
+  const inProject = !!v.project || !!v.actions?.length;
+  const approval = v.approval && !v.project
     ? `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">${canApprove ? "Your approval is needed" : "Waiting for approval"}</h2>
 <p>Your ${escape(name(v.approval.by))} chat wants to:</p><ul>${v.approval.asks.map((x) => `<li>${escape(x)}</li>`).join("")}</ul>
 ${v.approval.leadNotes ? `<p class="muted">Your ${escape(name(d.origin))} chat reviewed the result and accepted it: ${escape(v.approval.leadNotes)}</p>` : ""}
@@ -275,7 +278,10 @@ ${canApprove ? `<form method="post" action="/d/${escape(d.id)}/approve"><label>O
   const back = `/d/${d.id}`;
   const requests = v.requests.map((g) => requestCard(g, back, canApprove)).join("");
   const grants = v.grants.length ? `<div class="card"><h2 style="font-size:1.05rem;margin-top:0">Approved writes in this session</h2><ul class="list">${v.grants.map((g) => grantRow(g, back, "", canApprove)).join("")}</ul></div>` : "";
-  return `${requests}${review}${approval}${grants}<div class="card"><p style="margin-top:0"><span class="pill">${escape(word)}</span> ${escape(reason)}</p>
+  const actions = (v.actions ?? []).filter((g) => g.state === "pending").map((g) => actionCard(g, back, v.role === "Owner", v.approval?.result ?? "")).join("");
+  const done = (v.actions ?? []).filter((g) => g.state !== "pending");
+  const history = inProject && done.length ? `<div class="card"><h2 style="font-size:1.05rem;margin-top:0">Actions you decided on</h2><ul class="list">${done.map((g) => actionRow(g, back, "", v.role === "Owner")).join("")}</ul></div>` : "";
+  return `${requests}${review}${actions}${approval}${grants}${history}<div class="card"><p style="margin-top:0"><span class="pill">${escape(word)}</span> ${escape(reason)}</p>
 ${v.outcome && d.status === "done" ? `<p><strong>${escape(v.outcome)}</strong></p>` : ""}
 <ul>${seats}</ul><p class="muted">${d.mode === "tasks" ? `Task session, up to ${d.settings.maxRounds} task(s)` : `Up to ${d.settings.maxRounds} round(s)`}. Started ${time(d.createdAt)} from ${escape(name(d.origin))}.</p>
 ${v.heldCount ? `<p><strong>${v.heldCount} message${v.heldCount === 1 ? "" : "s"} held</strong> <span class="muted">See below which seat didn't get it, and why.</span></p>` : ""}
@@ -294,16 +300,106 @@ function buttons(d: DebateView["debate"]): string {
   return `<p class="row" style="margin:0">${shown.map(([, action, label, cls]) => `<form method="post" action="/d/${escape(d.id)}/${action}" style="margin:0"><button class="${cls}">${label}</button></form>`).join("")}<span class="muted">Stop ends it for good; both chats are told.</span></p>`;
 }
 
-export function approvalsPage(v: { grants: Grant[]; checks: Check[]; titles: Record<string, string>; owner?: boolean; canApprove?: number[] }, notice = "", error = ""): Response {
+export function approvalsPage(v: { grants: Grant[]; checks: Check[]; titles: Record<string, string>; owner?: boolean; canApprove?: number[]; actions?: ActionCard[] }, notice = "", error = ""): Response {
   const owner = v.owner !== false;
   const may = (g: Grant) => owner || (v.canApprove ?? []).includes(g.id);
   const waiting = v.grants.filter((g) => g.state === "pending");
   const rest = v.grants.filter((g) => g.state !== "pending");
   return html("Approvals", `<h1 style="font-size:1.4rem">Approvals</h1>${notice ? `<p class="pill">${escape(notice)}</p>` : ""}${error ? `<p class="error">${escape(error)}</p>` : ""}
 <p class="muted">Every write to a client's system needs an approval from this page or a session page. Ringkeeper Connect asks the board right before each write, and nothing a chat says counts as approval. Revoke stops an approval for every write that hasn't run yet.${owner ? ` The check key for Ringkeeper Connect is in <a href="/me">Settings</a>.` : ""}</p>
+${(v.actions ?? []).filter((g) => g.state === "pending").map((g) => actionCard(g, "/approvals", owner)).join("")}
 ${waiting.map((g) => requestCard(g, "/approvals", may(g))).join("")}
+${(v.actions ?? []).some((g) => g.state !== "pending") ? `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Project actions</h2><ul class="list">${(v.actions ?? []).filter((g) => g.state !== "pending").map((g) => actionRow(g, "/approvals", g.title, owner)).join("")}</ul></div>` : ""}
 <div class="card"><h2 style="font-size:1.1rem;margin-top:0">All approvals</h2>${rest.length ? `<ul class="list">${rest.map((g) => grantRow(g, "/approvals", v.titles[g.debateId] ?? "", may(g))).join("")}</ul>` : `<p class="muted">None yet.</p>`}</div>
 <div class="card"><h2 style="font-size:1.1rem;margin-top:0">Recent checks</h2>${v.checks.length ? v.checks.map((c) => checkEvent(c).html).join("") : `<p class="muted">No writes checked yet.</p>`}</div>`, { signedIn: true, owner });
+}
+
+/** What exactly an approval of one action covers. */
+function actionTarget(g: ActionCard): string {
+  const rows = g.command ? `<li>Command: <code>${escape(g.command)}</code></li><li>Commit: <code>${escape(g.commit)}</code></li>` : `<li>Done by hand: the board can't check or stop this one itself.</li>`;
+  return `<ul>${rows}<li>Result version: <code>${escape(g.revision)}</code></li></ul>`;
+}
+
+/** One action waiting for the Owner, with exactly what it is for. */
+export function actionCard(g: ActionCard, back: string, owner: boolean, result = ""): string {
+  const buttons = owner ? `<form method="post" action="/grants/${g.id}/approve"><input type="hidden" name="back" value="${escape(back)}">
+<label>Optional note for the agent<textarea name="note" maxlength="1000"></textarea></label>
+<p class="row"><button${g.problem ? " disabled" : ""}>Approve</button> <button class="secondary" formaction="/grants/${g.id}/decline">Decline</button></p></form>
+<p class="muted">It works once, for this version only, and ends after 24 hours.${g.command ? " The runner runs it in your own account, with your sign-ins, and so does any code in that commit it starts." : ""}</p>` : `<p class="muted">Only the Owner can approve this. A comment saying "approved" doesn't count.</p>`;
+  return `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">${owner ? "Your approval is needed" : "Waiting for approval"}: ${escape(g.action)}</h2>
+${back === "/approvals" ? `<p>In <a href="/d/${escape(g.debateId)}">${escape(g.title)}</a></p>` : ""}${actionTarget(g)}
+${g.problem ? `<p class="error"><strong>${escape(g.problem)}.</strong> Approve is off. Decline it, and let the chats ask again.</p>` : ""}
+${result ? `<details><summary><strong>The result it is for</strong> <span class="muted">(the full report)</span></summary><div class="turn" style="border-left:3px solid var(--line);padding-left:.75rem">${body(result)}</div></details>` : ""}${buttons}</div>`;
+}
+
+/** One decided action: what happened to it and, while it wasn't used, Take it back. */
+export function actionRow(g: ActionCard, back: string, title: string, owner: boolean): string {
+  const open = g.state === "granted" && g.usedAt == null && g.revokedAt == null;
+  return `<li><span class="pill">${escape(g.state === "declined" ? "Declined" : open && !g.problem ? "Approved" : g.usedAt != null ? "Used" : "Ended")}</span> <strong>${escape(g.action)}</strong>${title ? ` · <a href="/d/${escape(g.debateId)}">${escape(title)}</a>` : ""}
+<div>${escape(g.state === "declined" ? "Declined" : "Approved")} by ${escape(person(g.grantedBy))} ${time(g.grantedAt ?? 0)}${g.state === "declined" ? "" : `; ${escape(g.problem || g.revokeReason || g.words)}${g.finishedAt ? ` ${time(g.finishedAt)}` : ""}`}.</div>
+<div class="muted" style="font-size:.9rem;overflow-wrap:anywhere">${g.command ? `<code>${escape(g.command)}</code> at commit <code>${escape(g.commit.slice(0, 12))}</code>, ` : ""}for version <code>${escape(g.revision)}</code>${g.note ? `. Note: ${escape(g.note)}` : ""}</div>${open && !g.problem && owner
+    ? `<form method="post" action="/grants/${g.id}/revoke" style="margin:.25rem 0"><input type="hidden" name="back" value="${escape(back)}"><button class="secondary">Take it back</button></form>` : ""}</li>`;
+}
+
+/** The Owner's projects. */
+export function projectsPage(list: { id: number; name: string; client: string; sessions: number; runner: string }[], clients: { id: number; name: string }[], error = ""): Response {
+  const rows = list.map((p) => `<li><a href="/projects/${p.id}"><strong>${escape(p.name)}</strong></a>${p.client ? ` <span class="muted">for ${escape(p.client)}</span>` : ""}<div class="muted">${p.sessions} session${p.sessions === 1 ? "" : "s"} · ${escape(p.runner)}</div></li>`).join("");
+  return html("Projects", `<h1 style="font-size:1.4rem">Projects</h1>${error ? `<p class="error">${escape(error)}</p>` : ""}
+<p class="muted">A project says what an agent may do by itself, what waits for your approval, and what never happens. Put a task session in one on its page.</p>
+<div class="card">${rows ? `<ul class="list">${rows}</ul>` : `<p class="muted">None yet.</p>`}</div>
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">New project</h2><form method="post" action="/projects"><p class="row"><input name="name" placeholder="Name" maxlength="80" required>
+<select name="client" aria-label="Client"><option value="">No client</option>${clients.map((c) => `<option value="${c.id}">${escape(c.name)}</option>`).join("")}</select><button>Add</button></p></form></div>`, { signedIn: true, status: error ? 400 : 200 });
+}
+
+/** One project: its three lists, the runner, its approvals and every change. */
+export function projectPage(v: ProjectView, error = "", top = ""): Response {
+  const at = `/projects/${v.project.id}`;
+  const card = (list: Listed, note: string) => {
+    const rows = v.actions.filter((a) => a.list === list).map((a) => `<li><strong>${escape(a.name)}</strong> <span class="muted">${escape(PLACE_WORDS[a.place])}</span>${a.command && a.command !== a.name ? `<div><code>${escape(a.command)}</code></div>` : ""}
+${a.place === "agent" && list === "ask" ? `<div class="muted">The agent can't run it until you move it to "${LIST_WORDS.ahead}".</div>` : ""}<div class="muted" style="font-size:.85rem">Set by ${escape(a.changedBy)}, ${time(a.changedAt)}</div>
+<div class="row" style="margin-top:.25rem">${listsFor(a.place).filter((l) => l !== list).map((l) => `<form method="post" action="${at}/action/${a.id}"><input type="hidden" name="list" value="${l}"><button class="secondary">Move to “${LIST_WORDS[l]}”</button></form>`).join("")}${a.place === "runner" ? "" : `<form method="post" action="${at}/action/${a.id}/remove" data-confirm="${escape(`Take "${a.name}" off the lists?`)}"><button class="secondary">Take out</button></form>`}</div></li>`).join("");
+    return `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">${LIST_WORDS[list]}</h2><p class="muted">${note}</p>${rows ? `<ul class="list">${rows}</ul>` : `<p class="muted">Nothing here.</p>`}</div>`;
+  };
+  const list = (xs: string[], none: string) => (xs.length ? `<ul class="list">${xs.join("")}</ul>` : `<p class="muted">${none}</p>`);
+  return html(v.project.name, `<h1 style="font-size:1.4rem">${escape(v.project.name)}</h1>${v.client ? `<p class="muted">For ${escape(v.client)}</p>` : ""}${error ? `<p class="error">${escape(error)}</p>` : ""}${top}
+${card("ahead", "The agent does these without asking, besides work on its own branch.")}
+${card("ask", "Everything new starts here. Each approval is for one exact version and works once.")}
+${card("never", "These can't be asked for or approved.")}
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Add something done by hand</h2><p class="muted">For what a person or a chat does itself, such as publishing on a website. The board records your approval but can't stop a click there. Commands are typed on your computer, not here.</p>
+<form method="post" action="${at}/add"><p class="row"><input name="name" placeholder="publish the site" maxlength="60" required><button>Add</button></p></form></div>
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">The runner</h2><p>Now: ${escape(v.runner)}.</p><p class="muted">It runs the commands you approve, in your own account, where the agent can't reach it. Your computer has to be on.</p>
+<div class="row"><form method="post" action="${at}/runner"${v.hasRunner ? ` data-confirm="Make a new runner key? The one it uses now stops working at once."` : ""}><button class="secondary">${v.hasRunner ? "New runner key" : "Set up the runner"}</button></form>${v.hasRunner ? `<form method="post" action="${at}/runner/remove" data-confirm="Turn the runner off? Its key stops working at once."><button class="secondary">Turn it off</button></form>` : ""}</div></div>
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Sessions</h2>${list(v.sessions.map((s) => `<li><a href="/d/${escape(s.id)}">${escape(s.title)}</a> <span class="pill">${escape(s.status)}</span></li>`), "None yet. Open a task session and pick this project there.")}</div>
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Approvals</h2>${list(v.approvals.map((g) => g.state === "pending" ? `<li><span class="pill">Waiting for you</span> <a href="/d/${escape(g.debateId)}">${escape(g.action)}</a></li>` : actionRow(g, at, g.title, true)), "None yet.")}</div>
+<div class="card"><details><summary>Every change to the lists</summary>${list(v.changes.map((c) => `<li>${escape(c.what)} <span class="muted">· ${escape(c.by)}, ${time(c.at)}</span></li>`), "None yet.")}</details></div>`, { signedIn: true, status: error ? 400 : 200 });
+}
+
+/** The runner's new key, shown once, with what to do with it. */
+export function runnerKeyCard(key: string, base: string): string {
+  return `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">The runner is ready to set up</h2>
+<p>On your computer, in <strong>your own</strong> account (not the agent's), in the Ringkeeper Board folder, run <code>uv run board runner add</code>. It asks for these two, for the project's folder, and for the commands you may want to approve:</p>
+<p>Board address: <code>${escape(base)}</code></p><p style="overflow-wrap:anywhere">Runner key (shown only now): <code>${escape(key)}</code></p>
+<p class="muted">Then start it with <code>uv run board runner run</code>. The key works for this project only. It can't approve anything.</p></div>`;
+}
+
+/** The Owner puts a task session in a project. */
+function projectForm(v: DebateView): string {
+  const d = v.debate;
+  if (d.mode !== "tasks" || (!v.project && v.role !== "Owner")) return "";
+  const now = v.project ? `<p>${v.role === "Owner" ? `<a href="/projects/${v.project.id}">${escape(v.project.name)}</a>` : escape(v.project.name)}. <span class="muted">Its lists decide what goes ahead, what waits for approval and what never happens. Seats, jobs and switches change only on this page.</span></p>` : "";
+  const pick = v.role !== "Owner" || ENDED.includes(d.status) ? "" : (v.projects ?? []).length
+    ? `<form method="post" action="/d/${escape(d.id)}/project"><p class="row"><select name="project" aria-label="Project"><option value="0">No project</option>${v.projects!.map((p) => `<option value="${p.id}"${p.id === v.project?.id ? " selected" : ""}>${escape(p.name)}</option>`).join("")}</select><button class="secondary">Save</button></p></form>`
+    : `<p class="muted">Not in a project. <a href="/projects">Make one</a> to set what an agent may do by itself and what waits for you.</p>`;
+  return now || pick ? `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Project</h2>${now}${pick}</div>` : "";
+}
+
+/** The Owner adds a seat on the page. */
+function addSeatForm(v: DebateView): string {
+  const d = v.debate;
+  if (d.mode !== "tasks" || v.role !== "Owner" || ENDED.includes(d.status)) return "";
+  return `<details><summary>Add a seat</summary><form method="post" action="/d/${escape(d.id)}/add-seat"><p class="row"><input name="label" placeholder="Name, such as Reviewer" maxlength="60" required>
+<select name="app" aria-label="Who holds it"><option value="claude">Claude</option><option value="gpt">ChatGPT</option><option value="person">Me, on this page</option></select></p>
+<label>Job, in your words<textarea name="job" maxlength="2000"></textarea></label><p class="row" style="font-size:.9rem"><label><input type="checkbox" name="must_pass" value="1"> Must pass results</label><label><input type="checkbox" name="gives_out_work" value="1"> Gives out work</label></p><p><button>Add seat</button></p></form></details>`;
 }
 
 /** The key Ringkeeper Connect uses to ask this board before a write. The Owner's Settings page only. */
@@ -400,8 +496,8 @@ ${on ? `<div class="muted" style="font-size:.9rem">${escape(on)}</div>` : ""}${v
 ${v.headless ? "" : `<p class="muted" style="font-size:.85rem">Runs on its own needs the Docker board, which runs Claude and ChatGPT in the background. This board only works while your chats are open.</p>`}
 <p><button>Save</button></p></form>${s.kind === "person" ? "" : directForm(v, s)}${undo}${workerForms(d, s)}</details></li>`;
   }).join("");
-  return `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Seats</h2><ul class="list">${rows}</ul>
-<p class="muted" style="font-size:.85rem;margin-bottom:0">Tell a chat its job in your words ("your job here is to fact-check every claim"), or ask the lead to bring in another seat. A job never approves anything or changes access.</p></div>`;
+  return `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Seats</h2><ul class="list">${rows}</ul>${addSeatForm(v)}
+<p class="muted" style="font-size:.85rem;margin-bottom:0">${v.project ? "This session is in a project, so seats, jobs and switches change only here." : `Tell a chat its job in your words ("your job here is to fact-check every claim"), or ask the lead to bring in another seat.`} A job never approves anything or changes access.</p></div>`;
 }
 
 export function debatePage(v: DebateView, error = "", top = ""): Response {
@@ -422,6 +518,7 @@ ${CAN.control.includes(v.role) ? buttons(d) : ""}</div>`;
 ${error ? `<p class="error">${escape(error)}</p>` : ""}${top}
 <div id="live" data-src="/d/${escape(d.id)}/live">${thread(v)}</div>
 ${controls}
+${projectForm(v)}
 ${seatsPanel(v)}
 ${filesPanel(d.id, v.files ?? [], CAN.comment.includes(v.role))}
 <div class="card"><details><summary>Brief</summary><h3 style="font-size:1rem">Summary</h3><div class="turn">${escape(b.summary)}</div>
