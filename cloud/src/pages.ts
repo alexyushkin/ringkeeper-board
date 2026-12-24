@@ -8,7 +8,7 @@ import { inviteEmail, signInEmail } from "./team";
 import type { PageResult } from "./result";
 import {
   agentsCard, approvalsPage, checkKeyCard, contextsPage, debatePage, html, linkPage, listPage, messagePage, settingsPage, signInPage, teamHome, teamPage, workerKeyCard,
-  teammateList, thread,
+  projectPage, projectsPage, runnerKeyCard, teammateList, thread,
 } from "./web";
 import { COOKIE, clearCookie, cookieValue, formOf, makeSession, makeTeammateSession, safeNext, samePassword, sessionUser, setCookie } from "./session";
 
@@ -18,8 +18,9 @@ export type BoardApi = {
   [K in "signInLocked" | "wrongPassword" | "rightPassword" | "sessionOk" | "isTeammate" | "myClients" | "listView" | "topic" | "sendTest"
     | "contextsView" | "deleteContextAs" | "grantsViewAs" | "newCheckKey" | "checkKeyMade" | "decideWriteAs" | "revokeAs" | "debateView" | "comment"
     | "control" | "decideSteps" | "person" | "clients" | "teamView" | "addClient" | "renameClient" | "invite" | "setRole" | "remove"
-    | "signInFor" | "signInLink" | "linkInfo" | "useLink" | "updatePerson" | "email" | "fileForPage" | "shareFileFromForm" | "deleteDebateAs" | "setSeatAs" | "setDirectAs" | "sendOnAs" | "undoJobAs" | "acceptAnywayAs" | "makeWorkerKeyAs" | "removeWorkerAs" | "sendBackAs" | "checkAs"
-    | "agentsView" | "makeAgentKey" | "revokeAgentKey"]: (...args: any[]) => Maybe<any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+    | "signInFor" | "signInLink" | "linkInfo" | "useLink" | "updatePerson" | "email" | "fileForPage" | "shareFileFromForm" | "deleteDebateAs" | "setSeatAs" | "setDirectAs" | "sendOnAs" | "undoJobAs" | "acceptAnywayAs" | "makeWorkerKeyAs" | "removeWorkerAs" | "freeSeatAs" | "sendBackAs" | "checkAs"
+    | "agentsView" | "makeAgentKey" | "projectsAs" | "addProjectAs" | "projectViewAs" | "setListAs" | "addHandAs" | "removeActionAs" | "setProjectAs" | "addSeatAs"
+    | "makeRunnerKeyAs" | "removeRunnerAs" | "revokeAgentKey"]: (...args: any[]) => Maybe<any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 };
 
 const redirect = (to: string, headers = new Headers()) => {
@@ -110,11 +111,21 @@ export async function boardPages(request: Request, b: BoardApi, password: string
   if (g && request.method === "POST") {
     const form = await formOf(request);
     const back = safeNext(form.get("back")) ?? "/approvals";
+    const backTo = /^\/d\/(d[0-9a-f]{8})$/.exec(back);
     const r: PageResult = g[2] === "revoke"
       ? await b.revokeAs(uid, Number(g[1]), base)
       : await b.decideWriteAs(uid, Number(g[1]), g[2] === "approve", String(form.get("scope") ?? "once"), String(form.get("note") ?? ""), base);
+    if (!r.ok && r.kind === "invalid" && backTo) {
+      const view = await b.debateView(backTo[1], uid);
+      if (view) return debatePage(view, r.message);
+    }
     if (!r.ok && r.kind === "invalid") return approvalsPage(await b.grantsViewAs(uid), "", r.message);
     return r.ok ? redirect(back) : failed(r, owner, back);
+  }
+
+  if (path === "/projects" || path.startsWith("/projects/")) {
+    if (!owner) return notFound(owner);
+    return projectRoutes(request, b, path, base);
   }
 
   // The check key and the agent keys: the Owner's only (a teammate's access is per client).
@@ -173,7 +184,7 @@ export async function boardPages(request: Request, b: BoardApi, password: string
     });
     return new Response(bytes, { headers });
   }
-  const sm = path.match(/^\/d\/(d[0-9a-f]{8})\/(?:seat\/([a-z0-9]{1,12})(\/undo|\/worker|\/worker\/remove|\/direct)?|(accept-anyway|send-back|check))$/);
+  const sm = path.match(/^\/d\/(d[0-9a-f]{8})\/(?:seat\/([a-z0-9]{1,12})(\/undo|\/worker|\/worker\/remove|\/direct|\/free)?|(accept-anyway|send-back|check))$/);
   if (sm && request.method === "POST") {
     const [, id, key, what, act] = sm;
     const form = await formOf(request);
@@ -188,6 +199,7 @@ export async function boardPages(request: Request, b: BoardApi, password: string
       r = made as PageResult;
     } else if (what === "/direct") r = await b.setDirectAs(uid, id, key, String(form.get("mode") ?? ""), form.getAll("person").map(Number), base);
     else if (what === "/worker/remove") r = await b.removeWorkerAs(uid, id, key, base);
+    else if (what === "/free") r = await b.freeSeatAs(uid, id, key, base);
     else if (what) r = await b.undoJobAs(uid, id, key, base);
     else if (key) r = await b.setSeatAs(uid, id, key, String(form.get("job") ?? ""), { givesWork: on("gives_out_work"), mustPass: on("must_pass"), seesEveryVersion: on("every_version"), runsOnItsOwn: on("runs_on_its_own") }, base);
     else if (act === "accept-anyway") r = await b.acceptAnywayAs(uid, id, String(form.get("note") ?? ""), base, rev);
@@ -199,6 +211,15 @@ export async function boardPages(request: Request, b: BoardApi, password: string
       return view ? debatePage(view, r.message) : redirect("/");
     }
     return redirect(`/d/${id}`);
+  }
+  const pm = path.match(/^\/d\/(d[0-9a-f]{8})\/(project|add-seat)$/);
+  if (pm && request.method === "POST") {
+    const form = await formOf(request);
+    const r: PageResult = pm[2] === "project" ? await b.setProjectAs(uid, pm[1], Number(form.get("project")) || 0, base)
+      : await b.addSeatAs(uid, pm[1], String(form.get("app") ?? ""), String(form.get("label") ?? ""), String(form.get("job") ?? ""), { givesWork: form.get("gives_out_work") === "1", mustPass: form.get("must_pass") === "1" }, base);
+    if (r.ok) return redirect(`/d/${pm[1]}`);
+    const view = r.kind === "invalid" ? await b.debateView(pm[1], uid) : null;
+    return view ? debatePage(view, (r as { message: string }).message) : failed(r, owner, `/d/${pm[1]}`);
   }
   const up = path.match(/^\/d\/(d[0-9a-f]{8})\/(files|delete)$/);
   if (up && request.method === "POST") {
@@ -239,6 +260,39 @@ export async function boardPages(request: Request, b: BoardApi, password: string
   if (!view) return html("Not found", `<p>There is no debate with id ${id}. <a href="/">Back to the board</a>.</p>`, { signedIn: true, status: 404, owner });
   if (action === "/live") return new Response(thread(view), { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
   return debatePage(view);
+}
+
+/** The project pages: the Owner only. The three lists change here and nowhere else. */
+async function projectRoutes(request: Request, b: BoardApi, path: string, base: string): Promise<Response> {
+  const home = async (error = "") => {
+    const r: PageResult<never> = await b.projectsAs(OWNER);
+    return r.ok ? projectsPage(r.value, await b.clients(), error) : notFound(true);
+  };
+  if (path === "/projects") {
+    if (request.method !== "POST") return home();
+    const form = await formOf(request);
+    const r: PageResult<number> = await b.addProjectAs(OWNER, String(form.get("name") ?? ""), Number(form.get("client")) || null);
+    return r.ok ? redirect(`/projects/${r.value}`) : home(r.message);
+  }
+  const m = path.match(/^\/projects\/(\d{1,12})(?:\/(add|runner|runner\/remove)|\/action\/(\d{1,12})(\/remove)?)?$/);
+  if (!m) return notFound(true);
+  const id = Number(m[1]);
+  const show = async (error = "", top = "") => {
+    const r: PageResult<never> = await b.projectViewAs(OWNER, id);
+    return r.ok ? projectPage(r.value, error, top) : notFound(true);
+  };
+  if (request.method !== "POST") return m[2] || m[3] ? notFound(true) : show();
+  const form = await formOf(request);
+  if (m[2] === "runner") {
+    const made: PageResult<string> = await b.makeRunnerKeyAs(OWNER, id);
+    return made.ok ? show("", runnerKeyCard(made.value, base)) : notFound(true);
+  }
+  const r: PageResult = m[2] === "add" ? await b.addHandAs(OWNER, id, String(form.get("name") ?? ""))
+    : m[2] === "runner/remove" ? await b.removeRunnerAs(OWNER, id)
+      : m[4] ? await b.removeActionAs(OWNER, id, Number(m[3]), base)
+        : await b.setListAs(OWNER, id, Number(m[3]), String(form.get("list") ?? ""), base);
+  if (r.ok) return redirect(`/projects/${id}`);
+  return r.kind === "invalid" ? show(r.message) : failed(r, true, `/projects/${id}`);
 }
 
 /** The Team pages: the Owner only. */

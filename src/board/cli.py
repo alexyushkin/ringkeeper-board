@@ -9,7 +9,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from board import contexts, debates, worker
+from board import action_runner, contexts, debates, worker
 from board.agents import ClaudeAgent, CodexAgent
 from board.brief import Brief, BriefError
 from board.config import Settings
@@ -248,6 +248,7 @@ def main(argv: list[str] | None = None) -> int:
         ["--no-tray"] if a.no_tray else []))
 
     worker.add_commands(sub)
+    action_runner.add_commands(sub)
 
     args = p.parse_args(argv)
     return args.fn(args, Settings.from_env())

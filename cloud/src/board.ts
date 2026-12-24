@@ -249,10 +249,25 @@ export class Board extends DurableObject<Env> {
   sendOnAs(userId: number, id: string, commentId: number, key: string, base: string) { return this.run(base, () => asResult(() => this.core.pageSendOn(userId, id, commentId, key))); }
   undoJobAs(userId: number, id: string, key: string, base: string) { return this.run(base, () => asResult(() => this.core.pageUndoJob(userId, id, key))); }
   makeWorkerKeyAs(userId: number, id: string, key: string, base: string) { return this.run(base, () => asResultAsync(() => this.core.makeWorkerKey(userId, id, key))); }
+  freeSeatAs(userId: number, id: string, key: string, base: string) { return this.run(base, () => asResult(() => this.core.pageFreeSeat(userId, id, key))); }
   removeWorkerAs(userId: number, id: string, key: string, base: string) { return this.run(base, () => asResult(() => this.core.pageRemoveWorker(userId, id, key))); }
   // --- the worker program on the user's computer (worker.ts) ---
   workerNext(key: string, instance: string, report: WorkerReport, base: string) { return this.run(base, () => this.core.workerNext(key, instance, report)); }
   workerPost(key: string, instance: string, step: string, content: string, base: string) { return this.run(base, () => this.core.workerPost(key, instance, step, content)); }
+  // --- projects, and the runner on the user's computer (runner.ts) ---
+  projectsAs(userId: number) { return asResult(() => this.core.pageProjects(userId)); }
+  addProjectAs(userId: number, name: string, clientId: number | null) { return asResult(() => this.core.pageAddProject(userId, name, clientId)); }
+  projectViewAs(userId: number, id: number) { return asResult(() => this.core.projectView(userId, id)); }
+  setListAs(userId: number, id: number, actionId: number, list: string, base: string) { return this.run(base, () => asResult(() => this.core.pageSetList(userId, id, actionId, list))); }
+  addHandAs(userId: number, id: number, name: string) { return asResult(() => this.core.pageAddHand(userId, id, name)); }
+  removeActionAs(userId: number, id: number, actionId: number, base: string) { return this.run(base, () => asResult(() => this.core.pageRemoveAction(userId, id, actionId))); }
+  setProjectAs(userId: number, id: string, projectId: number, base: string) { return this.run(base, () => asResult(() => this.core.pageSetProject(userId, id, projectId))); }
+  addSeatAs(userId: number, id: string, app: string, label: string, job: string, sw: Switches, base: string) { return this.run(base, () => asResult(() => this.core.pageAddSeat(userId, id, app, label, job, sw))); }
+  makeRunnerKeyAs(userId: number, id: number) { return asResultAsync(() => this.core.makeRunnerKey(userId, id)); }
+  removeRunnerAs(userId: number, id: number) { return asResult(() => this.core.pageRemoveRunner(userId, id)); }
+  runnerNext(key: string, actions: unknown, base: string) { return this.run(base, () => this.core.runnerNext(key, actions)); }
+  runnerStart(key: string, id: number, command: string, commit: string, revision: string, base: string) { return this.run(base, () => this.core.runnerStart(key, id, command, commit, revision)); }
+  runnerDone(key: string, id: number, outcome: string, code: number | null, reason: string, base: string) { return this.run(base, () => this.core.runnerDone(key, id, outcome, code, reason)); }
   acceptAnywayAs(userId: number, id: string, note: string, base: string, revision = "") { return this.run(base, () => asResult(() => this.core.pageAcceptAnyway(userId, id, note, revision))); }
   sendBackAs(userId: number, id: string, note: string, base: string, revision = "") { return this.run(base, () => asResult(() => this.core.pageSendBack(userId, id, note, revision))); }
   checkAs(userId: number, id: string, verdict: string, notes: string, changes: string, base: string, revision = "") { return this.run(base, () => asResult(() => this.core.pageCheckAs(userId, id, verdict, notes, changes, revision))); }

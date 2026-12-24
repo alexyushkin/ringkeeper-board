@@ -8,6 +8,8 @@ import type { BoardApi } from "./pages";
 import { AGENT_PATH, agentMcp } from "./agent";
 import type { AgentBoard } from "./agent";
 import { workerCall } from "./worker";
+import { RUNNER_PATHS, runnerCall } from "./runner";
+import type { RunnerBoard } from "./runner";
 import type { WorkerBoard } from "./worker";
 import { APPLE_TOUCH_ICON, FAVICON_ICO, FAVICON_SVG } from "./icons";
 
@@ -76,6 +78,8 @@ async function site(request: Request, env: Ctx["env"]): Promise<Response> {
   if (reported) return reportResult(request, env, url, reported[1]);
   // The worker program on the user's computer: its own key, tied to one seat, and JSON both ways.
   if (path === "/worker/next" || path === "/worker/post") return workerCall(request, path, board(env) as unknown as WorkerBoard, url.origin);
+  // The runner in the user's own account: its own key, tied to one project.
+  if (RUNNER_PATHS.includes(path)) return runnerCall(request, path, board(env) as unknown as RunnerBoard, url.origin);
   if (request.method === "POST" && !sameOrigin(request)) return new Response("This form must be sent from the board page.", { status: 403 });
 
   const mail = env as unknown as { EMAIL?: unknown; EMAIL_FROM?: string };
