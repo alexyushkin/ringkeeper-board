@@ -247,7 +247,7 @@ export async function boardPages(request: Request, b: BoardApi, password: string
     const form = await formOf(request);
     let r: PageResult;
     if (action === "/note" || action === "/comment") r = await b.comment(uid, id, String(form.get("text") ?? ""), base);
-    else if (action === "/approve" || action === "/decline") r = await b.decideSteps(uid, id, action === "/approve", String(form.get("note") ?? ""), base);
+    else if (action === "/approve" || action === "/decline") r = await b.decideSteps(uid, id, action === "/approve", String(form.get("note") ?? ""), base, Number(form.get("task")) || 0);
     else r = await b.control(uid, id, action.slice(1) as "stop", base);
     if (!r.ok) {
       if (r.kind !== "invalid") return failed(r, owner, `/d/${id}`);

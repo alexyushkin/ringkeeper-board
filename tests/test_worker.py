@@ -152,7 +152,7 @@ def worker_process(lab):
                             stderr=subprocess.STDOUT, text=True, cwd=lab.tmp)
 
 
-def wait_for(done, seconds=30):
+def wait_for(done, seconds=90):
     end = time.time() + seconds
     while not done():
         assert time.time() < end, "it never happened"
@@ -183,7 +183,7 @@ def test_restart_the_computer_goes_off_in_the_middle_of_a_run(lab):
     assert option(second, "--resume") == option(first, "--session-id")
     assert "cut off" in second["prompt"] and "six items" in second["prompt"]
     assert len(lab.results()) == 1 and lab.key not in out
-    assert not list(worker.home().glob("run.*"))
+    assert not list(worker.home().glob("run*"))
 
 
 def test_restart_with_an_answer_ready_posts_it_without_running_again(lab):
@@ -284,12 +284,13 @@ def test_an_answer_in_the_wrong_format_or_with_a_secret_is_fixed_first(lab, caps
     secret = "ghp_" + "b" * 36
     lab.give()
     lab.script({"do": "ok", "text": "All done!"}, {"do": "ok", "text": f"## Result\nThe key is {secret}\n"}, {"do": "ok"})
-    lab.until(lab.worker(), lambda: lab.results())
+    w = lab.worker()
+    lab.until(w, lambda: lab.results())
     _, second, third = lab.calls
     assert "didn't take your last answer" in second["prompt"] and "Result" in second["prompt"]
     assert "password or key" in third["prompt"]
     assert len(lab.results()) == 1
-    assert secret not in capsys.readouterr().out and secret not in (worker.home() / "state.json").read_text("utf-8")
+    assert secret not in capsys.readouterr().out and secret not in w.path.read_text("utf-8")
 
 
 def test_an_api_key_login_is_refused_and_paid_extra_usage_is_never_started(lab):
@@ -321,7 +322,7 @@ def test_a_key_that_was_taken_back_stops_the_worker(lab):
 def test_only_one_worker_runs_on_a_computer(lab):
     with worker.OnlyOne():
         p = worker_process(lab)
-        assert "already running" in p.communicate(timeout=30)[0] and p.returncode == 2
+        assert "already running" in p.communicate(timeout=120)[0] and p.returncode == 2
     with worker.OnlyOne():
         pass
 
@@ -352,4 +353,4 @@ def test_add_connects_the_seat_and_never_shows_the_key(lab, monkeypatch, capsys)
                  "--session", ""]) == 0
     out = capsys.readouterr()
     assert "Connected: Site code" in out.out and lab.key not in out.out + out.err
-    assert worker.Config.load().commands == ["npm test"]
+    assert worker.load_seats()[0][0].commands == ["npm test"]

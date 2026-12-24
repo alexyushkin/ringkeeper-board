@@ -242,6 +242,7 @@ describe("jobs in the user's words", () => {
 
   it("stops at the seat limit with a plain message", async () => {
     const { id, lead } = await team();
+    core.maxSeats = 4;
     expect(() => core.addSeat("claude", id, lead, { app: "gpt", label: "Fifth", switches: {}, usersWords: "one more" })).toThrow("already has 4 seats");
   });
 });

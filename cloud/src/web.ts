@@ -2,7 +2,7 @@ import { DISPLAY, isApp } from "./rules";
 import { shortRev } from "./revision";
 import { ENDED, STATUS_WORDS, offered } from "./transitions";
 import type { DebateView, SavedContext } from "./board";
-import type { ActionCard, ProjectView, SharedFile } from "./core";
+import type { ActionCard, ProjectView, SharedFile, TaskView } from "./core";
 import { LIST_WORDS, PLACE_WORDS, listsFor } from "./projects";
 import type { Listed } from "./projects";
 import { sizeText, typeWord } from "./files";
@@ -212,17 +212,33 @@ function checkEvent(c: Check): { at: number; html: string } {
   return { at: c.createdAt, html: `<div class="card"><strong>${escape(head)}</strong>${ran} <span class="muted">· ${time(c.createdAt)} · ${escape(c.id)}</span><div class="turn muted">${escape(c.message)}</div></div>` };
 }
 
+/** What a card on the page is about: one task, or the whole session when its tasks have no lines of their own. */
+type Piece = Pick<TaskView, "status" | "reason" | "revision" | "versionLines" | "pendingChecks" | "approval"> & { n: number; title: string };
+
+function pieces(v: DebateView): Piece[] {
+  const several = (v.tasks?.length ?? 0) > 1;
+  return v.tasks?.map((t) => ({ ...t, title: several ? `Task ${t.n}: ` : "" })) ??
+    [{ status: v.debate.status, reason: v.debate.waitReason, revision: v.revision, versionLines: v.versionLines, pendingChecks: v.pendingChecks, approval: v.approval, n: 0, title: "" }];
+}
+
+/** The session's tasks, each with who does it and where it stands. */
+function tasksCard(v: DebateView, name: (k: string) => string): string {
+  if ((v.tasks?.length ?? 0) < 2) return "";
+  const what = (t: TaskView) => { const s = t.text.replace(/^#.*$/m, "").split(/^#/m)[0].replace(/\s+/g, " ").trim(); return s.length > 100 ? `${s.slice(0, 100)}…` : s; };
+  const rows = v.tasks!.map((t) => `<li><details><summary><strong>Task ${t.n}</strong>: ${escape(what(t))}<br><span class="muted">${escape(name(t.seat))}${t.revision ? ` · ${escape(shortRev(t.revision))}` : ""} · ${escape(t.words.startsWith(`${name(t.seat)}: `) ? t.words.slice(name(t.seat).length + 2) : t.words)}</span></summary><div class="turn">${body(t.text)}</div></details></li>`).join("");
+  return `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Tasks</h2><ul class="list" style="overflow-wrap:anywhere">${rows}</ul></div>`;
+}
+
 /** A result being checked, or flagged for the user: Accept anyway, Send back, and a person seat's own check. */
-function reviewCard(v: DebateView, name: (k: string) => string, canApprove: boolean): string {
-  const d = v.debate;
-  const id = escape(d.id);
-  const flagged = d.status === "flagged";
-  const mine = v.seats.find((s) => s.kind === "person" && s.userId === v.viewerId && v.pendingChecks.includes(s.key));
-  const which = v.revision ? ` · version ${escape(shortRev(v.revision))}` : "";
-  const head = (flagged ? `Waiting for you: ${escape(d.waitReason || "a checker wants you to look at the latest result")}` : `Being checked by ${escape(v.pendingChecks.map(name).join(" and ") || "the checkers")}`) + which;
-  const lines = v.versionLines.length ? `<ul class="muted" style="font-size:.9rem">${v.versionLines.map((l) => `<li>${escape(l)}</li>`).join("")}</ul>` : "";
+function reviewCard(v: DebateView, p: Piece, name: (k: string) => string, canApprove: boolean): string {
+  const id = escape(v.debate.id);
+  const flagged = p.status === "flagged";
+  const mine = v.seats.find((s) => s.kind === "person" && s.userId === v.viewerId && p.pendingChecks.includes(s.key));
+  const which = p.revision ? ` · version ${escape(shortRev(p.revision))}` : "";
+  const head = p.title + (flagged ? `Waiting for you: ${escape(p.reason || "a checker wants you to look at the latest result")}` : `Being checked by ${escape(p.pendingChecks.map(name).join(" and ") || "the checkers")}`) + which;
+  const lines = p.versionLines.length ? `<ul class="muted" style="font-size:.9rem">${p.versionLines.map((l) => `<li>${escape(l)}</li>`).join("")}</ul>` : "";
   // Each button names the version it was pressed on; the board refuses it if a newer version arrived meanwhile.
-  const rev = `<input type="hidden" name="revision" value="${escape(v.revision)}">`;
+  const rev = `<input type="hidden" name="revision" value="${escape(p.revision)}">`;
   const buttons = canApprove ? `<form method="post" action="/d/${id}/accept-anyway">${rev}<label>Optional note<textarea name="note" maxlength="1000"></textarea></label>
 <p class="row"><button>Accept anyway</button>${flagged ? ` <button class="secondary" formaction="/d/${id}/send-back">Send back</button>` : ""}</p></form>
 <p class="muted" style="font-size:.85rem">Accept anyway gives the result to the lead now and is logged. Send back returns it to the worker with your note. Stop is below.</p>` : "";
@@ -245,8 +261,12 @@ export function thread(v: DebateView): string {
   const d = v.debate;
   const byKey = new Map(v.seats.map((s) => [s.key, s.label]));
   const name = (k: string) => byKey.get(k) || (DISPLAY as Record<string, string>)[k] || k;
+  const cards = pieces(v);
   const turns = v.turns.map((t) => {
-    const head = heading(t, name, v.revision) + (t.superseded ? " (superseded: the debate was extended after it)" : "") +
+    // A result or check is "not current" when its own task has a newer version.
+    const current = v.tasks ? v.tasks.find((x) => x.id === t.taskId)?.revision ?? "" : v.revision;
+    const given = v.tasks?.filter((x) => x.turnId === t.id) ?? [];
+    const head = (t.kind === "task" && v.tasks && given.length !== 1 ? `${given.length ? `Tasks ${given.map((x) => x.n).join(", ")}` : "A change to the tasks"}, from ${name(t.author)}` : heading(t, name, current)) + (t.superseded ? " (superseded: the debate was extended after it)" : "") +
       (t.stale ? " · checked an older version, so it doesn't count" : "");
     return { at: t.finishedAt, html: `<div class="card"><h2 style="font-size:1.05rem;margin-top:0">${escape(head)} <span class="muted" style="font-weight:normal">· ${time(t.finishedAt)}</span></h2><div class="turn">${body(t.content)}</div></div>` };
   });
@@ -262,23 +282,22 @@ export function thread(v: DebateView): string {
     return `<li>${escape(s.label || name(s.key))}${where ? ` (${escape(where)})` : ""}: ${state}</li>`;
   }).join("");
   const ended = ENDED.includes(d.status);
-  const reason = d.status === "failed" ? d.waitReason : ended ? "" : v.now;
+  const reason = d.status === "failed" ? d.waitReason : ended ? "" : (v.tasks?.filter((t) => t.status !== "done").length ?? 0) > 1 ? "Where each task stands is below." : v.now;
   const inProject = !!v.project || !!v.actions?.length;
-  const approval = v.approval && !v.project
-    ? `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">${canApprove ? "Your approval is needed" : "Waiting for approval"}</h2>
-<p>Your ${escape(name(v.approval.by))} chat wants to:</p><ul>${v.approval.asks.map((x) => `<li>${escape(x)}</li>`).join("")}</ul>
-${v.approval.leadNotes ? `<p class="muted">Your ${escape(name(d.origin))} chat reviewed the result and accepted it: ${escape(v.approval.leadNotes)}</p>` : ""}
-<details open><summary><strong>What it did and what it will change</strong> <span class="muted">(its full report)</span></summary><div class="turn" style="border-left:3px solid var(--line);padding-left:.75rem">${body(v.approval.result)}</div></details>
-${canApprove ? `<form method="post" action="/d/${escape(d.id)}/approve"><label>Optional note for the chats<textarea name="note" maxlength="1000"></textarea></label>
+  // Actions of a project have their own cards, each for one exact action.
+  const approval = v.project ? "" : cards.filter((p) => p.approval).map(({ approval: a, title, n }) => `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">${title}${canApprove ? "Your approval is needed" : "Waiting for approval"}</h2>
+<p>Your ${escape(name(a!.by))} chat wants to:</p><ul>${a!.asks.map((x) => `<li>${escape(x)}</li>`).join("")}</ul>
+${a!.leadNotes ? `<p class="muted">Your ${escape(name(d.origin))} chat reviewed the result and accepted it: ${escape(a!.leadNotes)}</p>` : ""}
+<details open><summary><strong>What it did and what it will change</strong> <span class="muted">(its full report)</span></summary><div class="turn" style="border-left:3px solid var(--line);padding-left:.75rem">${body(a!.result)}</div></details>
+${canApprove ? `<form method="post" action="/d/${escape(d.id)}/approve">${n ? `<input type="hidden" name="task" value="${n}">` : ""}<label>Optional note for the chats<textarea name="note" maxlength="1000"></textarea></label>
 <p class="row"><button>Approve</button> <button class="secondary" formaction="/d/${escape(d.id)}/decline">Decline</button></p></form>
-<p class="muted">Only the Owner or this client's Approver can approve these. The chats cannot, and a comment saying "approved" doesn't count.</p>` : WAIT_FOR_APPROVER}</div>`
-    : "";
-  const review = (d.status === "in_review" || d.status === "flagged") ? reviewCard(v, name, canApprove) : "";
+<p class="muted">Only the Owner or this client's Approver can approve these. The chats cannot, and a comment saying "approved" doesn't count.</p>` : WAIT_FOR_APPROVER}</div>`).join("");
+  const review = cards.filter((p) => p.status === "in_review" || p.status === "flagged").map((p) => reviewCard(v, p, name, canApprove)).join("");
   const word = d.mode === "tasks" && d.status === "running" ? "Working" : STATUS_WORDS[d.status];
   const back = `/d/${d.id}`;
   const requests = v.requests.map((g) => requestCard(g, back, canApprove)).join("");
   const grants = v.grants.length ? `<div class="card"><h2 style="font-size:1.05rem;margin-top:0">Approved writes in this session</h2><ul class="list">${v.grants.map((g) => grantRow(g, back, "", canApprove)).join("")}</ul></div>` : "";
-  const actions = (v.actions ?? []).filter((g) => g.state === "pending").map((g) => actionCard(g, back, v.role === "Owner", v.approval?.result ?? "")).join("");
+  const actions = (v.actions ?? []).filter((g) => g.state === "pending").map((g) => [g, cards.find((p) => p.approval && `turn:${p.approval.turnId}` === g.source)] as const).map(([g, p]) => actionCard(g, back, v.role === "Owner", p?.approval?.result ?? "", p?.title)).join("");
   const done = (v.actions ?? []).filter((g) => g.state !== "pending");
   const history = inProject && done.length ? `<div class="card"><h2 style="font-size:1.05rem;margin-top:0">Actions you decided on</h2><ul class="list">${done.map((g) => actionRow(g, back, "", v.role === "Owner")).join("")}</ul></div>` : "";
   return `${requests}${review}${actions}${approval}${grants}${history}<div class="card"><p style="margin-top:0"><span class="pill">${escape(word)}</span> ${escape(reason)}</p>
@@ -286,6 +305,7 @@ ${v.outcome && d.status === "done" ? `<p><strong>${escape(v.outcome)}</strong></
 <ul>${seats}</ul><p class="muted">${d.mode === "tasks" ? `Task session, up to ${d.settings.maxRounds} task(s)` : `Up to ${d.settings.maxRounds} round(s)`}. Started ${time(d.createdAt)} from ${escape(name(d.origin))}.</p>
 ${v.heldCount ? `<p><strong>${v.heldCount} message${v.heldCount === 1 ? "" : "s"} held</strong> <span class="muted">See below which seat didn't get it, and why.</span></p>` : ""}
 ${ended ? "" : `<p class="muted">If a chat stopped (its reply ended or you closed it), open it and say "continue the board debate ${escape(d.id)}".</p>`}</div>
+${tasksCard(v, name)}
 ${events || `<p class="muted">No turns yet.</p>`}`;
 }
 
@@ -321,12 +341,12 @@ function actionTarget(g: ActionCard): string {
 }
 
 /** One action waiting for the Owner, with exactly what it is for. */
-export function actionCard(g: ActionCard, back: string, owner: boolean, result = ""): string {
+export function actionCard(g: ActionCard, back: string, owner: boolean, result = "", title = ""): string {
   const buttons = owner ? `<form method="post" action="/grants/${g.id}/approve"><input type="hidden" name="back" value="${escape(back)}">
 <label>Optional note for the agent<textarea name="note" maxlength="1000"></textarea></label>
 <p class="row"><button${g.problem ? " disabled" : ""}>Approve</button> <button class="secondary" formaction="/grants/${g.id}/decline">Decline</button></p></form>
 <p class="muted">It works once, for this version only, and ends after 24 hours.${g.command ? " The runner runs it in your own account, with your sign-ins, and so does any code in that commit it starts." : ""}</p>` : `<p class="muted">Only the Owner can approve this. A comment saying "approved" doesn't count.</p>`;
-  return `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">${owner ? "Your approval is needed" : "Waiting for approval"}: ${escape(g.action)}</h2>
+  return `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">${title}${owner ? "Your approval is needed" : "Waiting for approval"}: ${escape(g.action)}</h2>
 ${back === "/approvals" ? `<p>In <a href="/d/${escape(g.debateId)}">${escape(g.title)}</a></p>` : ""}${actionTarget(g)}
 ${g.problem ? `<p class="error"><strong>${escape(g.problem)}.</strong> Approve is off. Decline it, and let the chats ask again.</p>` : ""}
 ${result ? `<details><summary><strong>The result it is for</strong> <span class="muted">(the full report)</span></summary><div class="turn" style="border-left:3px solid var(--line);padding-left:.75rem">${body(result)}</div></details>` : ""}${buttons}</div>`;
@@ -480,7 +500,7 @@ export function seatsPanel(v: DebateView): string {
   const ended = ENDED.includes(d.status);
   const rows = v.seats.map((s) => {
     const kind = s.kind === "person" ? "person on the board page" : s.kind === "headless" ? "runs on its own" : s.kind === "code" ? "Claude Code" : s.kind === "worker" ? "Claude Code, run by the worker on your computer" : `${isApp(s.app) ? DISPLAY[s.app] : "Claude"} chat`;
-    const role = s.key === d.origin ? (d.mode === "tasks" ? "lead" : "opened it") : s.key === d.partner ? (d.mode === "tasks" ? "does the work" : "other side") : "";
+    const role = s.key === d.origin ? (d.mode === "tasks" ? "lead" : "opened it") : s.key === d.partner ? (d.mode === "tasks" ? "does the work" : "other side") : v.tasks?.some((t) => t.seat === s.key) ? "does the work" : "";
     const on = SWITCH_LABELS.filter(([k]) => s[k]).map(([, , label]) => label).join(", ");
     const view = `<strong>${escape(s.label)}</strong> <span class="muted">(${escape(kind)}${role ? `, ${role}` : ""})</span>
 <div>${s.job ? `Job: “${escape(s.job)}”` : `<span class="muted">No job set.</span>`}${s.jobBy ? ` <span class="muted">· set by ${escape(s.jobBy)}${s.jobAt ? `, ${time(s.jobAt)}` : ""}</span>` : ""}</div>

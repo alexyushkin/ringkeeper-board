@@ -8,6 +8,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { BoardCore, NOTIFY } from "../src/core";
+import { beforeTasks } from "./older";
 import type { Message, Sql } from "../src/core";
 import { BoardError } from "../src/rules";
 import type { App } from "../src/rules";
@@ -358,6 +359,7 @@ class Board {
    * then start the board again: it moves to the current version. */
   private backToV5(): void {
     const sql = this.sql;
+    beforeTasks(sql);
     sql(`CREATE TABLE IF NOT EXISTS seats (debate_id TEXT NOT NULL, app TEXT NOT NULL, joined_at INTEGER, last_seen INTEGER, project TEXT NOT NULL DEFAULT '',
          chat TEXT NOT NULL DEFAULT '', link TEXT NOT NULL DEFAULT '', nudged_for INTEGER, handle TEXT, openai_session TEXT NOT NULL DEFAULT '',
          session_mismatches INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (debate_id, app))`);

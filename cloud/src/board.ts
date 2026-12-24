@@ -226,7 +226,7 @@ export class Board extends DurableObject<Env> {
   contextView(userId: number, id: number) { return asResult(() => this.core.pageContext(userId, id)); }
   comment(userId: number, id: string, text: string, base: string) { return this.run(base, () => asResult(() => this.core.pageComment(userId, id, text))); }
   control(userId: number, id: string, action: "stop" | "pause" | "resume" | "finalize", base: string) { return this.run(base, () => asResult(() => this.core.pageControl(userId, id, action))); }
-  decideSteps(userId: number, id: string, approve: boolean, note: string, base: string) { return this.run(base, () => asResult(() => this.core.pageDecide(userId, id, approve, note))); }
+  decideSteps(userId: number, id: string, approve: boolean, note: string, base: string, task = 0) { return this.run(base, () => asResult(() => this.core.pageDecide(userId, id, approve, note, task))); }
   decideWriteAs(userId: number, id: number, approve: boolean, scope: string, note: string, base: string) { return this.run(base, () => asResult(() => this.core.pageDecideWrite(userId, id, approve, scope, note))); }
   revokeAs(userId: number, id: number, base: string) { return this.run(base, () => asResult(() => this.core.pageRevoke(userId, id))); }
   deleteContextAs(userId: number, id: number) { return asResult(() => this.core.pageDeleteContext(userId, id)); }

@@ -1,19 +1,23 @@
-"""The worker: a small program on the user's own computer that works one seat of a task session with Claude Code.
+"""The worker: a small program on the user's own computer that works seats of task sessions with Claude Code.
 
-`board worker add` connects it to a seat; `board worker run` keeps it going. It asks the board every few seconds whether
-its seat has work, runs `claude -p` in the one folder the user picked, and posts Claude's last message as the answer. The
-same Claude Code conversation goes on from task to task.
+`board worker add` connects it to a seat, as often as there are seats; `board worker run` keeps them all going. For each
+seat it asks the board every few seconds whether there is work, runs `claude -p` in the one folder the user picked for
+that seat, and posts Claude's last message as the answer. The same Claude Code conversation goes on from task to task.
+
+Several seats share one Claude login, so at most two of them run Claude Code at the same time (`board worker at-once`
+changes that), and when one meets the usage limit, all wait. No two seats ever work in the same folder.
 
 What keeps it safe:
 - Claude Code runs in restricted mode, in that folder, with only the commands the user listed. Nothing here can turn the
   permission checks off, and it runs on the user's own Claude login, never on an API key.
 - The board key stays in this program. Claude never gets it, and it is never printed.
-- Everything it is doing is saved first (state.json), so a restart, a lost connection, a usage limit or the same task
+- Everything it is doing is saved first (one state file per seat), so a restart, a lost connection, a usage limit or the same task
   arriving twice never loses an answer or posts one twice. The board's side of that is in worker_seats.py."""
 
 from __future__ import annotations
 
 import getpass
+import hashlib
 import json
 import os
 import re
@@ -22,6 +26,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -35,6 +40,7 @@ OFFLINE_MAX = 60  # the longest pause between tries while the board can't be rea
 RUN_MAX = 2 * 3600  # seconds one run may take, not counting time the computer was asleep
 LIMIT_WAIT = 1800  # when Claude doesn't say when the limit ends
 MAX_FAILS = 3
+AT_ONCE, AT_ONCE_MAX = 2, 8  # Claude Code runs at the same time, over all seats
 OLDEST = (2, 1, 259)  # the first Claude Code with every option used here
 
 # Anything that could make Claude Code bill per use instead of using the login.
@@ -74,6 +80,10 @@ class WrongKey(WorkerError):
     pass
 
 
+class Stopping(Exception):
+    """The user stopped the program."""
+
+
 def home() -> Path:
     return Path(os.environ.get("BOARD_WORKER_HOME") or Path.home() / ".ringkeeper-worker")
 
@@ -84,7 +94,7 @@ def runner_home() -> Path:
 
 
 def say(text: str) -> None:
-    print(f"[{datetime.now():%H:%M}] {hide(text)}", flush=True)
+    print(f"[{datetime.now():%H:%M}] {hide(text)}\n", end="", flush=True)  # one write, so two seats can't mix their lines
 
 
 def hide(text: str) -> str:
@@ -112,6 +122,18 @@ def _save(path: Path, data: dict) -> None:
             time.sleep(wait)
 
 
+def _discard(files) -> None:
+    """Deletes them. On Windows a program that was just ended can hold its file a moment longer; what still can't go then
+    goes at the next start."""
+    for f in files:
+        for wait in (0.05, 0.2, 1.0, 0):
+            try:
+                f.unlink(missing_ok=True)
+                break
+            except PermissionError:
+                time.sleep(wait)
+
+
 # --- setup --------------------------------------------------------------------------------------------------------
 
 
@@ -126,14 +148,46 @@ class Config:
     practice: bool = False  # only to try things out: the runner may be in this same account
     # Names this computer to the board. Saved once: a new name after a restart would look like a second computer.
     instance: str = field(default_factory=lambda: "pc-" + uuid.uuid4().hex[:12])
+    name: str = ""  # the seat and its session, as the board named them when it was added
 
-    @classmethod
-    def load(cls) -> Config:
-        try:
-            return cls(**json.loads((home() / "worker.json").read_text("utf-8")))
-        except FileNotFoundError:
-            raise WorkerError("No seat is connected yet. On the board, open the session, then Seats, press \"Run it with "
-                              "the worker on my computer\", and run `board worker add` here.") from None
+    @property
+    def mark(self) -> str:
+        """Which key this is, without showing it."""
+        return hashlib.sha256(self.key.encode()).hexdigest()[:12]
+
+    @property
+    def label(self) -> str:
+        return self.name or Path(self.folder).name
+
+
+def load_seats() -> tuple[list[Config], int]:
+    """The saved seats, and how many may run Claude Code at once. A file from before there could be several holds one seat."""
+    try:
+        saved = json.loads((home() / "worker.json").read_text("utf-8"))
+    except FileNotFoundError:
+        return [], AT_ONCE
+    if "seats" not in saved:
+        return ([Config(**saved)] if saved else []), AT_ONCE
+    return [Config(**x) for x in saved["seats"]], saved.get("at_once") or AT_ONCE
+
+
+def save_seats(seats: list[Config], at_once: int) -> None:
+    _save(home() / "worker.json", {"seats": [asdict(c) for c in seats], "at_once": at_once})
+
+
+def need_seats() -> tuple[list[Config], int]:
+    seats, at_once = load_seats()
+    if not seats:
+        raise WorkerError("No seat is connected yet. On the board, open the session, then Seats, press \"Run it with "
+                          "the worker on my computer\", and run `board worker add` here.")
+    return seats, at_once
+
+
+def forget(seat: Config) -> None:
+    """Takes a seat off this computer, with what the program had saved for it. The folder and its files stay."""
+    seats, at_once = load_seats()
+    save_seats([c for c in seats if c.key != seat.key], at_once)
+    _discard([*home().glob(f"state-{seat.mark}.*"), *home().glob(f"run-{seat.mark}.*")])
 
 
 def check_address(text: str) -> str:
@@ -158,6 +212,49 @@ def check_folder(text: str) -> Path:
     if folder.is_relative_to(user / ".claude"):
         raise WorkerError("That folder holds Claude Code's own files. Pick the project's own folder.")
     return folder
+
+
+def working_folder(folder: Path) -> Path:
+    """The top of the git working folder this folder is in, or the folder itself."""
+    user = Path.home().resolve()  # a repo around the whole user account doesn't make everything in it one project
+    return next((x for x in (folder, *folder.parents) if (x / ".git").exists() and not user.is_relative_to(x)), folder)
+
+
+def clash(folder: Path, seats: list[Config]) -> Config | None:
+    """A seat whose agent works in this folder, in one inside or around it, or in another part of the same git working
+    folder. Two agents there would change each other's files and commit each other's work."""
+    for c in seats:
+        other = Path(c.folder).resolve()
+        if folder.is_relative_to(other) or other.is_relative_to(folder) or working_folder(folder) == working_folder(other):
+            return c
+    return None
+
+
+def new_working_folder(folder: Path, seat: str) -> Path:
+    """A second working folder (git worktree) of the same repo, next to it, on a branch of its own, from the last commit."""
+    top = working_folder(folder)
+    git = shutil.which("git")
+    slug = re.sub(r"[^a-z0-9]+", "-", seat.lower()).strip("-")[:40] or "seat"
+
+    def run(*args: str) -> subprocess.CompletedProcess:
+        # Hooks stay off: a second folder of the repo is all that is wanted, not whatever else the repo does on a checkout.
+        return subprocess.run([git, "-c", f"core.hooksPath={home() / 'no-hooks'}", "-C", str(top), *args], capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", timeout=300, env=claude_env(), stdin=subprocess.DEVNULL)
+
+    if not git or not (top / ".git").exists():
+        raise WorkerError("Only a git repo can have a second working folder. Pick another folder for this seat.")
+    if run("rev-parse", "--verify", "-q", "HEAD").returncode:
+        raise WorkerError("That repo has no commit yet, so it can't have a second working folder. Commit something first.")
+    for n in range(1, 100):
+        name = slug if n == 1 else f"{slug}-{n}"
+        at, branch = top.parent / f"{top.name}-{name}", f"seat/{name}"
+        if at.exists() or not run("rev-parse", "--verify", "-q", f"refs/heads/{branch}").returncode:
+            continue
+        made = run("worktree", "add", "-q", "-b", branch, str(at), "HEAD")
+        if made.returncode:
+            raise WorkerError(f"Git couldn't make the second working folder: {_short(hide(made.stderr), 200)}")
+        return at / folder.relative_to(top)
+    raise WorkerError("There are too many second working folders already. Pick another folder for this seat.")
 
 
 def check_command(text: str) -> str:
@@ -439,6 +536,38 @@ def end_with_me() -> None:
 # --- the loop -----------------------------------------------------------------------------------------------------
 
 
+class Shared:
+    """What the seats of one computer share: the places to run Claude Code in, first come first served, the usage limit
+    of the one login, and the word to stop."""
+
+    def __init__(self, at_once: int = AT_ONCE):
+        self.at_once, self.until, self.stop = at_once, 0.0, threading.Event()
+        self.lock, self.running, self.queue = threading.Lock(), 0, []
+
+    def take(self, seat: str) -> bool:
+        with self.lock:
+            if seat not in self.queue:
+                self.queue.append(seat)
+            if self.queue.index(seat) >= self.at_once - self.running:
+                return False
+            self.queue.remove(seat)
+            self.running += 1
+            return True
+
+    def give_back(self) -> None:
+        with self.lock:
+            self.running -= 1
+
+    def leave(self, seat: str) -> None:
+        with self.lock:
+            if seat in self.queue:
+                self.queue.remove(seat)
+
+    def limit(self, until: float) -> None:
+        with self.lock:
+            self.until = max(self.until, until)
+
+
 @dataclass
 class State:
     """What survives a restart."""
@@ -465,29 +594,39 @@ class State:
 
 class Worker:
     def __init__(self, cfg: Config, board: Board | None = None, claude: list[str] | None = None, poll: float = POLL,
-                 sleep=time.sleep, clock=time.time):
-        import hashlib
-
+                 sleep=None, clock=time.time, shared: Shared | None = None, named: bool = False):
         self.cfg, self.board, self.claude = cfg, board or Board(cfg), claude or claude_command()
-        self.poll, self.sleep, self.clock = poll, sleep, clock
-        self.path = home() / "state.json"
-        mark = hashlib.sha256(cfg.key.encode()).hexdigest()[:12]
-        try:
-            self.st = State(**json.loads(self.path.read_text("utf-8")))
-        except (FileNotFoundError, ValueError, TypeError):
-            self.st = State()
-        if self.st.key_mark != mark:
-            self.st = State(key_mark=mark)
+        self.poll, self.sleep, self.clock, self.shared = poll, sleep or self.pause, clock, shared or Shared()
+        self.named = named  # say which seat a line is about: there are several
+        self.path = home() / f"state-{cfg.mark}.json"
+        self.st = State(key_mark=cfg.mark)
+        for path in (self.path, home() / "state.json"):  # the second: from before there could be several seats
+            try:
+                st = State(**json.loads(path.read_text("utf-8")))
+            except (FileNotFoundError, ValueError, TypeError):
+                continue
+            if st.key_mark == cfg.mark:
+                self.st = st
+                break
         self.st.fails = 0  # starting it again is the user's "try again"
+        if self.st.limited:
+            self.shared.limit(self.st.retry_at)
         self.offline = 0
         self.last = ""
+
+    def pause(self, seconds: float) -> None:
+        if self.shared.stop.wait(seconds):
+            raise Stopping
 
     def save(self) -> None:
         _save(self.path, asdict(self.st))
 
+    def say(self, text: str) -> None:
+        say(f"{self.cfg.label}: {text}" if self.named else text)
+
     def note(self, text: str) -> None:
         if text != self.last:
-            say(text)
+            self.say(text)
             self.last = text
 
     def clear(self) -> None:
@@ -505,9 +644,14 @@ class Worker:
             except ProcessLookupError:
                 pass
         s.pid, s.pid_started = 0, ""
-        for old in home().glob("run.*"):  # what an interrupted run left: it can hold the project's text
-            old.unlink(missing_ok=True)
+        _discard([*home().glob("run.*"), *home().glob(f"run-{self.cfg.mark}.*")])  # what an interrupted run left: it can hold the project's text
         self.save()
+        old_state = home() / "state.json"
+        try:
+            if json.loads(old_state.read_text("utf-8")).get("key_mark") == self.cfg.mark:
+                old_state.unlink()  # it is in the seat's own file now
+        except (FileNotFoundError, ValueError):
+            pass
 
     def run(self) -> str:
         """Works until the session is over; returns why it ended."""
@@ -531,9 +675,14 @@ class Worker:
         if s.answer:
             return self.deliver()
         now = self.clock()
-        waiting = s.retry_at > now
-        state = "failed" if s.fails >= MAX_FAILS else "limit" if waiting and s.limited else "idle"
-        got = self.board.next(state, s.step, s.retry_at if state == "limit" else None, self.cfg.commands)
+        limit = max(self.shared.until, s.retry_at if s.limited else 0)  # one login: a limit one seat met is everyone's
+        until = max(limit, s.retry_at)
+        waiting = until > now
+        queued = self.cfg.mark in self.shared.queue
+        state = "failed" if s.fails >= MAX_FAILS else "limit" if limit > now else "queued" if queued else "idle"
+        got = self.board.next(state, s.step, limit if state == "limit" else None, self.cfg.commands)
+        if got.get("state") != "work" or got.get("step") != s.step or waiting:
+            self.shared.leave(self.cfg.mark)
         if got.get("state") == "over":
             self.clear()
             return got.get("reason") or "This session is over."
@@ -553,16 +702,23 @@ class Worker:
             s.context, s.files = str(got.get("context") or ""), got.get("files") or []
             s.approvals = got.get("approvals") or []
             self.save()
-            say(f"New work in \"{s.title}\".")
+            self.say(f"New work in \"{s.title}\".")
         if state == "failed":
             self.note(f"Claude Code failed {MAX_FAILS} times in a row. Fix what it says above, then start the worker again.")
             return self.poll
         if waiting:
-            when = datetime.fromtimestamp(s.retry_at)
-            self.note(f"Waiting for the Claude usage limit until {when:%Y-%m-%d %H:%M}." if s.limited
+            self.note(f"Waiting for the Claude usage limit until {datetime.fromtimestamp(limit):%Y-%m-%d %H:%M}." if limit > now
                       else "Trying again in a moment.")
-            return min(self.poll, s.retry_at - now)
-        self.work()
+            return min(self.poll, until - now)
+        if not self.shared.take(self.cfg.mark):
+            self.note(f"Waiting for its turn: {self.shared.at_once} Claude Code run{'s' if self.shared.at_once > 1 else ''} at once on this computer.")
+            return self.poll
+        try:
+            self.work()
+        finally:
+            self.shared.give_back()
+        if s.limited:
+            self.shared.limit(s.retry_at)
         return 0
 
     def may_run(self, got: dict) -> list[str]:
@@ -577,13 +733,13 @@ class Worker:
         got = self.board.post(s.step, s.answer)
         status = got.get("status")
         if status in ("posted", "already"):
-            say("The answer is on the board.")
+            self.say("The answer is on the board.")
             self.clear()
         elif status == "moved":
-            say("The session moved on, so this answer wasn't posted.")
+            self.say("The session moved on, so this answer wasn't posted.")
             self.clear()
         elif status == "rejected":
-            say("The board sent the answer back for a fix.")
+            self.say("The board sent the answer back for a fix.")
             self.send_back(str(got.get("message") or "It wasn't in the asked format."))
         else:
             self.note("Another computer runs this seat right now, so the answer waits here.")
@@ -624,7 +780,7 @@ class Worker:
             conversation = ["--session-id", s.session]
         s.started = True
         self.save()
-        say("Claude Code is working.")
+        self.say("Claude Code is working.")
         self.last = ""
         out = self.launch(conversation, prompt)
         if out.session:
@@ -634,26 +790,26 @@ class Worker:
             s.limited, s.retry_at = True, out.hold
         if out.status == "ok":
             if SECRET_TEXT.search(out.text):
-                say("The answer holds something that looks like a password or key, so it wasn't sent.")
+                self.say("The answer holds something that looks like a password or key, so it wasn't sent.")
                 return self.send_back("It holds something that looks like a password or key. Leave every secret out.")
             s.answer, s.feedback = (with_commit(out.text, self.cfg.folder) if s.project else out.text), ""
         elif out.status == "limit":
             s.limited, s.retry_at = True, max(out.until or 0, self.clock() + 4 * self.poll)
         elif out.status == "gone":
-            say("Claude Code no longer has that conversation; starting a new one with the session so far.")
+            self.say("Claude Code no longer has that conversation; starting a new one with the session so far.")
             s.session, s.knows = "", False
             self.cfg.copy_of = ""
         elif out.status == "failed":
             s.fails += 1
             s.retry_at = self.clock() + 2 * self.poll * s.fails
-            say(f"Claude Code didn't finish: {out.error}")
+            self.say(f"Claude Code didn't finish: {out.error}")
         else:
-            say("Stopped: the board doesn't want this work any more.")
+            self.say("Stopped: the board doesn't want this work any more.")
         self.save()
 
     def launch(self, conversation: list[str], prompt: str) -> Outcome:
         base = home()
-        log, err, text, settings = (base / f"run.{x}" for x in ("jsonl", "err", "txt", "settings.json"))
+        log, err, text, settings = (base / f"run-{self.cfg.mark}.{x}" for x in ("jsonl", "err", "txt", "settings.json"))
         _save(settings, claude_settings(self.st.allowed))
         text.write_text(prompt, encoding="utf-8")
         stopped = late = False
@@ -668,6 +824,8 @@ class Worker:
                         self.save()
                     awake, asked = 0.0, 0.0
                     while True:
+                        if self.shared.stop.is_set():
+                            raise Stopping
                         try:
                             proc.wait(timeout=min(1.0, self.poll))
                             break
@@ -691,8 +849,7 @@ class Worker:
                 res.error = f"It ran for {RUN_MAX // 3600} hours without finishing."
             return res
         finally:
-            for f in (log, err, text, settings):
-                f.unlink(missing_ok=True)
+            _discard((log, err, text, settings))
 
     def still_wanted(self) -> bool:
         """The sign of life during a run. No connection is no reason to stop: the answer waits here until there is one."""
@@ -745,8 +902,19 @@ def _ask(question: str) -> str:
         return ""
 
 
+def in_use(c: Config) -> bool:
+    """Whether a saved seat is still one: its session may have ended, or its key may have been replaced."""
+    try:
+        return Board(c).next("idle", commands=c.commands).get("state") != "over"
+    except WrongKey:
+        return False
+    except Offline:
+        return True
+
+
 def add(args) -> int:
     with OnlyOne():
+        seats, at_once = load_seats()
         board = check_address(args.board or _ask("Board address: "))
         key = getpass.getpass("Worker key (it stays hidden while you paste it): ").strip()
         if not re.fullmatch(r"rbw_[0-9a-f]{64}", key):
@@ -762,12 +930,31 @@ def add(args) -> int:
             "Start from the memory of an existing Claude Code conversation? Paste its id, or press Enter for a new one: ")
         cfg = Config(board, key, str(folder), [check_command(c) for c in commands], find_conversation(copy_of),
                      args.model or "", args.practice)
+        same = next((c for c in seats if c.key == key), None)
+        if same:
+            cfg.instance = same.instance
         try:
             got = Board(cfg).next("idle", commands=cfg.commands)
         except Offline as e:
             raise WorkerError(f"Can't reach the board at {board} ({e}). Check the address and the connection.") from None
-        _save(home() / "worker.json", asdict(cfg))
-    print(f"Connected: {got.get('seat')} in \"{got.get('title')}\", working in {folder}.\n"
+        cfg.name = f"{got.get('seat')} ({got.get('title')})"
+        seats = [c for c in seats if c.key != key]
+        while (other := clash(folder, seats)) and not in_use(other):
+            forget(other)
+            seats.remove(other)
+        if other:
+            print(f"The seat {other.label} already works in {other.folder}, and two seats never work in the same folder.")
+            if not args.worktree and _ask("Make a second working folder of the same git repo for this seat? (yes/no) ").lower() not in ("y", "yes"):
+                raise WorkerError("Nothing was changed. Pick another folder, or take the other seat off this computer with `board worker remove`.")
+            folder = new_working_folder(folder, str(got.get("seat") or ""))
+            if clash(folder.resolve(), seats):
+                raise WorkerError(f"The new folder {folder} is still part of another seat's folder. Pick a folder outside it.")
+            cfg.folder = str(folder.resolve())
+            print(f"Made {folder}, from the last commit, on a branch of its own. Files git leaves out, such as installed "
+                  "packages, aren't there: install them again.")
+        save_seats([*seats, cfg], at_once)
+    print(f"Connected: {got.get('seat')} in \"{got.get('title')}\", working in {cfg.folder}.\n" +
+          (f"This computer now works {len(seats) + 1} seats, at most {at_once} at the same time.\n" if seats else "") +
           "Start it with `board worker run`.")
     if got.get("project") and commands:
         print(f"This seat is in the project \"{got['project']}\": Claude may run a command only once you moved it to \"Goes "
@@ -775,18 +962,80 @@ def add(args) -> int:
     return 0
 
 
+def work_all(workers: list[Worker], shared: Shared) -> list[Exception]:
+    """Every seat at the same time, each until its session is over. One that can't go on doesn't stop the others."""
+    problems: list[Exception] = []
+
+    def one(w: Worker) -> None:
+        try:
+            w.say(w.run())  # the seat stays set up: a finished session can be extended
+        except Stopping:
+            pass
+        except Exception as e:
+            problems.append(e)
+            if len(workers) > 1:
+                w.say(str(e) if isinstance(e, WorkerError) else f"This seat stopped with a problem: {type(e).__name__}. Start the worker again.")
+
+    threads = [threading.Thread(target=one, args=(w,), daemon=True) for w in workers]
+    for t in threads:
+        t.start()
+    try:
+        while any(t.is_alive() for t in threads):
+            for t in threads:
+                t.join(0.2)
+    except KeyboardInterrupt:
+        shared.stop.set()  # each seat ends its own Claude Code and has saved where it was
+        for t in threads:
+            t.join(20)
+        say("Stopped. Start it again any time; it goes on where it was.")
+    return problems
+
+
 def run(args) -> int:
     with OnlyOne():
-        cfg = Config.load()
-        check_folder(cfg.folder)
+        seats, at_once = need_seats()
+        for i, c in enumerate(seats):
+            other = clash(check_folder(c.folder), seats[:i])
+            if other:
+                raise WorkerError(f"The seats {other.label} and {c.label} are set to the same folder, {c.folder}. Take one off "
+                                  "with `board worker remove` and add it again with a folder of its own.")
         claude = claude_command()
         check_claude(claude)
         end_with_me()
-        say(f"The worker is on for {cfg.folder}. Stop it with Ctrl+C.")
-        try:
-            say(Worker(cfg, claude=claude).run())
-        except KeyboardInterrupt:
-            say("Stopped. Start it again any time; it goes on where it was.")
+        shared = Shared(at_once)
+        workers = [Worker(c, claude=claude, shared=shared, named=len(seats) > 1) for c in seats]
+        say(f"The worker is on for {seats[0].folder}. Stop it with Ctrl+C." if len(seats) == 1 else
+            f"The worker is on for {len(seats)} seats, at most {at_once} at the same time. Stop it with Ctrl+C.")
+        problems = work_all(workers, shared)
+    if problems and len(seats) == 1:
+        raise problems[0]
+    return 2 if problems else 0
+
+
+def show(args) -> int:
+    seats, at_once = need_seats()
+    for i, c in enumerate(seats, 1):
+        print(f"{i}. {c.label}\n   {c.folder}\n   may run: {', '.join(c.commands) or 'no commands'}")
+    print(f"At most {at_once} at the same time.")
+    return 0
+
+
+def remove(args) -> int:
+    with OnlyOne():
+        seats, _ = need_seats()
+        if not 1 <= args.number <= len(seats):
+            raise WorkerError("There is no seat with that number. `board worker list` shows them.")
+        forget(seats[args.number - 1])
+    print(f"Taken off this computer: {seats[args.number - 1].label}. Its folder stays as it is. On the board the seat still waits "
+          "for its worker; take it back there if a chat should do the work.")
+    return 0
+
+
+def at_once(args) -> int:
+    with OnlyOne():
+        save_seats(load_seats()[0], args.number)
+    print(f"At most {args.number} seat{'s' if args.number > 1 else ''} will run Claude Code at the same time. They all use the same Claude plan, so more at "
+          "once reach its limit sooner.")
     return 0
 
 
@@ -799,7 +1048,7 @@ def autostart(args) -> int:
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0,
                         winreg.KEY_SET_VALUE) as key:
         if args.switch == "on":
-            Config.load()
+            need_seats()
             winreg.SetValueEx(key, name, 0, winreg.REG_SZ, f'"{sys.executable}" -m board.cli worker run')
         else:
             try:
@@ -812,19 +1061,29 @@ def autostart(args) -> int:
 
 
 def add_commands(sub) -> None:
-    p = sub.add_parser("worker", help="work one seat of a task session with Claude Code on this computer")
+    p = sub.add_parser("worker", help="work seats of task sessions with Claude Code on this computer")
     w = p.add_subparsers(dest="worker", required=True)
-    a = w.add_parser("add", help="connect this computer to a seat (it asks for what you leave out)")
+    a = w.add_parser("add", help="connect this computer to a seat, or to one more (it asks for what you leave out)")
     a.add_argument("--board", help="the board's address")
-    a.add_argument("--folder", help="the only folder the agent may work in")
+    a.add_argument("--folder", help="the only folder this seat's agent may work in; no two seats share one")
+    a.add_argument("--worktree", action="store_true", help="if another seat works in that folder, make a second working "
+                                                           "folder of the same git repo (a git worktree) without asking")
     a.add_argument("--allow", action="append", metavar="COMMAND",
                    help="a command the agent may run, such as \"npm test\" (repeatable)")
     a.add_argument("--session", help="start from a copy of this Claude Code conversation's memory")
     a.add_argument("--model", help="the Claude model to use (default: Claude Code's own)")
     a.add_argument("--practice", action="store_true", help="only to try it out: allow the runner in this same account")
     a.set_defaults(fn=lambda args, _s: _plain(add, args))
-    r = w.add_parser("run", help="ask the board for work and do it, until the session is over or you press Ctrl+C")
+    r = w.add_parser("run", help="ask the board for work and do it, until the sessions are over or you press Ctrl+C")
     r.set_defaults(fn=lambda args, _s: _plain(run, args))
+    ls = w.add_parser("list", help="show the seats this computer works")
+    ls.set_defaults(fn=lambda args, _s: _plain(show, args))
+    d = w.add_parser("remove", help="take a seat off this computer")
+    d.add_argument("number", type=int, help="its number in `board worker list`")
+    d.set_defaults(fn=lambda args, _s: _plain(remove, args))
+    o = w.add_parser("at-once", help=f"how many seats may run Claude Code at the same time (default {AT_ONCE})")
+    o.add_argument("number", type=int, choices=range(1, AT_ONCE_MAX + 1))
+    o.set_defaults(fn=lambda args, _s: _plain(at_once, args))
     s = w.add_parser("autostart", help="start the worker when you sign in to Windows (off until you turn it on)")
     s.add_argument("switch", choices=("on", "off"))
     s.set_defaults(fn=lambda args, _s: _plain(autostart, args))
