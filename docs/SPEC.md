@@ -333,3 +333,14 @@ Production deploys of the cloud board (`ringkeeper-board` on Cloudflare), newest
 - **Not checked live:** a real worker, and the seat setting on a session page (needs the owner's sign-in).
 - **Roll back the code:** `npx wrangler rollback fa5f59d5-8e35-4e2d-b730-e6a682398ad1` (in `cloud/`). The old code ignores the new columns, so the data does not need restoring, but it also ignores who can direct a seat: messages that were held would reach the seats.
 - **Desktop app (this PC):** not rebuilt.
+
+### 2026-12-24: projects, three lists and the runner on the online board (PR 27), board version 8 to 9 (cloud)
+
+- **Live before:** Worker version `9a2b5a02-e5e4-4278-b8f1-c6e60a3ee2af`, board version 8.
+- **Deployed:** `main` at `9eb8802`, at 2026-12-24T16:50Z, as Worker version `dd5634d8-bf2a-4ede-9122-35058a1746fc`. Only the online board: the Python board's part (PR 28) was not merged yet.
+- **Checked first:** all four CI checks passed on the PR, and the merged code was the same; the checks on `main` passed too, just after the deploy. On a temporary copy (`ringkeeper-board-bench`, deleted afterwards with its sign-in storage), the live version's code and then the new code: at most 5 ms of computing time per request in the Worker in a complete recording of the new code; in the board's storage at most 18 ms before and 16 ms after (opening a session, both times). The runner's and worker's calls took 0 to 2 ms in the Worker and 0 to 5 ms in the storage, with 40 runner commands and 30 agent commands. A session made on the old version opened with all its messages. One whole approval ran: the runner got it, one go, no second go, and the agent heard it from the board. The update's own computing time was not in the recording.
+- **The storage part changed over about 3 minutes later**, as at the deploy before. Until then the new runner calls answered 400 ("does not implement the method") and let nothing through.
+- **Checks after the deploy:** the smoke suite's checks without sign-in all passed; made-up keys were refused (401) by `/runner/next`, `/runner/start`, `/runner/done`, `/worker/next`, `/worker/post`, `/agent/mcp` and `/grants/check`; `list_debates` through the real connector answered. The four secrets are still set.
+- **Not seen:** the `board_migrated` line, because the live log missed it, so the counts (the 6 leftover seat rows should be gone) are not confirmed. The record is kept in the board's `meta` table as `migration_v9`.
+- **Not checked live:** the project page (needs the owner's sign-in), a real runner and a real second account.
+- **Roll back the code:** `npx wrangler rollback 9a2b5a02-e5e4-4278-b8f1-c6e60a3ee2af` (in `cloud/`). The old code ignores the new tables and columns, so the data does not need restoring, but it also ignores the project rules, so stop any runner first.
