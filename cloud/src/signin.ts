@@ -1,7 +1,7 @@
 import { AuthorizationError, CimdFetchError } from "@cloudflare/workers-oauth-provider";
 import type { ConsentDescription, OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import { formOf, samePassword } from "./session";
-import { appOf } from "./tools";
+import { appOf } from "./rules";
 import { ICON_LINKS } from "./web";
 
 /** The only scope the board grants: use the board's tools. */
