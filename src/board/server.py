@@ -275,7 +275,7 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
                         "tool description).")] = "live",
         other_chat: Annotated[str, Field(
             description="Live mode: which chat in the other app should join, in the user's words, e.g. "
-                        "\"Business project, chat Contractor Growth Lab 30-day strategy\".")] = "",
+                        "\"Business project, chat Harbor Bakery 30-day strategy\".")] = "",
         other_chat_link: Annotated[str, Field(
             description="Live mode, optional: that chat's web address, if the user gave it; the reminder on "
                         "their phone opens it.")] = "",
@@ -633,7 +633,7 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
     if s.vault_dir:
         @mcp.tool(annotations=READ)
         def search_notes(query: Annotated[str, Field(
-                description="Words to look for in note titles and text, e.g. \"contractor growth pricing\". "
+                description="Words to look for in note titles and text, e.g. \"harbor bakery pricing\". "
                             "Leave empty for the most recent notes.")] = "") -> str:
             """Search the user's Obsidian notes, including the debates and saved contexts the board filed there.
             Returns note paths with a short excerpt."""

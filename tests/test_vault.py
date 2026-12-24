@@ -160,5 +160,5 @@ def test_start_up_files_everything_saved_before(env, vt):
 
 
 def test_long_names_are_cut_at_a_word_and_never_mid_bracket():
-    name = vault.safe_title("Business: Contractor Growth Lab 30-day strategy and prospect lists (Dec 6, 2026)", 70)
-    assert name == "Business Contractor Growth Lab 30-day strategy and prospect lists"
+    name = vault.safe_title("Business: Harbor Bakery 30-day strategy and prospect lists (Dec 6, 2026)", 70)
+    assert name == "Business Harbor Bakery 30-day strategy and prospect lists"
