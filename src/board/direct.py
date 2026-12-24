@@ -125,7 +125,7 @@ def parse_direct(text: str, owner: str, team: list[dict]) -> tuple[Direct | None
 
 # --- tags: which seat a message is for ------------------------------------------------------------------------
 
-_APPS = {"claude": "claude", "gpt": "gpt", "chatgpt": "gpt"}
+_APPS = {"claude": "claude", "gpt": "gpt", "chatgpt": "gpt", "grok": "grok"}
 _ALL = ("bots", "both", "all", "everyone")
 _TAG = re.compile(r"(?<![A-Za-z0-9_@])@([A-Za-z][A-Za-z0-9_.-]{0,40})")
 
@@ -135,8 +135,8 @@ def _squash(s: str) -> str:
 
 
 def _seats_tagged(tag: str, seats: list[tuple[str, str]], strict: bool) -> list[str]:
-    """What a tag matches among the seats: the name without spaces ("claudecode"), the app's own seat (claude, gpt), or
-    one word only one seat's name has ("code")."""
+    """What a tag matches among the seats: the name without spaces ("claudecode"), the app's own seat (claude, gpt,
+    grok), or one word only one seat's name has ("code")."""
     t = _squash(tag)
     app = _APPS.get(t)
     if app and any(k == app for k, _ in seats):

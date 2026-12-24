@@ -453,7 +453,7 @@ def held_lines(a: Access, d: Debate, comments: list[Comment]) -> dict[int, dict]
 
 
 def side_word(side: str) -> str:
-    return {"claude": "Claude", "gpt": "GPT", "both": "both"}.get(side, side)
+    return {"claude": "Claude", "gpt": "GPT", "grok": "Grok", "both": "both"}.get(side, side)
 
 
 def comment_label(c: Comment, side: str = "") -> str:

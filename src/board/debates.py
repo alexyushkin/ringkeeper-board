@@ -5,7 +5,7 @@ from __future__ import annotations
 from board.brief import Brief, validate
 from board.config import Settings
 from board.engine import current, debate_turns, finished_debating, latest
-from board.models import AUTHORS, Debate, DebateSettings, Document
+from board.models import AUTHORS, BACKGROUND_APPS, Debate, DebateSettings, Document, other
 from board.store import Store, new_id
 from board.transitions import ENDED, BoardError
 
@@ -19,7 +19,10 @@ def start_debate(store: Store, settings: Settings, *, title: str, brief: Brief |
                  turn_interval: int | None = None, turn_timeout: int | None = None,
                  claude_effort: str | None = None, codex_effort: str | None = None, partner: str = "") -> Debate:
     if origin not in AUTHORS:
-        raise DebateError("origin must be 'claude' or 'gpt'.")
+        raise DebateError("origin must be 'claude', 'gpt' or 'grok'.")
+    if mode == "handoff" and origin not in BACKGROUND_APPS:
+        raise DebateError("The board can only run Claude and ChatGPT in the background. Use mode 'live' for a debate "
+                          "with a Grok chat.")
     if mode not in ("handoff", "live", "tasks"):
         raise DebateError("mode must be 'live', 'tasks' or 'handoff'.")
     if not title.strip():
@@ -40,7 +43,7 @@ def start_debate(store: Store, settings: Settings, *, title: str, brief: Brief |
             turn_interval=settings.turn_interval if turn_interval is None else turn_interval,
             turn_timeout=turn_timeout or settings.turn_timeout,
             claude_effort=claude_effort, codex_effort=codex_effort),
-        next_run_at=store.clock(), partner=partner or ("gpt" if origin == "claude" else "claude"),
+        next_run_at=store.clock(), partner=partner or other(origin),
     )
     return store.create_debate(debate, documents)
 
@@ -53,7 +56,7 @@ def _get(store: Store, debate_id: str) -> Debate:
 
 
 def add_comment(store: Store, debate_id: str, text: str):
-    """The Owner's comment, from a chat or the command line: tagged like any other (@claude, @gpt, @name)."""
+    """The Owner's comment, from a chat or the command line: tagged like any other (@claude, @gpt, @grok, @name)."""
     from board.team import OWNER, Access, add_comment as team_comment
 
     d = _get(store, debate_id)
