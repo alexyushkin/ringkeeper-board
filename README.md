@@ -49,7 +49,17 @@ One session can have several workers, each on its own task. Example: one Claude 
 
 "Waits for task 1" means the lead accepted task 1 and what you approved for it, such as publishing, finished well. If task 1 ends without that, the lead decides: drop the waiting task, start it anyway, or give out something else. A seat finishes one task before it starts its next. A session has at most 30 tasks (5 unless the lead sets another number) and 8 seats, and its page lists every task with who has it and what it waits for.
 
-Sessions opened before this version finish the old way, one task at a time. The Docker board and the desktop app still work one task at a time; they get this later.
+#### When a worker has a question
+
+A worker can ask in the middle of a task instead of guessing. Example: "Should the export have prices with cents?"
+
+1. The question goes to the lead. The lead answers it when the brief, the project's rules or your own words have the answer, and says where the answer stands.
+2. If they don't have it, the lead passes the question to you. Your phone gets "Question for you" with the session's name and a link, never the question's text.
+3. You answer in the box on the session page. The worker then goes on in the same Claude Code conversation, with your answer.
+
+Only that task waits; the other seats go on. You can also answer before the lead does: every open question is on the session page. A task can ask at most 5 questions. An answer never approves anything: publishing, spending and contacting people still wait for your Approve button, even if the answer says "approved". Don't put passwords or keys in an answer.
+
+Sessions opened before this version finish the old way, one task at a time. The Docker board and the desktop app still work one task at a time, without questions; they get this later.
 
 ### Give each chat a job
 

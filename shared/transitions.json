@@ -17,7 +17,7 @@
     "stopped": "Only the user's Stop leads here. A stopped debate is never reported as failed.",
     "failed": "Kept for real errors that can't be resumed. Nothing leads here yet: repeated errors pause the debate instead, so the user can fix the problem and resume.",
     "in_review": "Task sessions with seats that must pass results: a result waits here until every checker has passed it, or the user accepts it anyway.",
-    "flagged": "A checker flagged a result for the user, a result went back for fixes too many times, or a checker that runs on its own kept failing. Nothing moves until the user accepts it anyway, sends it back or stops."
+    "flagged": "A checker flagged a result for the user, a result went back for fixes too many times, or a checker that runs on its own kept failing. Nothing moves until the user accepts it anyway, sends it back or stops. A task also waits here for the user's answer to a question the lead passed on."
   },
   "modes": [
     "handoff",
@@ -221,6 +221,30 @@
         "tasks"
       ],
       "why": "A checker flagged the result for the user, it went back for fixes too many times, or a checker that runs on its own failed 3 times in a row."
+    },
+    "ask_user": {
+      "from": [
+        "running"
+      ],
+      "to": [
+        "flagged"
+      ],
+      "modes": [
+        "tasks"
+      ],
+      "why": "The seat that does the task asked a question, and the lead passed it to the user. Only that task waits."
+    },
+    "user_answered": {
+      "from": [
+        "flagged"
+      ],
+      "to": [
+        "running"
+      ],
+      "modes": [
+        "tasks"
+      ],
+      "why": "The user answered the question on the board page; the seat goes on with the task. An answer is never an approval."
     },
     "user_accept_anyway": {
       "from": [
