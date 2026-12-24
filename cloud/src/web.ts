@@ -1,4 +1,4 @@
-import { DISPLAY } from "./rules";
+import { DISPLAY, isApp } from "./rules";
 import { shortRev } from "./revision";
 import { ENDED, STATUS_WORDS, offered } from "./transitions";
 import type { DebateView, SavedContext } from "./board";
@@ -103,12 +103,12 @@ export function teammateList(rows: { id: string; title: string; mode: string; st
 export function listPage(base: string, rows: { id: string; title: string; mode: string; status: string; createdAt: number }[], topic: string, notice = ""): Response {
   const list = rows.length
     ? `<ul class="list">${rows.map((d) => `<li><a href="/d/${escape(d.id)}">${escape(d.title)}</a> <span class="muted">· ${d.mode === "tasks" ? "task session · " : ""}${escape(d.status)} · started ${time(d.createdAt)} · ${escape(d.id)}</span></li>`).join("")}</ul>`
-    : `<p class="muted">No debates yet. In a Claude or ChatGPT chat, say "use Ringkeeper Board to discuss this with ChatGPT" (or Claude).</p>`;
+    : `<p class="muted">No debates yet. In a Claude, ChatGPT or Grok chat, say "use Ringkeeper Board to discuss this with ChatGPT" (or Claude, or Grok).</p>`;
   return html("Debates", `${notice ? `<p class="pill">${escape(notice)}</p>` : ""}<div class="card"><h1 style="font-size:1.3rem;margin-top:0">Debates</h1>${list}</div>
 ${phoneCard(topic)}
 <div class="card"><h2 style="font-size:1.1rem;margin-top:0">Connect a chat app</h2>
 <p>Connector address: <code>${escape(base)}/mcp</code></p>
-<p class="muted">Claude: Settings › Connectors › Add custom connector. ChatGPT: on chatgpt.com, Plugins › Add › Add custom MCP server. Sign in with your board password. In Claude, set the connector's tools to Always allow, or Claude asks before every turn.</p></div>`, { signedIn: true });
+<p class="muted">Claude: Settings › Connectors › Add custom connector. ChatGPT: on chatgpt.com, Plugins › Add › Add custom MCP server. Grok: on grok.com/connectors, New Connector › Custom. Sign in with your board password. In Claude, set the connector's tools to Always allow, or Claude asks before every turn. What a session holds (its brief, messages and files) goes to the company behind each app that joins it: Anthropic, OpenAI or xAI.</p></div>`, { signedIn: true });
 }
 
 function phoneCard(topic: string): string {
@@ -121,7 +121,7 @@ function phoneCard(topic: string): string {
 }
 
 export function contextsPage(items: SavedContext[], notice = "", owner = true): Response {
-  const app = (a: string) => ({ claude: "Claude", gpt: "ChatGPT" } as Record<string, string>)[a] ?? "another app";
+  const app = (a: string) => (isApp(a) ? DISPLAY[a] : "another app");
   const list = items.length
     ? items.map((c) => `<div class="card"><h2 style="font-size:1.05rem;margin-top:0">${escape(c.name)}</h2>
 <p class="muted">From ${escape([app(c.app), c.project && `project ${c.project}`, c.chat && `chat "${c.chat}"`].filter(Boolean).join(", "))} · saved ${time(c.updatedAt)}</p>
@@ -129,9 +129,9 @@ export function contextsPage(items: SavedContext[], notice = "", owner = true): 
 ${[["Key points", c.keyPoints], ["Decisions so far", c.decisions], ["Open questions", c.openQuestions]].filter(([, xs]) => (xs as string[]).length).map(([t, xs]) => `<h3 style="font-size:1rem">${t}</h3><ul>${(xs as string[]).map((x) => `<li>${escape(x)}</li>`).join("")}</ul>`).join("")}
 ${c.documents.map((d) => `<h3 style="font-size:1rem">${escape(d.name)}</h3><div class="turn">${escape(d.content)}</div>`).join("")}</details>
 ${owner ? `<form method="post" action="/contexts/${c.id}/delete" data-confirm="${escape(`Delete the saved context "${c.name}" for good? Debates that already used it keep their copy.`)}"><p style="margin-bottom:0"><button class="secondary">Delete</button></p></form>` : ""}</div>`).join("")
-    : `<p class="muted">Nothing saved yet. In a Claude or ChatGPT chat, say "save this chat to Ringkeeper Board".</p>`;
+    : `<p class="muted">Nothing saved yet. In a Claude, ChatGPT or Grok chat, say "save this chat to Ringkeeper Board".</p>`;
   return html("Saved contexts", `<h1 style="font-size:1.4rem">Saved contexts</h1>${notice ? `<p class="pill">${escape(notice)}</p>` : ""}
-<p class="muted">What your chats saved about themselves, so the other app can read it and debates can use it as background. Debates keep their own copy, so deleting here doesn't change them.</p>${list}`, { signedIn: true, owner });
+<p class="muted">What your chats saved about themselves, so your other apps can read it and debates can use it as background. Debates keep their own copy, so deleting here doesn't change them.</p>${list}`, { signedIn: true, owner });
 }
 
 function heading(t: { kind: string; round: number; author: string; role: string; agree: boolean | null; sections: Record<string, string>; revision?: string }, name: (k: string) => string, current = ""): string {
@@ -398,7 +398,7 @@ function addSeatForm(v: DebateView): string {
   const d = v.debate;
   if (d.mode !== "tasks" || v.role !== "Owner" || ENDED.includes(d.status)) return "";
   return `<details><summary>Add a seat</summary><form method="post" action="/d/${escape(d.id)}/add-seat"><p class="row"><input name="label" placeholder="Name, such as Reviewer" maxlength="60" required>
-<select name="app" aria-label="Who holds it"><option value="claude">Claude</option><option value="gpt">ChatGPT</option><option value="person">Me, on this page</option></select></p>
+<select name="app" aria-label="Who holds it"><option value="claude">Claude</option><option value="gpt">ChatGPT</option><option value="grok">Grok</option><option value="person">Me, on this page</option></select></p>
 <label>Job, in your words<textarea name="job" maxlength="2000"></textarea></label><p class="row" style="font-size:.9rem"><label><input type="checkbox" name="must_pass" value="1"> Must pass results</label><label><input type="checkbox" name="gives_out_work" value="1"> Gives out work</label></p><p><button>Add seat</button></p></form></details>`;
 }
 
@@ -479,7 +479,7 @@ export function seatsPanel(v: DebateView): string {
   const owner = v.role === "Owner";
   const ended = ENDED.includes(d.status);
   const rows = v.seats.map((s) => {
-    const kind = s.kind === "person" ? "person on the board page" : s.kind === "headless" ? "runs on its own" : s.kind === "code" ? "Claude Code" : s.kind === "worker" ? "Claude Code, run by the worker on your computer" : `${s.app === "gpt" ? "ChatGPT" : "Claude"} chat`;
+    const kind = s.kind === "person" ? "person on the board page" : s.kind === "headless" ? "runs on its own" : s.kind === "code" ? "Claude Code" : s.kind === "worker" ? "Claude Code, run by the worker on your computer" : `${isApp(s.app) ? DISPLAY[s.app] : "Claude"} chat`;
     const role = s.key === d.origin ? (d.mode === "tasks" ? "lead" : "opened it") : s.key === d.partner ? (d.mode === "tasks" ? "does the work" : "other side") : "";
     const on = SWITCH_LABELS.filter(([k]) => s[k]).map(([, , label]) => label).join(", ");
     const view = `<strong>${escape(s.label)}</strong> <span class="muted">(${escape(kind)}${role ? `, ${role}` : ""})</span>

@@ -248,6 +248,24 @@ All three priced; the spend is the user's call.
   check((await (await page(`/d/${tid}`)).text()).includes("Check every price against the supplier list."), "the session page shows the seat's job");
   check((await page(`/contexts/${ctxId}/delete`, { method: "POST" })).status === 303, "a saved context can be deleted from the page");
   check(!(await (await page("/contexts")).text()).includes("Website numbers"), "and it is gone");
+
+  // Grok holds a seat like the other two; an app the board doesn't know holds none.
+  const grok = await signIn("Grok");
+  const tools = (await rpc(claude, "tools/list")).json.result?.tools ?? [];
+  const offered = (tool, field) => tools.find((x) => x.name === tool)?.inputSchema?.properties?.[field]?.enum ?? [];
+  check(offered("open_debate", "other_app").includes("grok") && offered("add_seat", "app").includes("grok"), "Claude is offered Grok as the other app and as a seat");
+  const withGrok = await call(claude, "open_debate", { title: "Menu with Grok", brief: BRIEF, max_rounds: 1, other_app: "grok" });
+  const gid = withGrok.text.match(/Live debate (d[0-9a-f]{8})/)?.[1];
+  check(!!gid && withGrok.text.includes("your Grok chat"), "Claude opens a debate with Grok");
+  check((await call(gpt, "join_debate", { debate_id: gid })).text.includes("is waiting for a ChatGPT chat"), "ChatGPT can't take Grok's side");
+  const grokIn = await call(grok, "join_debate", {});
+  check(grokIn.text.includes(`the Grok side of live debate ${gid}`), "Grok joins without an id");
+  await call(claude, "post_turn", { debate_id: gid, content: turnText(true) });
+  check((await call(grok, "wait_for_turn", { debate_id: gid })).text.includes("It is your turn: round 1"), "Grok gets its turn");
+  check((await call(grok, "post_turn", { debate_id: gid, content: turnText(true) })).text.includes("both sides agreed"), "Grok posts and they agree");
+  const stranger = await signIn("Some Other App");
+  const refused = await call(stranger, "join_debate", { debate_id: gid });
+  check(refused.error && refused.text.includes("Claude, ChatGPT and Grok"), "an app the board doesn't know can't hold a side");
 }
 
 console.log(failures ? `\n${failures} check(s) failed` : "\nAll checks passed");

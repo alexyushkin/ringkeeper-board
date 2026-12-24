@@ -9,7 +9,7 @@ import {
   APPS, BoardError, CHECK_FORMAT, CONCLUSION_FORMAT, DISPLAY, FormatError, LIVE_RULES, MAX_FIX_ROUNDS, MAX_REVISIONS, MAX_TASKS_CAP, MAX_TASKS_DEFAULT,
   USER_KEY, checkFormat, checkerStates, currentResult, fixRounds, latestChecks, openSteps, parseCheck, pendingCheckers, resultVersion, reviewState,
   RESULT_FORMAT, REVIEW_FORMAT, SIGNOFF_FORMAT, TASK_FORMAT, TASK_RULES, TURN_FORMAT, agreed, approvalState,
-  briefFrom, briefMarkdown, current, currentTask, debateTurns, finishedDebating, keyName, latest, nextStep, opposite, other, outcomeLine, partnerOf,
+  briefFrom, briefMarkdown, current, currentTask, debateTurns, finishedDebating, isApp, keyName, latest, nextStep, opposite, other, outcomeLine, partnerOf,
   parseConclusion, parseResult, parseReview, parseSignoff, parseTask, parseTurn, revisions, stopReason, taskCount, taskSummary,
   validateBrief, waitingForApproval, afterTurnComments, checkReplies, liveBlock, mustAnswer, needsReplyFrom, forSide, isHeld, replyFormat,
   unread, visibleTo, waitingBlock,
@@ -53,7 +53,9 @@ export const AGENT_KEY_PREFIX = "rbk_";
 export const WORKER_KEY_PREFIX = "rbw_";
 /** Keys for the runner, the program that runs approved actions: each works for one project. */
 export const RUNNER_KEY_PREFIX = "rbr_";
-export const AGENT_SIDES: App[] = ["claude", "gpt"];
+/** The sides an always-on agent can play. Not Grok: only the user's own Grok chats hold a Grok seat. */
+export type AgentSide = "claude" | "gpt";
+export const AGENT_SIDES: AgentSide[] = ["claude", "gpt"];
 /** How often a key's "last used" time is written. */
 const AGENT_USED_EVERY = 60_000;
 
@@ -221,7 +223,9 @@ export type CheckAnswer = { allowed: boolean; check_id: string; grant_id: number
 /** How a report of an allowed write's outcome went: recorded, no such check, or one that can't take a report. */
 export type ResultAnswer = "recorded" | "unknown" | "not_allowed" | "already";
 
-const LABEL: Record<string, string> = { claude: "Claude", gpt: "ChatGPT", other: "another app" };
+/** "ChatGPT or Grok"; "Claude, ChatGPT or Grok". */
+const orList = (xs: string[]) => (xs.length > 1 ? `${xs.slice(0, -1).join(", ")} or ${xs[xs.length - 1]}` : xs.join(""));
+const LABEL: Record<string, string> = { ...DISPLAY, other: "another app" };
 /** A notification's whole body: the status in plain words, never a quote from the session (it may hold Google
  * Workspace content, which stays on the board). The title and the link to the board page go with it. */
 export const statusText = (status: string, more = "") => `Status: ${status}.${more ? ` ${more}` : ""}`;
@@ -1115,7 +1119,7 @@ export class BoardCore {
     if (userId !== OWNER_ID) throw new TeamError("Only the Owner can change seats.");
     const d = this.mustDebate(debateId);
     if (d.mode !== "tasks" || ENDED.includes(d.status)) throw new BoardError("Seats can be added to a task session that is still going.");
-    if (app !== "claude" && app !== "gpt" && app !== "person") throw new BoardError("Pick who holds the seat.");
+    if (!isApp(app) && app !== "person") throw new BoardError("Pick who holds the seat.");
     const all = [...this.seats(d.id).values()];
     if (all.length >= this.maxSeats) throw new BoardError(`This session already has ${all.length} seats, the most this board allows (MAX_SEATS is ${this.maxSeats}).`);
     const label = oneLine(rawLabel ?? "").slice(0, 60);
@@ -1382,7 +1386,7 @@ export class BoardCore {
   async makeAgentKey(name: string, side: string): Promise<string> {
     const label = oneLine(name ?? "").slice(0, 60);
     if (!label) throw new BoardError("Give the agent a name, for example OpenClaw on the office PC.");
-    if (!AGENT_SIDES.includes(side as App)) throw new BoardError("Pick the side the agent plays: Claude or ChatGPT.");
+    if (!AGENT_SIDES.includes(side as AgentSide)) throw new BoardError("Pick the side the agent plays: Claude or ChatGPT.");
     const key = AGENT_KEY_PREFIX + hex(32);
     this.sql("INSERT INTO agent_keys (name, side, key_hash, created_at) VALUES (?, ?, ?, ?)", label, side, await sha256(key), this.clock());
     return key;
@@ -1690,7 +1694,7 @@ export class BoardCore {
   /** Makes a seat (if there isn't one with this key) and changes its fields. */
   private setSeat(id: string, key: SeatKey, f: Partial<Omit<Seat, "id" | "key">>): void {
     const s = this.seats(id).get(key) ?? {
-      id: 0, key, app: (key === "claude" || key === "gpt" ? key : "claude") as Seat["app"], kind: "chat" as SeatKind, label: keyName(key),
+      id: 0, key, app: (isApp(key) ? key : "claude") as Seat["app"], kind: "chat" as SeatKind, label: keyName(key),
       job: "", jobBy: "", jobAt: null, jobUndo: null, givesWork: false, mustPass: false, runsHeadless: false, seesEveryVersion: false, userId: null,
       direct: defaultDirect(String(this.sql("SELECT mode FROM debates WHERE id = ?", id)[0]?.mode ?? "live")),
       joinedAt: null, lastSeen: null, project: "", chat: "", link: "", nudgedFor: null, handle: "", openaiSession: "", sessionMismatches: 0,
@@ -2592,7 +2596,7 @@ export class BoardCore {
   /** The key for a new seat of `app`: the app itself while the session has no seat by that key, then s2, s3 and so on. */
   private newKey(debateId: string, app: App | "person"): SeatKey {
     const seats = this.seats(debateId);
-    if ((app === "claude" || app === "gpt") && !seats.has(app)) return app;
+    if (app !== "person" && !seats.has(app)) return app;
     for (let i = 2; ; i++) if (!seats.has(`s${i}`)) return `s${i}`;
   }
 
@@ -2695,7 +2699,7 @@ export class BoardCore {
     }
     if (!target) {
       if (all.find((s) => s.key === d.origin)?.app === caller && !mine.length) {
-        throw new BoardError(`The ${DISPLAY[caller]} side of debate ${d.id} is the chat that opened it. Join from ${DISPLAY[other(caller)]} instead.`);
+        throw new BoardError(`The ${DISPLAY[caller]} side of debate ${d.id} is the chat that opened it. Join from ${LABEL[this.seats(d.id).get(partnerOf(d))?.app ?? ""] ?? DISPLAY[other(caller)]} instead.`);
       }
       throw new BoardError(`No seat in debate ${d.id} is waiting for a ${DISPLAY[caller]} chat. Its seats: ${all.map((s) => `"${s.label}" (${keyName(s.app)})`).join(", ")}.`);
     }
@@ -3410,7 +3414,7 @@ export class BoardCore {
       JSON.stringify(ctx.openQuestions), JSON.stringify(ctx.documents), now, now,
     );
     if (a.client && clientKey(a.client)) this.sql("UPDATE contexts SET client_id = ? WHERE app = ? AND key = ?", this.clientForName(a.client), ctx.app, name.toLowerCase());
-    const otherApp = ctx.app === "claude" ? "ChatGPT" : ctx.app === "gpt" ? "Claude" : "Claude or ChatGPT";
+    const otherApp = orList(APPS.filter((x) => x !== ctx.app).map((x) => DISPLAY[x]));
     return `${replaced ? "Updated" : "Saved"} "${name}" (from ${this.where(ctx)}).\n\nTo use it, open any chat in ${otherApp} and ask it to read the saved context "${name}" from Ringkeeper Board, or to start a debate with it as background. Saving again under the same name replaces it. All saved contexts: ${this.base}/contexts`;
   }
 
@@ -3422,7 +3426,7 @@ export class BoardCore {
   listContexts(search = "", app?: App): string {
     const found = this.searchContexts(search, app);
     if (!found.length) {
-      if (!this.allContexts().length) return 'Nothing has been saved yet. To save a chat, open it in Claude or ChatGPT and ask: "save this chat to Ringkeeper Board".';
+      if (!this.allContexts().length) return 'Nothing has been saved yet. To save a chat, open it in Claude, ChatGPT or Grok and ask: "save this chat to Ringkeeper Board".';
       return `No saved context matches "${search}"` + (app ? ` from ${LABEL[app]}` : "") + ". Call list_contexts with no search to see them all.";
     }
     return [`${found.length} saved context(s), newest first:`, ...found.slice(0, 30).map((c) => this.contextLine(c)), "",
@@ -3434,7 +3438,7 @@ export class BoardCore {
     const found = exact.length ? exact : this.searchContexts(name, app);
     if (!found.length) return `No saved context is named or matches "${name}". Call list_contexts to see what is saved, or ask the user to open that chat and say "save this chat to Ringkeeper Board".`;
     if (found.length > 1) {
-      return "Several saved contexts match. Ask the user which one they mean, or call read_context with the exact name (and the app, if both apps used the same name):\n" + found.slice(0, 15).map((c) => this.contextLine(c)).join("\n");
+      return "Several saved contexts match. Ask the user which one they mean, or call read_context with the exact name (and the app, if two apps used the same name):\n" + found.slice(0, 15).map((c) => this.contextLine(c)).join("\n");
     }
     const files = this.latestFiles("context", String(found[0].id));
     const block = files.length ? `\n\n## Files\n${files.map((x) => this.fileLine(x.file, x.versions)).join("\n")}\nRead them with read_file and context "${found[0].name}".` : "";

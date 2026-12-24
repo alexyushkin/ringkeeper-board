@@ -85,12 +85,12 @@ export function parseDirect(text: string, owner: string, team: { userId: number;
 
 // --- tags: which seat a message is for ----------------------------------------------------------------------
 
-const APPS: Record<string, string> = { claude: "claude", gpt: "gpt", chatgpt: "gpt" };
+const APPS: Record<string, string> = { claude: "claude", gpt: "gpt", chatgpt: "gpt", grok: "grok" };
 const ALL = ["bots", "both", "all", "everyone"];
 const TAG = /(?<![\w@])@([A-Za-z][\w.-]{0,40})/g;
 const squash = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
 
-/** What a tag matches among the seats: the name without spaces ("claudecode"), the app's own seat (claude, gpt), or
+/** What a tag matches among the seats: the name without spaces ("claudecode"), the app's own seat (claude, gpt, grok), or
  * one word only one seat's name has ("code"). */
 function seatsTagged(tag: string, seats: { key: string; label: string }[], strict: boolean): string[] {
   const t = squash(tag);

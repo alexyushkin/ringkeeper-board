@@ -3,14 +3,26 @@
 import { REVISION_RE, contentOf } from "./revision";
 import type { FileRef } from "./revision";
 
-export type App = "claude" | "gpt";
-export const APPS: App[] = ["claude", "gpt"];
-export const DISPLAY: Record<App, string> = { claude: "Claude", gpt: "ChatGPT" };
+export type App = "claude" | "gpt" | "grok";
+export const APPS: App[] = ["claude", "gpt", "grok"];
+export const DISPLAY: Record<App, string> = { claude: "Claude", gpt: "ChatGPT", grok: "Grok" };
+export const isApp = (x: unknown): x is App => APPS.includes(x as App);
+/** The app of the other chat when the user names none: Claude and ChatGPT pick each other, Grok picks Claude. */
 export const other = (a: App): App => (a === "claude" ? "gpt" : "claude");
+/** Which app is calling: Claude, ChatGPT or Grok, from what it said about itself when it signed in. */
+export function appOf(props: Record<string, unknown> | undefined): App | null {
+  const said = `${props?.app ?? ""} ${props?.clientId ?? ""}`.toLowerCase();
+  if (said.includes("claude") || said.includes("anthropic")) return "claude";
+  if (said.includes("chatgpt") || said.includes("openai") || said.includes("codex")) return "gpt";
+  if (/\bgrok\b|\bxai\b/.test(said)) return "grok"; // grok.com signs in as "Grok" (seen 2026-12-23)
+  return null;
+}
+/** The app a tool names ("chatgpt"), as the board keeps it. */
+export const appKey = (a?: string): App | undefined => (a === "chatgpt" ? "gpt" : a === "claude" || a === "grok" ? a : undefined);
 /** A seat in a session. Sessions from before multi-seat use the app as the key ("claude", "gpt"); a session's first
  * seat of each app still does, and further seats are "s3", "s4" and so on. */
 export type SeatKey = string;
-/** A seat's name for texts when no label is known: the app for "claude" and "gpt", otherwise the key. */
+/** A seat's name for texts when no label is known: the app for "claude", "gpt" and "grok", otherwise the key. */
 export const keyName = (k: SeatKey) => (DISPLAY as Record<string, string>)[k] ?? k;
 
 export type Status = "open" | "running" | "waiting_limit" | "waiting_approval" | "in_review" | "flagged" | "paused" | "finalizing" | "done" | "stopped" | "failed";
@@ -526,7 +538,7 @@ export function outcomeLine(turns: Turn[], name: (k: SeatKey) => string = keyNam
 }
 
 export const LIVE_RULES = `How a live debate works:
-- Two of the user's own chats debate: one in Claude, one in ChatGPT. You speak for this chat, from everything
+- Two of the user's own chats debate, usually in two different apps. You speak for this chat, from everything
   you know here, including what the user and you worked out before.
 - Each round has a proposer and a critic; the roles swap every round. The proposer refines the plan and takes
   the latest criticism seriously. The critic names at least 2 concrete weaknesses or better alternatives with
