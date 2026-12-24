@@ -491,10 +491,12 @@ ${on ? `<div class="muted" style="font-size:.9rem">${escape(on)}</div>` : ""}${v
       return `<label style="margin-right:.75rem"><input type="checkbox" name="${name}" value="1"${s[k] ? " checked" : ""}${off ? ` disabled title="Runs on its own needs the Docker board"` : ""}> ${label}</label>`;
     }).join("");
     const undo = s.jobUndo != null ? `<form method="post" action="/d/${escape(d.id)}/seat/${escape(s.key)}/undo" style="margin:.25rem 0"><button class="secondary">Undo the last change</button></form>` : "";
+    const free = v.project && s.key !== d.origin && s.joinedAt != null && ["chat", "code", "agent"].includes(s.kind)
+      ? `<form method="post" action="/d/${escape(d.id)}/seat/${escape(s.key)}/free" data-confirm="${escape(`Let another chat take ${s.label}? The chat that holds it now loses the seat.`)}" style="margin:.25rem 0"><button class="secondary">Let another chat take it</button></form>` : "";
     return `<li>${view}<details><summary>Change</summary><form method="post" action="/d/${escape(d.id)}/seat/${escape(s.key)}">
 <label>Job, in your words<textarea name="job" maxlength="2000">${escape(s.job)}</textarea></label><p class="row" style="font-size:.9rem">${boxes}</p>
 ${v.headless ? "" : `<p class="muted" style="font-size:.85rem">Runs on its own needs the Docker board, which runs Claude and ChatGPT in the background. This board only works while your chats are open.</p>`}
-<p><button>Save</button></p></form>${s.kind === "person" ? "" : directForm(v, s)}${undo}${workerForms(d, s)}</details></li>`;
+<p><button>Save</button></p></form>${s.kind === "person" ? "" : directForm(v, s)}${undo}${free}${workerForms(d, s)}</details></li>`;
   }).join("");
   return `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Seats</h2><ul class="list">${rows}</ul>${addSeatForm(v)}
 <p class="muted" style="font-size:.85rem;margin-bottom:0">${v.project ? "This session is in a project, so seats, jobs and switches change only here." : `Tell a chat its job in your words ("your job here is to fact-check every claim"), or ask the lead to bring in another seat.`} A job never approves anything or changes access.</p></div>`;

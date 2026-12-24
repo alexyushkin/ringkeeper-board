@@ -18,7 +18,7 @@ export type BoardApi = {
   [K in "signInLocked" | "wrongPassword" | "rightPassword" | "sessionOk" | "isTeammate" | "myClients" | "listView" | "topic" | "sendTest"
     | "contextsView" | "deleteContextAs" | "grantsViewAs" | "newCheckKey" | "checkKeyMade" | "decideWriteAs" | "revokeAs" | "debateView" | "comment"
     | "control" | "decideSteps" | "person" | "clients" | "teamView" | "addClient" | "renameClient" | "invite" | "setRole" | "remove"
-    | "signInFor" | "signInLink" | "linkInfo" | "useLink" | "updatePerson" | "email" | "fileForPage" | "shareFileFromForm" | "deleteDebateAs" | "setSeatAs" | "setDirectAs" | "sendOnAs" | "undoJobAs" | "acceptAnywayAs" | "makeWorkerKeyAs" | "removeWorkerAs" | "sendBackAs" | "checkAs"
+    | "signInFor" | "signInLink" | "linkInfo" | "useLink" | "updatePerson" | "email" | "fileForPage" | "shareFileFromForm" | "deleteDebateAs" | "setSeatAs" | "setDirectAs" | "sendOnAs" | "undoJobAs" | "acceptAnywayAs" | "makeWorkerKeyAs" | "removeWorkerAs" | "freeSeatAs" | "sendBackAs" | "checkAs"
     | "agentsView" | "makeAgentKey" | "projectsAs" | "addProjectAs" | "projectViewAs" | "setListAs" | "addHandAs" | "removeActionAs" | "setProjectAs" | "addSeatAs"
     | "makeRunnerKeyAs" | "removeRunnerAs" | "revokeAgentKey"]: (...args: any[]) => Maybe<any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 };
@@ -184,7 +184,7 @@ export async function boardPages(request: Request, b: BoardApi, password: string
     });
     return new Response(bytes, { headers });
   }
-  const sm = path.match(/^\/d\/(d[0-9a-f]{8})\/(?:seat\/([a-z0-9]{1,12})(\/undo|\/worker|\/worker\/remove|\/direct)?|(accept-anyway|send-back|check))$/);
+  const sm = path.match(/^\/d\/(d[0-9a-f]{8})\/(?:seat\/([a-z0-9]{1,12})(\/undo|\/worker|\/worker\/remove|\/direct|\/free)?|(accept-anyway|send-back|check))$/);
   if (sm && request.method === "POST") {
     const [, id, key, what, act] = sm;
     const form = await formOf(request);
@@ -199,6 +199,7 @@ export async function boardPages(request: Request, b: BoardApi, password: string
       r = made as PageResult;
     } else if (what === "/direct") r = await b.setDirectAs(uid, id, key, String(form.get("mode") ?? ""), form.getAll("person").map(Number), base);
     else if (what === "/worker/remove") r = await b.removeWorkerAs(uid, id, key, base);
+    else if (what === "/free") r = await b.freeSeatAs(uid, id, key, base);
     else if (what) r = await b.undoJobAs(uid, id, key, base);
     else if (key) r = await b.setSeatAs(uid, id, key, String(form.get("job") ?? ""), { givesWork: on("gives_out_work"), mustPass: on("must_pass"), seesEveryVersion: on("every_version"), runsOnItsOwn: on("runs_on_its_own") }, base);
     else if (act === "accept-anyway") r = await b.acceptAnywayAs(uid, id, String(form.get("note") ?? ""), base, rev);

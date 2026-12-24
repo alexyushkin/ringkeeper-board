@@ -249,6 +249,7 @@ export class Board extends DurableObject<Env> {
   sendOnAs(userId: number, id: string, commentId: number, key: string, base: string) { return this.run(base, () => asResult(() => this.core.pageSendOn(userId, id, commentId, key))); }
   undoJobAs(userId: number, id: string, key: string, base: string) { return this.run(base, () => asResult(() => this.core.pageUndoJob(userId, id, key))); }
   makeWorkerKeyAs(userId: number, id: string, key: string, base: string) { return this.run(base, () => asResultAsync(() => this.core.makeWorkerKey(userId, id, key))); }
+  freeSeatAs(userId: number, id: string, key: string, base: string) { return this.run(base, () => asResult(() => this.core.pageFreeSeat(userId, id, key))); }
   removeWorkerAs(userId: number, id: string, key: string, base: string) { return this.run(base, () => asResult(() => this.core.pageRemoveWorker(userId, id, key))); }
   // --- the worker program on the user's computer (worker.ts) ---
   workerNext(key: string, instance: string, report: WorkerReport, base: string) { return this.run(base, () => this.core.workerNext(key, instance, report)); }

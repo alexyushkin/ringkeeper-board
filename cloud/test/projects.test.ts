@@ -132,6 +132,69 @@ describe("one approval, from asking to done", () => {
     expect((await ask(s))!.approvals![0].result).toContain("to be done once by hand");
     await answer(s, result("- none", "Published."));
     expect(view(s.id).actions![0].usedAt).not.toBeNull();
+    expect(view(s.id).actions![0].outcome).toBe("ok");
+  });
+});
+
+describe("what a fresh look found", () => {
+  it("a command that never reported back frees the runner after two hours, also when its session was stopped or deleted", async () => {
+    for (const end of ["stop", "delete"]) {
+      sql("UPDATE projects SET name = 'An older project'");
+      const s = await approved();
+      const o = await offer(s);
+      await start(s, o);
+      expect(await offer(s)).toMatchObject({ state: "wait", reason: expect.stringContaining("hasn't heard") });
+      core.pageControl(1, s.id, "stop");
+      if (end === "delete") core.pageDeleteDebate(1, s.id);
+      t += 2 * HOUR + 1000;
+      core.check();
+      expect((await offer(s)).reason).toBeUndefined();
+      expect(await core.runnerDone(s.runner, o.id!, "unknown", null, "")).toEqual({ state: "already" });
+      expect(sql("SELECT 1 FROM comments WHERE debate_id NOT IN (SELECT id FROM debates)")).toEqual([]);
+    }
+  });
+
+  it("a late report for a deleted session is taken, so the runner goes on", async () => {
+    const s = await approved();
+    const o = await offer(s);
+    await start(s, o);
+    core.pageControl(1, s.id, "stop");
+    core.pageDeleteDebate(1, s.id);
+    expect(await core.runnerDone(s.runner, o.id!, "unknown", null, "")).toEqual({ state: "recorded" });
+  });
+
+  it("moving something done by hand to Never ends its approval for good", async () => {
+    const s = await setup();
+    core.pageAddHand(1, s.project, "publish the site");
+    core.postTurn("claude", s.id, task(), s.lead);
+    await answer(s, result("- publish the site"));
+    core.postTurn("claude", s.id, ACCEPT, s.lead);
+    core.pageDecideWrite(1, waiting(s.id)[0].id, true, "once", "");
+    const a = actionOf(s.project, "publish the site");
+    core.pageSetList(1, s.project, a.id, "never");
+    core.pageSetList(1, s.project, a.id, "ask");
+    expect((await ask(s))!.state).toBe("wait"); // the lead decides what is next, as after a decline
+    expect(await core.waitForTurn("claude", s.id, 0, s.lead)).toContain("ended before it was used");
+  });
+
+  it("in a project a chat can't sit down in a seat that is taken, until the Owner frees it", async () => {
+    const s = await setup();
+    core.pageAddSeat(1, s.id, "claude", "Reviewer", "Check every price", { mustPass: true });
+    const join = () => core.join("claude", s.id, "", "", "", "Reviewer");
+    const mine = join().match(/h-[0-9a-f]+/)![0];
+    expect(join).toThrow(/is taken/);
+    const seat = view(s.id).seats.find((x) => x.label === "Reviewer")!;
+    expect(seat.handle).toBe(mine);
+    expect(() => core.pageFreeSeat(2, s.id, seat.key)).toThrow(/Only the Owner/);
+    core.pageFreeSeat(1, s.id, seat.key);
+    expect(join()).toContain("Reviewer");
+  });
+
+  it("an agent's made-up commands can't fill the lists", async () => {
+    const s = await setup();
+    for (let i = 0; i < 6; i++) await ask(s, Array.from({ length: 30 }, (_, n) => `npm run x${i}-${n}`));
+    core.pageAddHand(1, s.project, "publish the site");
+    expect(core.projectView(1, s.project).actions.filter((a) => a.place === "agent").length).toBeLessThanOrEqual(80);
   });
 });
 

@@ -212,6 +212,9 @@ const WORKER_FILE_TEXT = 60_000;
 const REFUSED: Record<string, string> = {
   no_commit: "The runner couldn't find that commit in the project folder", other_command: "The command on your computer is different now",
   copy_failed: "The runner couldn't make a clean copy of that commit", no_program: "The program the command starts isn't on your computer",
+  open_program: "Other accounts of your computer can change the program the command starts",
+  planted: "Something was added above the runner's folder that a tool could pick up. Look at the runner's window",
+  links_outside: "That commit has a link that leads out of the project", agent_git: "The project's git folder points somewhere else",
 };
 /** The answer to Ringkeeper Connect's check before a write. */
 export type CheckAnswer = { allowed: boolean; check_id: string; grant_id: number | null; environment: string; message: string };
@@ -774,6 +777,19 @@ export class BoardCore {
     this.changed();
   }
 
+  /** In a project a taken seat stays with its chat until the Owner frees it here. */
+  pageFreeSeat(userId: number, debateId: string, seatKey: string): void {
+    if (userId !== OWNER_ID) throw new TeamError("Only the Owner can change seats.");
+    const d = this.mustDebate(debateId);
+    const seat = this.seats(d.id).get(seatKey);
+    if (!seat || !this.joinable(seat) || seat.key === d.origin || seat.joinedAt == null) throw new BoardError("No chat holds this seat.");
+    this.run(() => {
+      this.setSeat(d.id, seat.key, { joinedAt: null, lastSeen: null, nudgedFor: null, handle: "", openaiSession: "" });
+      this.addNote(d.id, `${this.displayName(OWNER_ID)} freed the seat ${seat.label}; another chat can take it now.`);
+    });
+    this.changed();
+  }
+
   private workerRow(where: string, ...args: Value[]): WorkerRow | null {
     const r = this.sql(`SELECT * FROM worker_keys WHERE kind = 'worker' AND revoked_at IS NULL AND ${where}`, ...args)[0];
     const n = (v: Value) => (v == null ? null : Number(v));
@@ -1010,6 +1026,7 @@ export class BoardCore {
     this.run(() => {
       this.sql("UPDATE project_actions SET list = ?, changed_by = ?, changed_at = ? WHERE id = ?", list, by, this.clock(), a.id);
       this.logChange(projectId, by, `Moved "${a.name}" from "${LIST_WORDS[a.list]}" to "${LIST_WORDS[list as Listed]}"`);
+      if (list !== "ask") this.endUnused("action_id = ?", [a.id], `The action was moved to "${LIST_WORDS[list as Listed]}"`);
       this.settleProject(projectId);
     });
     this.changed();
@@ -1022,7 +1039,7 @@ export class BoardCore {
     if (!name) throw new BoardError("Give it a short name in plain letters, such as: publish the site.");
     const all = this.actions(projectId);
     if (all.some((a) => a.name === name)) throw new BoardError(`"${name}" is already on a list.`);
-    if (all.length >= MAX_ACTIONS * 2) throw new BoardError("This project has too many actions. Take some out first.");
+    if (all.filter((a) => a.place === "hand").length >= MAX_ACTIONS) throw new BoardError("This project has too many actions. Take some out first.");
     this.run(() => this.putAction(projectId, "hand", name, "", this.displayName(OWNER_ID)));
     this.changed();
   }
@@ -1050,6 +1067,7 @@ export class BoardCore {
 
   private dropAction(a: Action, by: string): void {
     this.sql("UPDATE project_actions SET removed_at = ? WHERE id = ?", this.clock(), a.id);
+    this.endUnused("action_id = ?", [a.id], "The action isn't set up any more");
     this.logChange(a.projectId, by, `Took out "${a.name}"`);
   }
 
@@ -1060,7 +1078,7 @@ export class BoardCore {
     const fresh = offers.filter((o) => have.get(o.name)?.command !== o.command);
     const gone = place === "runner" ? [...have.values()].filter((a) => !offers.some((o) => o.name === a.name)) : [];
     if (!fresh.length && !gone.length) return;
-    if (place === "agent" && all.length + fresh.length > MAX_ACTIONS * 3) return;
+    if (place === "agent" && have.size + fresh.filter((o) => !have.has(o.name)).length > MAX_ACTIONS * 2) return;
     const by = place === "runner" ? "the runner on your computer" : "the worker on the agent's account";
     this.run(() => {
       for (const o of fresh) {
@@ -1172,6 +1190,16 @@ export class BoardCore {
     this.afterDecision(debateId, false);
   }
 
+  /** Gives up on commands that never reported back, also in sessions that were stopped or deleted since: while one is
+   * open, the project's runner starts nothing else. */
+  private giveUpLost(where = "1", ...args: Value[]): void {
+    const lost = this.actionGrants(`used_at IS NOT NULL AND finished_at IS NULL AND command != '' AND used_at < ? AND ${where}`, this.clock() - RUN_LOST, ...args);
+    for (const g of lost) this.run(() => {
+      this.finish(g, "unknown", null);
+      this.settle(g.debateId);
+    });
+  }
+
   private settleProject(projectId: number): void {
     for (const r of this.sql("SELECT id FROM debates WHERE project_id = ? AND status = 'waiting_approval'", projectId)) this.settle(String(r.id));
   }
@@ -1182,15 +1210,15 @@ export class BoardCore {
     this.addNote(g.debateId, `"${g.action}" ${outcomeWords({ ...g, outcome })}${outcome === "failed" && code != null ? ` (exit code ${code})` : ""}.`);
     if (outcome !== "ok") this.endUnused("debate_id = ? AND source = ?", [g.debateId, g.source], `"${g.action}" before it didn't finish well`);
     if (outcome === "unknown") {
-      const d = this.mustDebate(g.debateId);
-      this.enqueue(d.id, `action-unknown:${g.id}`, `Please check: ${d.title}`, statusText("an approved command may not have finished", "The board won't run it again by itself."), this.link(d.id), true);
+      const d = this.debate(g.debateId);
+      if (d) this.enqueue(d.id, `action-unknown:${g.id}`, `Please check: ${d.title}`, statusText("an approved command may not have finished", "The board won't run it again by itself."), this.link(d.id), true);
     }
   }
 
   /** The seat that asked for something done by hand posted its next result: those approvals are used up. */
   private handsUsed(debateId: string): void {
     const now = this.clock();
-    this.sql("UPDATE grants SET used_at = ?, finished_at = ? WHERE debate_id = ? AND project_id IS NOT NULL AND command = '' AND state = 'granted' AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?", now, now, debateId, now);
+    this.sql("UPDATE grants SET used_at = ?, finished_at = ?, outcome = 'ok' WHERE debate_id = ? AND project_id IS NOT NULL AND command = '' AND state = 'granted' AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?", now, now, debateId, now);
   }
 
   /** What the user decided about the last result's actions, from the board's own record. */
@@ -1278,6 +1306,9 @@ export class BoardCore {
     const offers = offered(actions, "runner");
     if (!offers) return { state: "wait", project: p.name, reason: "The board can't read this runner's commands. Set it up again with `board runner add`." };
     this.syncActions(p, "runner", offers);
+    this.giveUpLost("project_id = ?", p.id);
+    const open = this.actionGrants("project_id = ? AND used_at IS NOT NULL AND finished_at IS NULL AND command != ''", p.id)[0];
+    if (open) return { state: "wait", project: p.name, reason: `The board hasn't heard how "${open.action}" went. Until it does, or two hours pass, nothing else starts.` };
     for (const g of this.actionGrants("project_id = ? AND state = 'granted' AND command != '' AND used_at IS NULL AND revoked_at IS NULL", p.id)) {
       if (whyNot(g, this.nowFor(g))) continue;
       return { state: "run", project: p.name, id: g.id, action: g.action, command: g.command, commit: g.commit, revision: g.revision, session: g.debateId,
@@ -1786,7 +1817,8 @@ export class BoardCore {
 
   /** A note the board adds itself (an extension, a decision): no author, so no turn has to answer it. */
   private addNote(id: string, text: string): void {
-    this.sql("INSERT INTO comments (debate_id, text, created_at) VALUES (?, ?, ?)", id, text.slice(0, 4000), this.clock());
+    // A command can report back after its session was deleted: then there is nothing to write on.
+    this.sql("INSERT INTO comments (debate_id, text, created_at) SELECT id, ?, ? FROM debates WHERE id = ?", text.slice(0, 4000), this.clock(), id);
   }
 
   private markShown(debateId: string, side: SeatKey, ids: number[]): void {
@@ -2667,6 +2699,10 @@ export class BoardCore {
       }
       throw new BoardError(`No seat in debate ${d.id} is waiting for a ${DISPLAY[caller]} chat. Its seats: ${all.map((s) => `"${s.label}" (${keyName(s.app)})`).join(", ")}.`);
     }
+    if (d.projectId != null && target.joinedAt != null && !(session && target.openaiSession === session)) {
+      // Otherwise the lead could sit down in a checker's seat and pass the result itself.
+      throw new BoardError(`The seat "${target.label}" is taken. This session belongs to a project, so only the user can give the seat to another chat, on the board page: ${this.link(d.id)} (open Change under that seat and press "Let another chat take it"). Give the user that link.`);
+    }
     const handle = this.takeSeat(d, target.key, project, chat, session);
     const seat = this.seats(d.id).get(target.key)!;
     this.changed();
@@ -3276,6 +3312,7 @@ export class BoardCore {
   /** Finishes signed-off debates, and reminds the user once per turn when the chat whose turn it is stopped checking. */
   check(): void {
     const now = this.clock();
+    this.giveUpLost();
     for (const r of this.sql("SELECT id FROM debates WHERE status = 'waiting_approval' AND project_id IS NOT NULL")) this.run(() => this.settle(String(r.id)));
     for (const r of this.sql("SELECT * FROM debates WHERE status IN ('open', 'running', 'finalizing', 'in_review')")) {
       const d = this.toDebate(r);

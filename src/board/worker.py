@@ -372,11 +372,37 @@ def kill_tree(proc: subprocess.Popen) -> None:
     proc.wait()
 
 
-def end_with_me() -> None:
-    """Windows: whatever this program started ends when it does, even if it is killed, so a restarted worker never
-    meets an old run still working in the folder. (Mac and Linux: see Worker.end_leftover.)"""
+PAUSED = 0x4 if os.name == "nt" else 0  # CREATE_SUSPENDED
+
+
+def tie(proc: subprocess.Popen):
+    """Keeps a just started program together with all it starts. Returns what ends them all, also once the program itself
+    is done but something it started is still going. On Windows start it with PAUSED: it goes on once it is tied, so
+    nothing it starts can slip out before."""
     if os.name != "nt":
-        return
+        def end() -> None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        return end
+    import ctypes
+
+    k, job = _job()
+    tied = bool(job) and k.AssignProcessToJobObject(job, int(proc._handle))
+    if not tied or ctypes.WinDLL("ntdll").NtResumeProcess(ctypes.c_void_p(int(proc._handle))):
+        proc.kill()  # it never ran
+        proc.wait()
+        raise WorkerError("Windows didn't let the runner tie the command to itself, so it wasn't started.")
+
+    def end() -> None:
+        k.TerminateJobObject(job, 1)
+        k.CloseHandle(job)
+    return end
+
+
+def _job():
+    """Windows: a group of processes that all end when this program lets go of it."""
     import ctypes
     from ctypes import wintypes
 
@@ -392,11 +418,21 @@ def end_with_me() -> None:
     k.CreateJobObjectW.restype = k.GetCurrentProcess.restype = wintypes.HANDLE
     k.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
     k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    k.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
     job = k.CreateJobObjectW(None, None)
     info = Extended()
     info.Basic.LimitFlags = 0x2000  # end every process in the job when its last handle closes, which is ours
-    if not (job and k.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
-            and k.AssignProcessToJobObject(job, k.GetCurrentProcess())):
+    return k, job if job and k.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)) else None
+
+
+def end_with_me() -> None:
+    """Windows: whatever this program started ends when it does, even if it is killed, so a restarted worker never
+    meets an old run still working in the folder. (Mac and Linux: see Worker.end_leftover.)"""
+    if os.name != "nt":
+        return
+    k, job = _job()
+    if not (job and k.AssignProcessToJobObject(job, k.GetCurrentProcess())):
         raise WorkerError("Windows didn't let the worker tie Claude Code to itself, so it won't start.")
 
 

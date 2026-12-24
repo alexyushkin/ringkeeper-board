@@ -8,7 +8,8 @@ What keeps it safe:
 - The commands are typed here, on this computer. The board says which of them is approved, never what to run: a command
   that isn't word for word the one saved here is refused.
 - It never runs in the agent's folder. It makes a clean copy of exactly the approved commit first, so nothing the agent
-  left there (a git script, a changed setting, an uncommitted file) comes along.
+  left there (a git script, a changed setting, an uncommitted file) comes along. Tools that look for their parts in the
+  folders above, and programs in folders other accounts can change, are checked for before the command starts.
 - The board uses the approval up before the command starts, and gives the go-ahead once. If anything goes wrong around
   that moment, the command is reported as "didn't run" or "not sure it finished". It is never run again by itself.
 - The command's output stays on this computer. The board only hears how it ended."""
@@ -52,6 +53,7 @@ class Project:
     commands: dict[str, str] = field(default_factory=dict)  # name -> the exact command
     remote: str = ""  # what "origin" means in the clean copy, as the user confirmed it: never the agent folder's own setting
     practice: bool = False
+    source: str = ""  # the folder's git folder, found when the project was added; never looked up again from the agent's files
 
 
 def load() -> list[Project]:
@@ -140,11 +142,94 @@ class Refused(Exception):
     """It can't be run, found out before anything started. The board knows the codes."""
 
 
+def mine() -> Path:
+    """This account's own folder, which other accounts can't write in."""
+    return Path.home().resolve()
+
+
+def others_can_change(program: Path) -> bool:
+    """Whether another account, so also the agent's, could put its own program there. On Windows that is any folder outside
+    this account's own, Windows and Program Files: folders made in C:\\ are open to every account."""
+    if os.name == "nt":
+        safe = [os.environ.get(x) for x in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "SystemRoot")]
+        if os.environ.get("ProgramData"):
+            safe.append(os.path.join(os.environ["ProgramData"], "chocolatey"))  # it closes its own folder
+        homes = [mine(), *(Path(x).resolve() for x in safe if x)]
+        return not all(any(p.is_relative_to(h) for h in homes) for p in (program.absolute(), program.resolve()))
+    real = program.resolve()
+    return any(p.stat().st_mode & stat.S_IWOTH for p in (real, real.parent, program.absolute().parent))
+
+
+def planted(copy: Path) -> str:
+    """Something in a folder above the copy that a tool could pick up from there (node looks for node_modules in every
+    folder up to the top, others for .cargo and the like), in a folder where another account can add it. "" when nothing."""
+    for up in copy.resolve().parents:
+        if up == mine() or up.is_relative_to(mine()):
+            continue
+        try:
+            for x in os.scandir(up):
+                if x.name.lower() != "node_modules" and not x.name.startswith("."):
+                    continue
+                if os.name == "nt" or x.stat(follow_symlinks=False).st_uid not in (0, os.getuid()):
+                    return x.path
+        except OSError:
+            continue
+    return ""
+
+
 def find_program(name: str) -> str | None:
     """A program on this computer. Never one found through the current folder: that could be the project's own file."""
     os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
     found = shutil.which(name)
-    return found if found and Path(found).is_absolute() else None
+    if not found or not Path(found).is_absolute():
+        return None
+    if others_can_change(Path(found)):
+        say(f"Other accounts of this computer can change {found}. Move that program, or type its full path in the command if "
+            "you are sure of it.")
+        raise Refused("open_program")
+    return found
+
+
+# The agent owns the folder, so its git folder may point anywhere. Following that would read other folders, or another
+# computer's, with the user's sign-ins.
+
+
+def _points_to(file: Path, start: str, base: Path) -> Path:
+    text = file.read_text("utf-8")[:4000].strip()
+    if not text.startswith(start):
+        raise Refused("agent_git")
+    where = text[len(start):].strip()
+    if not where or where.startswith(("\\\\", "//", "\\??", "/\\", "\\/")) or "\n" in where:
+        raise Refused("agent_git")
+    return Path(os.path.normpath(base / where))
+
+
+def check_source(source: Path) -> Path:
+    """A git folder that stands by itself: no links, no borrowed objects, no settings from elsewhere."""
+    try:
+        parts = [source, *source.parents, *(source / x for x in ("objects", "refs", "HEAD", "config", "packed-refs"))]
+        if not source.is_dir() or any(x.is_symlink() or x.is_junction() for x in parts) or (source / "commondir").exists() or \
+                any((source / "objects" / "info" / x).exists() for x in ("alternates", "http-alternates")):
+            raise Refused("agent_git")
+        for x in ("config", "config.worktree"):
+            if (source / x).exists() and re.search(r"\[\s*include", (source / x).read_text("utf-8", "replace"), re.I):
+                raise Refused("agent_git")
+    except OSError:
+        raise Refused("agent_git") from None
+    return source
+
+
+def git_folder(folder: Path) -> Path:
+    """The git folder of the project's folder, also when that is a second working folder (a git worktree)."""
+    at = folder / ".git"
+    try:
+        if at.is_file() and not at.is_symlink():
+            at = _points_to(at, "gitdir:", folder)
+            if (at / "commondir").is_file():
+                at = _points_to(at / "commondir", "", at)
+    except (OSError, UnicodeDecodeError):
+        raise Refused("agent_git") from None
+    return check_source(at)
 
 
 def git(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
@@ -171,20 +256,42 @@ def remove(folder: Path) -> None:
         shutil.rmtree(folder, onexc=writable)
 
 
+def tidy(folder: Path) -> None:
+    """Removes it if it can. Something may still hold a file in it; the next start tries again."""
+    try:
+        remove(folder)
+    except OSError:
+        pass
+
+
+def links_outside(copy: Path) -> bool:
+    """Whether a link in the commit leads out of the copy, for example back into the agent's folder, where it could still
+    change."""
+    for line in git(["ls-tree", "-r", "-z", "HEAD"], copy).stdout.split("\0"):
+        if line.startswith("120000 "):
+            at = copy / line.split("\t", 1)[1]
+            if at.is_symlink() and not Path(os.path.realpath(at)).is_relative_to(copy.resolve()):
+                return True
+    return False
+
+
 def clean_copy(p: Project, commit: str, to: Path) -> None:
     """Exactly that commit, in a new folder, checked by its own hash."""
     if not COMMIT.fullmatch(commit):
         raise Refused("no_commit")
+    source = check_source(Path(p.source)) if p.source else git_folder(Path(p.folder))
     try:
         remove(to)
         to.mkdir(parents=True)
         if git(["init", "-q", "--template=", "."], to).returncode:
             raise Refused("copy_failed")
-        if git(["fetch", "-q", "--no-tags", str(Path(p.folder)), commit], to).returncode:
+        if git(["fetch", "-q", "--no-tags", str(source), commit], to).returncode:
             raise Refused("no_commit")
         if git(["checkout", "-q", "--detach", commit], to).returncode or \
                 git(["rev-parse", "HEAD"], to).stdout.strip() != commit:
             raise Refused("copy_failed")
+        if links_outside(to):
+            raise Refused("links_outside")
         if p.remote and git(["remote", "add", "origin", p.remote], to).returncode:
             raise Refused("copy_failed")
     except (OSError, subprocess.TimeoutExpired):
@@ -258,10 +365,10 @@ class Runner:
         if got.get("state") != "run":
             self.note(got.get("reason") or f'Connected to "{got.get("project")}". Nothing is approved right now.')
             return False
-        self.do(got)
-        return True
+        return self.do(got)
 
-    def do(self, got: dict) -> None:
+    def do(self, got: dict) -> bool:
+        """Runs one approved command. False when the board said no: then the next round waits, like any other."""
         job = {k: got.get(k) for k in ("id", "action", "command", "commit", "revision")}
         self.last = ""
         say(f'Approved by {got.get("approved_by")} on {got.get("approved_at")}: "{job["action"]}" for version {job["revision"]}.')
@@ -272,26 +379,34 @@ class Runner:
                 raise Refused("other_command")
             clean_copy(self.p, str(job["commit"]), copy)
             argv = program_for(job["command"], copy)
+            if found := planted(copy):
+                say(f"{found} is above the runner's folder, where other accounts can add things and tools look for their parts. "
+                    "Look at it, and delete it if it isn't yours.")
+                raise Refused("planted")
         except Refused as e:
             say(f"It can't be run: {REFUSED[str(e)]}. Nothing was started.")
-            remove(copy)
-            return self.ended("refused", reason=str(e))
+            tidy(copy)
+            self.ended("refused", reason=str(e))
+            return True
         self.save(phase="starting", **job)
         try:
             answer = self.board.start(job)
         except Offline:
             # The board may have taken the start. Nothing ran here, and it is safer to ask the user again than to run it now.
             say("The connection was lost at the moment of starting, so it wasn't run.")
-            remove(copy)
-            return self.ended("not_run")
+            tidy(copy)
+            self.ended("not_run")
+            return True
         if answer.get("state") != "go":
-            say(f"The board didn't let it start: {answer.get('reason')}.")
-            remove(copy)
-            return self.save()
+            self.note(f"The board didn't let it start: {answer.get('reason')}.")
+            tidy(copy)
+            self.save()
+            return False
         self.save(phase="running", **job)
         outcome, code = self.launch(argv, copy, int(job["id"]))
         self.ended(outcome, code)
-        remove(copy)
+        tidy(copy)
+        return True
 
     def launch(self, argv: list[str], copy: Path, id_: int) -> tuple[str, int | None]:
         logs = runner_home() / "logs"
@@ -300,9 +415,16 @@ class Runner:
         say(f"Running: {shlex.join([Path(argv[0]).stem, *argv[1:]])}")
         env = {k: v for k, v in os.environ.items() if not k.startswith("BOARD_")}
         with open(log, "wb") as out:
+            if planted(copy):  # looked at again at the last moment
+                say("Something was added above the runner's folder just now, so it wasn't started.")
+                return "not_run", None
             try:
                 proc = subprocess.Popen(argv, cwd=copy, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                                        start_new_session=os.name != "nt")
+                                        start_new_session=os.name != "nt", creationflags=worker.PAUSED)
+                end_all = worker.tie(proc)
+            except WorkerError as e:
+                say(str(e))
+                return "not_run", None
             except OSError as e:
                 say(f"It didn't start: {type(e).__name__}.")
                 return "not_run", None
@@ -314,13 +436,18 @@ class Runner:
             finally:
                 if proc.poll() is None:
                     worker.kill_tree(proc)
+                end_all()  # also what it left running in the background
         say(("It finished without an error." if code == 0 else f"It failed (exit code {code}).") + f" What it printed: {log}")
         return ("ok" if code == 0 else "failed"), code
 
 
 REFUSED = {"other_command": "the board's command isn't the one saved on this computer",
            "no_commit": "that commit isn't in the project folder", "copy_failed": "a clean copy of that commit couldn't be made",
-           "no_program": "the program it starts isn't on this computer"}
+           "no_program": "the program it starts isn't on this computer",
+           "open_program": "other accounts can change the program it starts",
+           "planted": "something was added above the runner's folder that a tool could pick up",
+           "links_outside": "the commit has a link that leads out of the project",
+           "agent_git": "the project's git folder points somewhere else"}
 
 
 # --- the commands -------------------------------------------------------------------------------------------------
@@ -348,16 +475,22 @@ def add(args) -> int:
                 lines.append(line)
             if not lines and old:
                 lines = [f"{n} = {c}" for n, c in old.commands.items()]
+        try:
+            source = git_folder(folder)
+        except Refused:
+            raise WorkerError("That folder's git folder is missing or points somewhere else. Pick the project's own folder, "
+                              "made with git clone or git worktree.") from None
         commands = dict(check_named(x) for x in lines)
         if not commands or len(commands) != len(lines) or len(commands) > MAX_ACTIONS:
             raise WorkerError(f"Give it between 1 and {MAX_ACTIONS} commands, each with its own name.")
         runner_home().mkdir(parents=True, exist_ok=True)
         remote = args.remote
         if remote is None:
-            shown = (old.remote if old else "") or git(["remote", "get-url", "origin"], folder).stdout.strip()
+            shown = (old.remote if old else "") or git(
+                ["config", "--file", str(source / "config"), "--no-includes", "--get", "remote.origin.url"], runner_home()).stdout.strip()
             said = _ask(f"The git address \"origin\" stands for{f' (Enter for {hide(shown)})' if shown else ' (Enter for none)'}: ")
             remote = said or shown
-        p = Project(address, key, str(folder), commands, check_remote(remote), args.practice)
+        p = Project(address, key, str(folder), commands, check_remote(remote), args.practice, str(source))
         try:
             got = Board(p).next(p.commands)
         except Offline as e:
@@ -380,7 +513,7 @@ def run(args) -> int:
                               "runner\", and run `board runner add` here.")
         for p in projects:
             separate(p.practice)
-        remove(runner_home() / "copies")
+        tidy(runner_home() / "copies")
         worker.end_with_me()
         runners = [Runner(p) for p in projects]
         say(f"The runner is on for {len(runners)} project{'s' if len(runners) > 1 else ''}. Stop it with Ctrl+C.")
