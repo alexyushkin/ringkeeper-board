@@ -411,7 +411,7 @@ def test_adding_a_project_saves_what_was_typed_and_shows_no_key(lab, monkeypatch
     monkeypatch.setattr(ar.getpass, "getpass", lambda _: KEY)
     monkeypatch.setattr(ar, "Board", lambda p: lab.board)
     args = SimpleNamespace(board="https://board.example.test", folder=str(lab.agent), command=[f"Push  Main = {PUSH}"],
-                           remote="https://example.test/harbor.git", practice=False)
+                           remote="https://example.test/harbor.git", practice=False, project=None)
     assert ar.add(args) == 0
     saved = json.loads((ar.runner_home() / "runner.json").read_text("utf-8"))["projects"]
     assert saved[0]["commands"] == {"push main": PUSH} and saved[0]["remote"] == "https://example.test/harbor.git"
@@ -420,3 +420,66 @@ def test_adding_a_project_saves_what_was_typed_and_shows_no_key(lab, monkeypatch
     with pytest.raises(worker.WorkerError, match="isn't a runner key"):
         ar.add(args)
     assert worker.hide(f"x {KEY} y") == worker.hide("x rbw_" + "0" * 64 + " y")
+
+
+# --- several folders in one project -------------------------------------------------------------------------------
+
+
+def second_folder(lab):
+    """Another repo of the same project, with an action and a commit of its own."""
+    other = Lab(lab.tmp / "demo")
+    (other.agent / "menu.md").write_text("The demo page", "utf-8")
+    other.commit = other.save("Demo page")
+    return other
+
+
+def test_each_command_runs_in_its_own_folders_commit(lab):
+    (lab.tmp / "demo").mkdir()
+    demo = second_folder(lab)
+    folders = [ar.Project("https://board.example.test", KEY, str(lab.agent), {"push main": PUSH}, lab.remote.as_posix()),
+               ar.Project("https://board.example.test", KEY, str(demo.agent), {"push demo": PUSH}, demo.remote.as_posix())]
+    assert [len(x) for x in ar.by_project([*folders, ar.Project("https://board.example.test", KEY[:-1] + "1", "x")])] == [2, 1]
+    r = ar.Runner(folders, lab.board)
+    lab.approve("push demo", command=PUSH, commit=demo.commit)
+    lab.run(r)
+    assert lab.board.offers == {"push main": PUSH, "push demo": PUSH}
+    assert demo.pushed() == demo.commit and lab.pushed() == ""
+
+
+def test_a_commit_of_another_folder_is_refused(lab):
+    (lab.tmp / "demo").mkdir()
+    demo = second_folder(lab)
+    folders = [ar.Project("https://board.example.test", KEY, str(lab.agent), {"push main": PUSH}, lab.remote.as_posix()),
+               ar.Project("https://board.example.test", KEY, str(demo.agent), {"push demo": PUSH}, demo.remote.as_posix())]
+    lab.approve("push main", commit=demo.commit)
+    lab.run(ar.Runner(folders, lab.board))
+    assert lab.board.reports == [("refused", None, "no_commit")] and lab.pushed() == demo.pushed() == ""
+
+
+def test_adding_one_more_folder_uses_the_projects_key_and_names_must_differ(lab, monkeypatch, capsys):
+    (lab.tmp / "demo").mkdir()
+    demo = second_folder(lab)
+    asked = []
+    monkeypatch.setattr(ar.getpass, "getpass", lambda q: asked.append(q) or KEY)
+    monkeypatch.setattr(ar, "Board", lambda p: lab.board)
+
+    def add(folder, line, project=None):
+        return ar.add(SimpleNamespace(board="https://board.example.test", folder=str(folder), command=[line], remote="", practice=False, project=project))
+
+    monkeypatch.setattr(ar, "_ask", lambda q: "")
+    add(lab.agent, f"push main = {PUSH}")
+    with pytest.raises(worker.WorkerError, match="already the name of a command"):
+        add(demo.agent, f"push main = {PUSH}", "Harbor site")
+    add(demo.agent, f"push demo = {PUSH}", "Harbor site")
+    assert len(asked) == 1  # the project's key is known; it is shown only once on the board
+    saved = ar.load()
+    assert [list(p.commands) for p in saved] == [["push main"], ["push demo"]] and len({p.key for p in saved}) == 1
+    assert lab.board.offers == {"push main": PUSH, "push demo": PUSH}
+    assert "now with 2 folders" in capsys.readouterr().out
+    # A new key for one folder is the project's new key.
+    new = "rbr_" + "2" * 64
+    monkeypatch.setattr(ar.getpass, "getpass", lambda q: new)
+    add(lab.agent, f"push main = {PUSH}")
+    assert {p.key for p in ar.load()} == {new} and len(ar.load()) == 2
+    with pytest.raises(worker.WorkerError, match="has no project"):
+        add(demo.tmp, f"push demo = {PUSH}", "Another")

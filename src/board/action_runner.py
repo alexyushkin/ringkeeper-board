@@ -1,12 +1,13 @@
 """The runner: a small program in the user's own account that runs the commands they approved on the board, and nothing else.
 
-`board runner add` connects it to a project; `board runner run` keeps it going. The agent works in another account of the
+`board runner add` connects it to a project, once for each folder (repo) of it; `board runner run` keeps it going. The agent works in another account of the
 computer, without the user's sign-ins, so it can't publish or push whatever it tries. It asks for an action by name, the
 user approves that one on the board page, and this program runs it.
 
 What keeps it safe:
 - The commands are typed here, on this computer. The board says which of them is approved, never what to run: a command
-  that isn't word for word the one saved here is refused.
+  that isn't word for word the one saved here is refused. Each command belongs to one folder of the project, and only a
+  commit from that folder is ever used for it. Which folder that is stays on this computer.
 - It never runs in the agent's folder. It makes a clean copy of exactly the approved commit first, so nothing the agent
   left there (a git script, a changed setting, an uncommitted file) comes along. Tools that look for their parts in the
   folders above, and programs in folders other accounts can change, are checked for before the command starts.
@@ -47,6 +48,8 @@ SAME_ACCOUNT = ("The agent's worker is set up in this same account, so the agent
 
 @dataclass
 class Project:
+    """One folder of a project, with the commands for it. A project with several folders has one of these for each, with
+    the same key."""
     board: str
     key: str
     folder: str  # where the agent works; it is only ever read, to copy a commit from
@@ -54,6 +57,7 @@ class Project:
     remote: str = ""  # what "origin" means in the clean copy, as the user confirmed it: never the agent folder's own setting
     practice: bool = False
     source: str = ""  # the folder's git folder, found when the project was added; never looked up again from the agent's files
+    name: str = ""  # what the board calls the project
 
 
 def load() -> list[Project]:
@@ -89,6 +93,18 @@ def check_remote(text: str) -> str:
     if re.match(r"\w+://[^/@]*:[^/@]*@", text):
         raise WorkerError("That address holds a password or token. Leave it out: git uses the sign-in you already have.")
     return text
+
+
+def by_project(folders: list[Project]) -> list[list[Project]]:
+    """The saved folders, those of one project together."""
+    out: dict[tuple[str, str], list[Project]] = {}
+    for p in folders:
+        out.setdefault((p.board, p.key), []).append(p)
+    return list(out.values())
+
+
+def all_commands(folders: list[Project]) -> dict[str, str]:
+    return {n: c for p in folders for n, c in p.commands.items()}
 
 
 def separate(practice: bool) -> None:
@@ -320,12 +336,17 @@ def program_for(command: str, copy: Path) -> list[str]:
 
 
 class Runner:
-    """One project. What it is doing is saved before each step, so a restart never runs anything twice."""
+    """One project, with one folder or more. What it is doing is saved before each step, so a restart never runs anything
+    twice."""
 
-    def __init__(self, p: Project, board: Board | None = None):
+    def __init__(self, folders: Project | list[Project], board: Board | None = None):
         import hashlib
 
-        self.p, self.board = p, board or Board(p)
+        self.folders = folders if isinstance(folders, list) else [folders]
+        p = self.folders[0]
+        self.commands = all_commands(self.folders)
+        self.name = p.name or Path(p.folder).name
+        self.board = board or Board(p)
         self.mark = hashlib.sha256(p.key.encode()).hexdigest()[:12]
         self.path = runner_home() / f"state-{self.mark}.json"
         self.last = ""
@@ -360,8 +381,8 @@ class Runner:
             self.board.done(j["id"], j["outcome"], j["code"], j["reason"])
             self.save()
             return True
-        separate(self.p.practice)
-        got = self.board.next(self.p.commands)
+        separate(all(p.practice for p in self.folders))
+        got = self.board.next(self.commands)
         if got.get("state") != "run":
             self.note(got.get("reason") or f'Connected to "{got.get("project")}". Nothing is approved right now.')
             return False
@@ -375,9 +396,10 @@ class Runner:
         copy = runner_home() / "copies" / f"{self.mark}-{int(job['id'])}"
         self.job = {"id": job["id"], "action": job["action"]}
         try:
-            if self.p.commands.get(str(job["action"])) != job["command"]:
+            folder = next((p for p in self.folders if str(job["action"]) in p.commands), None)
+            if not folder or folder.commands[str(job["action"])] != job["command"]:
                 raise Refused("other_command")
-            clean_copy(self.p, str(job["commit"]), copy)
+            clean_copy(folder, str(job["commit"]), copy)
             argv = program_for(job["command"], copy)
             if found := planted(copy):
                 say(f"{found} is above the runner's folder, where other accounts can add things and tools look for their parts. "
@@ -442,7 +464,7 @@ class Runner:
 
 
 REFUSED = {"other_command": "the board's command isn't the one saved on this computer",
-           "no_commit": "that commit isn't in the project folder", "copy_failed": "a clean copy of that commit couldn't be made",
+           "no_commit": "that commit isn't in the folder this command is for", "copy_failed": "a clean copy of that commit couldn't be made",
            "no_program": "the program it starts isn't on this computer",
            "open_program": "other accounts can change the program it starts",
            "planted": "something was added above the runner's folder that a tool could pick up",
@@ -453,6 +475,22 @@ REFUSED = {"other_command": "the board's command isn't the one saved on this com
 # --- the commands -------------------------------------------------------------------------------------------------
 
 
+def _one_more(known: list[Project], wanted: str | None) -> Project | None:
+    """The project this folder is one more folder of; None for a project of its own."""
+    names = [p.name or Path(p.folder).name for p in known]
+    if wanted is None:
+        print("Is it one more folder of a project the runner already works for?")
+        for i, n in enumerate(names, 1):
+            print(f"  {i}. {n}")
+        wanted = _ask("Its number, or Enter for another project: ")
+    if not wanted:
+        return None
+    for i, (n, p) in enumerate(zip(names, known), 1):
+        if wanted in (str(i), n):
+            return p
+    raise WorkerError(f'The runner has no project "{wanted}".')
+
+
 def add(args) -> int:
     with OnlyOne(runner_home(), "The runner"):
         separate(args.practice)
@@ -461,9 +499,16 @@ def add(args) -> int:
             raise WorkerError("That folder holds the runner's own files. Pick the project's own folder.")
         others = [p for p in load() if Path(p.folder) != folder]
         old = next((p for p in load() if Path(p.folder) == folder), None)
-        address = check_address(args.board or (_ask(f"Board address{f' (Enter keeps {old.board})' if old else ''}: ") or (old.board if old else "")))
-        key = getpass.getpass(f"Runner key{' (Enter keeps the one it has)' if old else ''} (it stays hidden while you paste it): ").strip()
-        key = key or (old.key if old else "")
+        known = [x[0] for x in by_project(others)]
+        like = old  # whose board and key Enter keeps: this folder's own, or those of the project it is one more folder of
+        if not old and known:
+            like = _one_more(known, args.project)
+        address = check_address(args.board or (_ask(f"Board address{f' (Enter keeps {like.board})' if like else ''}: ") if not like or old else "") or
+                                (like.board if like else ""))
+        key = ""
+        if not like or old:
+            key = getpass.getpass(f"Runner key{' (Enter keeps the one it has)' if old else ''} (it stays hidden while you paste it): ").strip()
+        key = key or (like.key if like else "")
         if not re.fullmatch(r"rbr_[0-9a-f]{64}", key):
             raise WorkerError("That isn't a runner key. Copy the whole key from the project page; it starts with rbr_.")
         lines = args.command
@@ -475,6 +520,11 @@ def add(args) -> int:
                 lines.append(line)
             if not lines and old:
                 lines = [f"{n} = {c}" for n, c in old.commands.items()]
+        if old and old.key != key:  # a new key for the project is for all its folders
+            for p in others:
+                if (p.board, p.key) == (old.board, old.key):
+                    p.board, p.key = address, key
+        rest = [p for p in others if (p.board, p.key) == (address, key)]
         try:
             source = git_folder(folder)
         except Refused:
@@ -483,6 +533,12 @@ def add(args) -> int:
         commands = dict(check_named(x) for x in lines)
         if not commands or len(commands) != len(lines) or len(commands) > MAX_ACTIONS:
             raise WorkerError(f"Give it between 1 and {MAX_ACTIONS} commands, each with its own name.")
+        for p in rest:
+            if twice := set(p.commands) & set(commands):
+                raise WorkerError(f"\"{sorted(twice)[0]}\" is already the name of a command for {p.folder}. The board asks for a command by "
+                                  "its name, so give each its own, such as \"publish export\" and \"publish demo\".")
+        if len(commands) + len(all_commands(rest)) > MAX_ACTIONS:
+            raise WorkerError(f"A project can have up to {MAX_ACTIONS} commands, over all its folders.")
         runner_home().mkdir(parents=True, exist_ok=True)
         remote = args.remote
         if remote is None:
@@ -492,11 +548,12 @@ def add(args) -> int:
             remote = said or shown
         p = Project(address, key, str(folder), commands, check_remote(remote), args.practice, str(source))
         try:
-            got = Board(p).next(p.commands)
+            got = Board(p).next(all_commands([*rest, p]))
         except Offline as e:
             raise WorkerError(f"Can't reach the board at {address} ({e}). Check the address and the connection.") from None
+        p.name = str(got.get("project") or "")
         _save(runner_home() / "runner.json", {"projects": [asdict(x) for x in [*others, p]]})
-    print(f"Connected to \"{got.get('project')}\". Its commands wait for your approval each time:")
+    print(f"Connected to \"{got.get('project')}\"{f', now with {len(rest) + 1} folders' if rest else ''}. The commands for {folder} wait for your approval each time:")
     for name, command in commands.items():
         print(f"  {name}: {command}")
     if args.practice:
@@ -515,7 +572,7 @@ def run(args) -> int:
             separate(p.practice)
         tidy(runner_home() / "copies")
         worker.end_with_me()
-        runners = [Runner(p) for p in projects]
+        runners = [Runner(p) for p in by_project(projects)]
         say(f"The runner is on for {len(runners)} project{'s' if len(runners) > 1 else ''}. Stop it with Ctrl+C.")
         try:
             while runners:
@@ -526,7 +583,7 @@ def run(args) -> int:
                     except Offline as e:
                         r.note(f"Can't reach the board ({e}). Trying again.")
                     except WrongKey as e:
-                        say(f"{Path(r.p.folder).name}: {e}")
+                        say(f"{r.name}: {e}")
                         runners.remove(r)
                 if not again:
                     time.sleep(POLL)
@@ -541,6 +598,7 @@ def add_commands(sub) -> None:
     a = r.add_parser("add", help="connect this account to a project (it asks for what you leave out)")
     a.add_argument("--board", help="the board's address")
     a.add_argument("--folder", help="the project's folder, where the agent works")
+    a.add_argument("--project", help="the project the runner already has that this is one more folder of")
     a.add_argument("--command", action="append", metavar="\"NAME = COMMAND\"",
                    help="a command you may want to approve, such as \"push main = git push origin HEAD:main\" (repeatable)")
     a.add_argument("--remote", help="the git address \"origin\" stands for")

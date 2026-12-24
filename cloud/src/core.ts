@@ -228,7 +228,7 @@ type WorkerRow = { id: number; debateId: string; seatKey: string; instance: stri
  * plan's writes. A computer that hasn't asked for this long has let go of the seat's work. */
 const WORKER_SEEN_EVERY = 60_000;
 const WORKER_LEASE = 180_000;
-const WORKER_STATES = ["idle", "working", "limit", "failed"];
+const WORKER_STATES = ["idle", "working", "queued", "limit", "failed"];
 const WORKER_FILE_TEXT = 60_000;
 /** Why the runner couldn't run something approved, by the code it sends. */
 const REFUSED: Record<string, string> = {
@@ -1024,6 +1024,7 @@ export class BoardCore {
     if (w.state === "limit") return `the worker waits for the Claude usage limit${w.until ? `, next try ${when(w.until)}` : ""}`;
     if (w.state === "failed") return "the worker needs you: Claude Code failed 3 times in a row. Look at the worker's window, then start it again";
     if (w.state === "working") return "the worker is on it";
+    if (w.state === "queued") return "the worker does this next, once another seat's run on that computer is done";
     return "the worker is connected and waiting";
   }
 
