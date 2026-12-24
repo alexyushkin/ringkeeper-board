@@ -26,6 +26,7 @@ from board.debates import DebateError
 from board.direct import MODES, Direct, can_direct, direct_words, is_stricter, parse_direct
 from board.engine import checker_states, current_result, open_steps, pending_checkers, task_count
 from board.models import DISPLAY, USER_KEY, Debate, Seat, Turn, partner_of
+from board.project_board import only_on_the_page
 from board.revision import short_rev
 from board.store import OWNER_ID, Store
 from board.team import (
@@ -235,6 +236,8 @@ def set_my_job(store: Store, s: Settings, caller_app: str | None, debate_id: str
     if not words and not (who_can_direct or "").strip():
         raise DebateError("Pass the user's words for this seat's job, exactly as they said them.")
     direct = _stricter_from(store, s, d, seat, who_can_direct)
+    if words:
+        only_on_the_page(store, d, f"{s.public_url}/d/{d.id}")
     owner = store.owner_name()
     with store.tx() as c:
         if words:
@@ -259,6 +262,8 @@ def set_seat_job(store: Store, s: Settings, caller_app: str | None, debate_id: s
     if not me.gives_work:
         raise DebateError("Only a seat that gives out work can change another seat's job, and only quoting the user. "
                           "This seat doesn't give out work, so nothing changed.")
+    if job is not None or any(v is not None for v in switches.values()):
+        only_on_the_page(store, d, f"{s.public_url}/d/{d.id}")
     seat = seat_named(store, d, target)
     if seat.key == me.key:
         if any(v is not None for v in switches.values()):
@@ -308,6 +313,7 @@ def add_seat(store: Store, s: Settings, caller_app: str | None, debate_id: str, 
     me = _my_seat(store, d, caller_app, handle)
     if not me.gives_work:
         raise DebateError("Only a seat that gives out work can bring in another seat. Nothing changed.")
+    only_on_the_page(store, d, f"{s.public_url}/d/{d.id}")
     every = list(store.seats(d.id).values())
     if len(every) >= s.max_seats:
         raise DebateError(f"This session already has {len(every)} seats, the most this board allows (MAX_SEATS is "

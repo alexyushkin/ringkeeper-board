@@ -270,6 +270,11 @@ def join(store: Store, s: Settings, caller_app: str | None, debate_id: str = "",
                             f"{DISPLAY[other(me)]} instead.")
         raise LiveError(f"No seat in debate {d.id} is waiting for a {DISPLAY[me]} chat. Its seats: "
                         + ", ".join(f'"{x.label}" ({key_name(x.app)})' for x in every) + ".")
+    if d.project_id is not None and target.joined and not (session and target.openai_session == session):
+        # Otherwise the lead could sit down in a checker's seat and pass the result itself.
+        raise LiveError(f"The seat \"{target.label}\" is taken. This session belongs to a project, so only the user can give "
+                        f"the seat to another chat, on the board page: {s.public_url}/d/{d.id} (open Change under that seat "
+                        "and press \"Let another chat take it\"). Give the user that link.")
     take_seat(store, d, target.key, project, chat, session)
     seat_ = store.seats(d.id)[target.key]
     from board.brief import Brief
@@ -442,10 +447,20 @@ async def wait_for_turn(store: Store, s: Settings, caller_app: str | None, debat
         await asyncio.sleep(poll)
 
 
-def parse_for(st: Step, content: str, turns: list[Turn], d: Debate):
-    """Read a post for this step, or FormatError with the plain list of fixes."""
+def parse_for(store: Store, st: Step, content: str, turns: list[Turn], d: Debate):
+    """Read a post for this step, or FormatError with the plain list of fixes. In a project a result can ask only for
+    what is on the lists."""
     if d.mode == "tasks":
-        return tasks.parse(st, content, turns)
+        parsed = tasks.parse(st, content, turns)
+        if st.kind == "result" and d.project_id is not None:
+            from board.project_board import actions
+            from board.projects import check_asks
+
+            asks, problems = check_asks(parsed.open_issues, actions(store, d.project_id))
+            if problems:
+                raise FormatError(problems)
+            parsed.open_issues = asks
+        return parsed
     return {"turn": lambda t: parse_turn(t, st.role), "conclusion": parse_conclusion,
             "signoff": parse_signoff}[st.kind](content)
 
@@ -487,7 +502,7 @@ def post_turn(store: Store, s: Settings, runner, caller_app: str | None, debate_
                 "Nothing was posted. Call wait_for_turn to pick up from the next turn." + tail)
     try:
         try:
-            parsed = parse_for(st, content, turns, d)
+            parsed = parse_for(store, st, content, turns, d)
             required, shown = required_now(store, d, me)
             missing = check_replies(content, required)
             if missing:

@@ -11,6 +11,7 @@ from datetime import datetime
 import markdown as md
 
 from board.grants import env_changed, env_label, env_mismatch, person, scope_label, scope_means, stamp
+from board.projects import LIST_WORDS, PLACE_WORDS, lists_for
 from board.transcript import STATUS_WORDS, summary_line
 
 STYLE = """
@@ -49,7 +50,7 @@ LABEL = ""
 
 def page(title: str, body: str, *, signed_in: bool = True, refresh_url: str | None = None, owner: bool = True,
          scripts: tuple[str, ...] = ()) -> str:
-    team = '<a href="/team">Team</a>' if owner else ""
+    team = '<a href="/projects">Projects</a><a href="/team">Team</a>' if owner else ""
     nav = ('<a href="/">Debates</a><a href="/approvals">Approvals</a><a href="/contexts">Saved contexts</a>'
            f'{team}<a href="/me">Settings</a><a class="muted" href="/logout">Sign out</a>') if signed_in else ""
     script = ""
@@ -270,7 +271,8 @@ def _check_card(x) -> str:
             f'{e(x.id)}</span><div class="muted" style="white-space:pre-wrap">{e(x.message)}</div></div>')
 
 
-def approvals_page(grants, checks, titles, error: str = "", owner: bool = True, can_approve=lambda g: True) -> str:
+def approvals_page(grants, checks, titles, error: str = "", owner: bool = True, can_approve=lambda g: True,
+                   actions=()) -> str:
     e = html.escape
     waiting = [g for g in grants if g.state == "pending"]
     rest = [g for g in grants if g.state != "pending"]
@@ -278,13 +280,191 @@ def approvals_page(grants, checks, titles, error: str = "", owner: bool = True, 
             + "</ul>" if rest else '<p class="muted">None yet.</p>')
     recent = "".join(_check_card(x) for x in checks) or '<p class="muted">No writes checked yet.</p>'
     err = f'<p class="error">{e(error)}</p>' if error else ""
+    asked = "".join(action_card(x, "/approvals", owner) for x in actions if x["g"].state == "pending")
+    decided = "".join(action_row(x, "/approvals", x["title"], owner) for x in actions if x["g"].state != "pending")
+    if decided:
+        decided = f'<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Project actions</h2><ul>{decided}</ul></div>'
     where = ' The check key for Ringkeeper Connect is in <a href="/me">Settings</a>.' if owner else ""
     return page("Approvals", f"""<h1>Approvals</h1>{err}
 <p class="muted">Every write to a client's system needs an approval from this page or a session page. Ringkeeper Connect
 asks the board right before each write, and nothing a chat or a comment says counts as approval. Revoke stops an approval
-for every write that hasn't run yet.{where}</p>{"".join(request_card(g, "/approvals", can_approve(g)) for g in waiting)}
-<div class="card"><h2 style="font-size:1.1rem;margin-top:0">All approvals</h2>{rows}</div>
+for every write that hasn't run yet.{where}</p>{asked}{"".join(request_card(g, "/approvals", can_approve(g)) for g in waiting)}
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">All approvals</h2>{rows}</div>{decided}
 <div class="card"><h2 style="font-size:1.1rem;margin-top:0">Recent checks</h2>{recent}</div>""", owner=owner)
+
+
+# --- projects: approvals of single actions, the three lists, the runner -------------------------------------------
+
+
+def _action_target(g) -> str:
+    """What exactly an approval of one action covers."""
+    e = html.escape
+    rows = (f"<li>Command: <code>{e(g.command)}</code></li><li>Commit: <code>{e(g.commit)}</code></li>" if g.command
+            else "<li>Done by hand: the board can't check or stop this one itself.</li>")
+    return f"<ul style=\"overflow-wrap:anywhere\">{rows}<li>Result version: <code>{e(g.revision)}</code></li></ul>"
+
+
+def action_card(x: dict, back: str, owner: bool, result: str = "") -> str:
+    """One action waiting for the Owner, with exactly what it is for."""
+    e, g = html.escape, x["g"]
+    if owner:
+        runs = (" The runner runs it in your own account, with your sign-ins, and so does any code in that commit it "
+                "starts." if g.command else "")
+        buttons = (f'<form method="post" action="/grants/{g.id}/approve"><input type="hidden" name="back" value="{e(back)}">'
+                   '<label>Optional note for the agent<textarea name="note" maxlength="1000"></textarea></label>'
+                   f'<p class="row"><button{" disabled" if x["problem"] else ""}>Approve</button> <button class="secondary" '
+                   f'formaction="/grants/{g.id}/decline">Decline</button></p></form><p class="muted">It works once, for this '
+                   f'version only, and ends after 24 hours.{runs}</p>')
+    else:
+        buttons = ('<p class="muted">Only the Owner can approve this. A comment saying "approved" doesn\'t count.</p>')
+    head = "Your approval is needed" if owner else "Waiting for approval"
+    where = f'<p>In <a href="/d/{e(g.debate_id)}">{e(x["title"])}</a></p>' if back == "/approvals" else ""
+    problem = (f'<p class="error"><strong>{e(x["problem"])}.</strong> Approve is off. Decline it, and let the chats ask '
+               'again.</p>' if x["problem"] else "")
+    return (f'<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">{head}: '
+            f'{e(g.action)}</h2>{where}{_action_target(g)}{problem}{full_report(result) if result else ""}{buttons}</div>')
+
+
+def action_row(x: dict, back: str, title: str, owner: bool) -> str:
+    """One decided action: what happened to it and, while it wasn't used, Take it back."""
+    e, g = html.escape, x["g"]
+    is_open = g.state == "granted" and g.used_at is None and g.revoked_at is None
+    pill = ("Declined" if g.state == "declined" else "Approved" if is_open and not x["problem"]
+            else "Used" if g.used_at is not None else "Ended")
+    link = f' · <a href="/d/{e(g.debate_id)}">{e(title)}</a>' if title else ""
+    how = "" if g.state == "declined" else (f"; {e(x['problem'] or g.revoke_reason or x['words'])}"
+                                            + (f" {stamp(g.finished_at)}" if g.finished_at else ""))
+    what = f"<code>{e(g.command)}</code> at commit <code>{e(g.commit[:12])}</code>, " if g.command else ""
+    note = f". Note: {e(g.note)}" if g.note else ""
+    take = (f'<form method="post" action="/grants/{g.id}/revoke" style="margin:.25rem 0"><input type="hidden" name="back" '
+            f'value="{e(back)}"><button class="secondary">Take it back</button></form>'
+            if is_open and not x["problem"] and owner else "")
+    return (f'<li><span class="pill">{pill}</span> <strong>{e(g.action)}</strong>{link}<div>'
+            f'{"Declined" if g.state == "declined" else "Approved"} by {e(person(g.granted_by))} {stamp(g.granted_at or 0)}'
+            f'{how}.</div><div class="muted" style="font-size:.9rem;overflow-wrap:anywhere">{what}for version '
+            f'<code>{e(g.revision)}</code>{note}</div>{take}</li>')
+
+
+def _ask_first(question: str) -> str:
+    return f' onsubmit="return confirm({html.escape(json.dumps(question))})"'
+
+
+def projects_page(projects, clients, error: str = "") -> str:
+    """The Owner's projects."""
+    e = html.escape
+    rows = "".join(f'<li><a href="/projects/{p["id"]}"><strong>{e(p["name"])}</strong></a>'
+                   + (f' <span class="muted">for {e(p["client"])}</span>' if p["client"] else "")
+                   + f'<div class="muted">{p["sessions"]} session{"" if p["sessions"] == 1 else "s"} · {e(p["runner"])}</div>'
+                     '</li>' for p in projects)
+    err = f'<p class="error">{e(error)}</p>' if error else ""
+    options = "".join(f'<option value="{c["id"]}">{e(c["name"])}</option>' for c in clients)
+    return page("Projects", f"""<h1>Projects</h1>{err}<p class="muted">A project says what an agent may do by itself, what waits
+for your approval, and what never happens. Put a task session in one on its page.</p>
+<div class="card">{f'<ul>{rows}</ul>' if rows else '<p class="muted">None yet.</p>'}</div>
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">New project</h2><form method="post" action="/projects"><p class="row">
+<input name="name" placeholder="Name" maxlength="80" required><select name="client" aria-label="Client"><option value="">No
+client</option>{options}</select><button>Add</button></p></form></div>""")
+
+
+def _list_card(v: dict, which: str, note: str) -> str:
+    e, at, rows = html.escape, f"/projects/{v['project'].id}", []
+    for a in v["actions"]:
+        if a.list != which:
+            continue
+        command = f"<div><code>{e(a.command)}</code></div>" if a.command and a.command != a.name else ""
+        off = (f'<div class="muted">The agent can\'t run it until you move it to "{LIST_WORDS["ahead"]}".</div>'
+               if a.place == "agent" and which == "ask" else "")
+        moves = "".join(f'<form method="post" action="{at}/action/{a.id}"><input type="hidden" name="list" value="{to}">'
+                        f'<button class="secondary">Move to “{LIST_WORDS[to]}”</button></form>'
+                        for to in lists_for(a.place) if to != which)
+        out = "" if a.place == "runner" else (
+            f'<form method="post" action="{at}/action/{a.id}/remove"'
+            + _ask_first(f'Take "{a.name}" off the lists?') + '><button class="secondary">Take out</button></form>')
+        rows.append(f'<li><strong>{e(a.name)}</strong> <span class="muted">{e(PLACE_WORDS[a.place])}</span>{command}{off}'
+                    f'<div class="muted" style="font-size:.85rem">Set by {e(a.changed_by)}, {stamp(a.changed_at)}</div>'
+                    f'<div class="row" style="margin-top:.25rem">{moves}{out}</div></li>')
+    return (f'<div class="card"><h2 style="font-size:1.1rem;margin-top:0">{LIST_WORDS[which]}</h2><p class="muted">{note}</p>'
+            + (f'<ul>{"".join(rows)}</ul>' if rows else '<p class="muted">Nothing here.</p>') + "</div>")
+
+
+def project_page(v: dict, error: str = "", top: str = "") -> str:
+    """One project: its three lists, the runner, its approvals and every change."""
+    e, p = html.escape, v["project"]
+    at = f"/projects/{p.id}"
+
+    def rows(items: list[str], none: str) -> str:
+        return f'<ul>{"".join(items)}</ul>' if items else f'<p class="muted">{none}</p>'
+
+    has = v["has_runner"]
+    new_key = _ask_first("Make a new runner key? The one it uses now stops working at once.") if has else ""
+    off = (f'<form method="post" action="{at}/runner/remove"{_ask_first("Turn the runner off? Its key stops working at once.")}>'
+           '<button class="secondary">Turn it off</button></form>') if has else ""
+    sessions = [f'<li><a href="/d/{e(x["id"])}">{e(x["title"])}</a> <span class="pill">{e(x["status"])}</span></li>'
+                for x in v["sessions"]]
+    approvals = [f'<li><span class="pill">Waiting for you</span> <a href="/d/{e(x["g"].debate_id)}">{e(x["g"].action)}</a></li>'
+                 if x["g"].state == "pending" else action_row(x, at, x["title"], True) for x in v["approvals"]]
+    changes = [f'<li>{e(x["what"])} <span class="muted">· {e(x["by"])}, {stamp(x["at"])}</span></li>' for x in v["changes"]]
+    client = f'<p class="muted">For {e(v["client"])}</p>' if v["client"] else ""
+    err = f'<p class="error">{e(error)}</p>' if error else ""
+    return page(p.name, f"""<h1>{e(p.name)}</h1>{client}{err}{top}
+{_list_card(v, "ahead", "The agent does these without asking, besides work on its own branch.")}
+{_list_card(v, "ask", "Everything new starts here. Each approval is for one exact version and works once.")}
+{_list_card(v, "never", "These can't be asked for or approved.")}
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Add something done by hand</h2><p class="muted">For what a person or a
+chat does itself, such as publishing on a website. The board records your approval but can't stop a click there. Commands are
+typed on your computer, not here.</p><form method="post" action="{at}/add"><p class="row"><input name="name"
+placeholder="publish the site" maxlength="60" required><button>Add</button></p></form></div>
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">The runner</h2><p>Now: {e(v["runner"])}.</p><p class="muted">It runs the
+commands you approve, in your own account, where the agent can't reach it. Your computer has to be on.</p><div class="row">
+<form method="post" action="{at}/runner"{new_key}><button class="secondary">{"New runner key" if has else "Set up the runner"}
+</button></form>{off}</div></div>
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Sessions</h2>{rows(sessions, "None yet. Open a task session and pick this project there.")}</div>
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Approvals</h2>{rows(approvals, "None yet.")}</div>
+<div class="card"><details><summary>Every change to the lists</summary>{rows(changes, "None yet.")}</details></div>""")
+
+
+def runner_key_card(key: str, base: str) -> str:
+    """The runner's new key, shown once, with what to do with it."""
+    e = html.escape
+    return f"""<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">The runner is ready to
+set up</h2><p>On your computer, in <strong>your own</strong> account (not the agent's), in the Ringkeeper Board folder, run
+<code>uv run board runner add</code>. It asks for these two, for the project's folder, and for the commands you may want to
+approve:</p><p>Board address: <code>{e(base)}</code></p><p style="overflow-wrap:anywhere">Runner key (shown only now):
+<code>{e(key)}</code></p><p class="muted">Then start it with <code>uv run board runner run</code>. The key works for this project
+only. It can't approve anything.</p></div>"""
+
+
+def _project_card(d, project, projects, owner: bool) -> str:
+    """The Owner puts a task session in a project."""
+    e = html.escape
+    if d.mode != "tasks" or (project is None and not owner):
+        return ""
+    now = pick = ""
+    if project is not None:
+        name = f'<a href="/projects/{project.id}">{e(project.name)}</a>' if owner else e(project.name)
+        now = (f'<p>{name}. <span class="muted">Its lists decide what goes ahead, what waits for approval and what never '
+               'happens. Seats, jobs and switches change only on this page.</span></p>')
+    if owner and d.status not in ("done", "stopped", "failed"):
+        options = "".join(f'<option value="{p.id}"{" selected" if project is not None and p.id == project.id else ""}>'
+                          f'{e(p.name)}</option>' for p in projects)
+        pick = (f'<form method="post" action="/d/{d.id}/project"><p class="row"><select name="project" aria-label="Project">'
+                f'<option value="0">No project</option>{options}</select><button class="secondary">Save</button></p></form>'
+                if options else '<p class="muted">Not in a project. <a href="/projects">Make one</a> to set what an agent may '
+                                'do by itself and what waits for you.</p>')
+    return (f'<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Project</h2>{now}{pick}</div>' if now or pick else "")
+
+
+def _add_seat_form(d, owner: bool) -> str:
+    """The Owner adds a seat on the page."""
+    if d.mode != "tasks" or not owner or d.status in ("done", "stopped", "failed"):
+        return ""
+    return (f'<details><summary>Add a seat</summary><form method="post" action="/d/{d.id}/add-seat"><p class="row"><input '
+            'name="label" placeholder="Name, such as Reviewer" maxlength="60" required><select name="app" aria-label="Who holds '
+            'it"><option value="claude">Claude</option><option value="gpt">ChatGPT</option><option value="person">Me, on this '
+            'page</option></select></p><label>Job, in your words<textarea name="job" maxlength="2000"></textarea></label>'
+            '<p class="row" style="font-size:.9rem"><label><input type="checkbox" name="must_pass" value="1"> Must pass '
+            'results</label><label><input type="checkbox" name="gives_out_work" value="1"> Gives out work</label></p>'
+            '<p><button>Add seat</button></p></form></details>')
 
 
 def check_key_card(key_made, new_key: str = "") -> str:
@@ -346,7 +526,7 @@ def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4, tu
                 grants=(), role: str = "Owner", files=(), image_mb: float = 5, error: str = "", seats=(),
                 pending_checks=(), viewer_id: int | None = None, headless_reason: str = "", revision: str = "",
                 version_lines=(), top: str = "", workers: dict | None = None, direct: dict | None = None,
-                crew=()) -> str:
+                crew=(), project=None, projects=(), actions=()) -> str:
     from board.engine import waiting_for_approval
     from board.team import CAN, COMMENT_HINT
 
@@ -358,6 +538,11 @@ def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4, tu
     if d.mode == "tasks" and d.status in ("in_review", "flagged"):
         controls += review_card(d, list(seats), list(pending_checks), viewer_id, can_approve, revision, list(version_lines))
     pending = waiting_for_approval(d, turns or []) if d.mode == "tasks" and d.status == "waiting_approval" else None
+    controls += "".join(action_card(x, back, owner, pending.content if pending is not None else "") for x in actions
+                        if x["g"].state == "pending")
+    decided = "".join(action_row(x, back, "", owner) for x in actions if x["g"].state != "pending")
+    if project is not None:
+        pending = None  # in a project each action is approved by itself, above
     if pending is not None and not can_approve:
         items = "".join(f"<li>{html.escape(x)}</li>" for x in pending.open_issues)
         controls += (f'<div class="card"><strong>Waiting for approval</strong><ul>{items}</ul>{full_report(pending.content)}'
@@ -374,6 +559,9 @@ saying "approved" doesn't count.</p></div>"""
     if grants:
         controls += ('<div class="card"><strong>Approved writes in this session</strong><ul>'
                      + "".join(grant_row(g, back, "", can_approve) for g in grants) + "</ul></div>")
+    if decided:
+        controls += ('<div class="card"><h2 style="font-size:1.05rem;margin-top:0">Actions you decided on</h2><ul>'
+                     f'{decided}</ul></div>')
     if d.status == "done" and d.mode != "tasks" and can_control:
         options = "".join(f'<option value="{n}">{n} more round{"s" if n > 1 else ""}</option>'
                           for n in range(1, rounds_cap + 1))
@@ -404,7 +592,8 @@ conclusion.</p><form method="post" action="/d/{d.id}/extend"><div class="row">
     err = f'<p class="error">{html.escape(error)}</p>' if error else ""
     panel = files_panel(d.id, list(files), can_comment, image_mb)
     if seats:
-        panel = seats_panel(d, list(seats), owner, headless_reason, workers, direct, crew) + panel
+        panel = seats_panel(d, list(seats), owner, headless_reason, workers, direct, crew, project is not None) + panel
+    panel = _project_card(d, project, projects, owner) + panel
     delete = (f'<form method="post" action="/d/{d.id}/delete" onsubmit="return confirm(\'Delete this session for good, '
               f'with its files? Approvals stay on record.\')"><p><button class="secondary">Delete this session</button> '
               f'<span class="muted">Deletes its turns, comments, documents and files. Approvals stay on record.</span>'
@@ -530,7 +719,7 @@ def _direct_form(d, x, crew) -> str:
 
 
 def seats_panel(d, seats, owner: bool, headless_reason: str = "", workers: dict | None = None,
-                direct: dict | None = None, crew=()) -> str:
+                direct: dict | None = None, crew=(), in_project: bool = False) -> str:
     """Each seat with its job and switches; the Owner can change them, and undo a change another seat made."""
     from board.models import partner_of
 
@@ -568,16 +757,21 @@ def seats_panel(d, seats, owner: bool, headless_reason: str = "", workers: dict 
             + f'> {label}</label>' for k, name, label in SWITCH_LABELS)
         undo = (f'<form method="post" action="/d/{d.id}/seat/{e(x.key)}/undo" style="margin:.25rem 0"><button '
                 f'class="secondary">Undo the last change</button></form>' if x.job_undo is not None else "")
+        free = (f'<form method="post" action="/d/{d.id}/seat/{e(x.key)}/free" style="margin:.25rem 0"'
+                + _ask_first(f"Let another chat take {x.label}? The chat that holds it now loses the seat.")
+                + '><button class="secondary">Let another chat take it</button></form>'
+                if in_project and x.key != d.origin and x.joined and x.kind in ("chat", "code", "agent") else "")
         why = f'<p class="muted" style="font-size:.85rem">{e(headless_reason)}</p>' if headless_reason else ""
         rows.append(f'<li>{view}<details><summary>Change</summary><form method="post" action="/d/{d.id}/seat/{e(x.key)}">'
                     f'<label>Job, in your words<textarea name="job" maxlength="2000">{e(x.job)}</textarea></label>'
                     f'<p class="row" style="font-size:.9rem">{boxes}</p>{why}<p><button>Save</button></p></form>'
-                    f'{"" if x.kind == "person" else _direct_form(d, x, crew)}{undo}'
+                    f'{"" if x.kind == "person" else _direct_form(d, x, crew)}{undo}{free}'
                     f'{_worker_forms(d, x)}</details></li>')
-    return ('<div class="card"><strong>Seats</strong><ul>' + "".join(rows) + '</ul><p class="muted" '
-            'style="font-size:.85rem;margin-bottom:0">Tell a chat its job in your words ("your job here is to '
-            'fact-check every claim"), or ask the lead to bring in another seat. A job never approves anything or '
-            'changes access.</p></div>')
+    return ('<div class="card"><strong>Seats</strong><ul>' + "".join(rows) + f'</ul>{_add_seat_form(d, owner)}<p class="muted" '
+            'style="font-size:.85rem;margin-bottom:0">'
+            + ("This session is in a project, so seats, jobs and switches change only here." if in_project else
+               'Tell a chat its job in your words ("your job here is to fact-check every claim"), or ask the lead to bring '
+               "in another seat.") + ' A job never approves anything or changes access.</p></div>')
 
 
 def comment_form(debate_id: str, hint: str) -> str:

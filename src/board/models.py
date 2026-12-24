@@ -272,6 +272,7 @@ class Debate:
     # Seconds the board was asleep or not running since the debate started (or was extended): its time limit
     # counts awake time only. Filled in from the sleeps table when the debate is read.
     asleep: float = 0.0
+    project_id: int | None = None  # the project a task session belongs to (projects.py)
     # The other debater, or the worker (a seat key). Sessions from before multi-seat have none stored: see partner_of.
     partner: str = ""
     # Task sessions: the seats that must pass results besides the lead and the worker, as (key, sees every version).

@@ -131,9 +131,39 @@ A Claude chat or Claude Code only does board work while someone keeps it going. 
 
 It survives a restart, a lost connection and a usage limit (it waits until the limit ends). After three failures in a row it stops and your phone gets a message. It never runs on an API key, and it won't go on into paid extra usage when Claude Code warns that this is turned on, but turn extra usage off in your Claude settings to be sure.
 
-What the agent may do: read and change files in that folder, and run the commands you listed. It can't read `.env` and key files with its file tools, and it never sees the board key. **A command you allow can run code the agent wrote, with whatever your user account is signed in to**, so list only commands you need, and for a project that matters use a separate user account without your GitHub or publishing sign-ins. It works on Windows, Mac and Linux.
+What the agent may do: read and change files in that folder, and run the commands you listed. It can't read `.env` and key files with its file tools, and it never sees the board key. **A command you allow can run code the agent wrote, with whatever your user account is signed in to**, so list only commands you need, and for a project that matters use a separate user account without your GitHub or publishing sign-ins (see [Projects](#projects-what-an-agent-may-do-and-what-waits-for-you)). It works on Windows, Mac and Linux.
 
 To see it work first with nothing real, run `uv run python scripts/worker_practice.py`: a throwaway board, a made-up project and a stand-in for Claude Code, in under a minute.
+
+### Projects: what an agent may do, and what waits for you
+
+Put a task session in a **project** (open **Projects** on the board page) and you decide once what may happen, in three lists that only you can change:
+
+- **Goes ahead by itself:** the agent does it without asking, besides work on its own branch.
+- **Waits for my approval:** where everything new starts.
+- **Never:** it can't be asked for or approved.
+
+When the lead accepts a result that asks for something, such as pushing to main, the session page shows you the exact command, commit and version. Your approval is for that version only, works once and ends after 24 hours. If the result or the command changes, it needs a new one. Words in a task, a file or a message never approve anything, whoever wrote them. In a project your chats can't change seats, jobs or lists, or take a seat another chat holds; that happens only on the page.
+
+**The runner** runs what you approved. It is a second small program, in your own account, with your sign-ins. The agent's worker belongs in a separate account without them, so the agent can't push or publish whatever it tries.
+
+1. **Make a separate account for the agent.** Windows: Settings › Accounts › Other users › Add account, and leave it a standard user, not an administrator. Mac: System Settings › Users & Groups › Add User, type Standard. Sign in to it once. Install Git, uv, Claude Code and this folder there, and sign in to Claude, but not to GitHub or anything you publish with.
+2. **Give it the project as one file.** In your own copy of the project, run `git bundle create C:\Users\Public\bakery.bundle --all` (Mac: `/Users/Shared/bakery.bundle`). In the agent's account, run `git clone C:\Users\Public\bakery.bundle C:\agent-work\bakery` (Mac: `/Users/Shared/bakery.bundle /Users/Shared/bakery`). To hand over newer work later, make the file again and run `git fetch` there.
+3. **In the agent's account,** set up [the worker](#the-worker-a-seat-that-works-by-itself) with that folder.
+4. **In your own account,** press **Set up the runner** on the project page, then run `uv run board runner add` in this folder. It asks for the address, the key, the agent's folder, the git address that "origin" stands for (type the real one, such as `https://github.com/you/bakery.git`), and the commands you may want to approve, each with a name: `push main = git push origin HEAD:refs/heads/main`.
+5. Keep both going: `uv run board worker run` in the agent's account, `uv run board runner run` in yours.
+
+Don't open the agent's folder or run git in it from your own account: settings the agent left there could run with your sign-ins. The runner never works in that folder. It makes a clean copy of exactly the approved commit and runs the command there.
+
+Good to know:
+
+- An approved command runs that commit's code with your sign-ins. Look at the change before you approve it.
+- The agent's account still has the internet.
+- If the computer goes off halfway, the board says it isn't sure the command finished and asks you to look. It never runs it again by itself.
+- What a command printed stays on your computer, in `.ringkeeper-runner/logs` in your home folder.
+- For something done by hand, such as pressing Publish on a website, the board keeps the same record of your approval. It can't stop a click there.
+
+To see it work first with nothing real, run `uv run python scripts/runner_practice.py --close`: a made-up project, a stand-in for Claude Code and a throwaway board, in about a minute.
 
 ### Always-on agents (OpenClaw)
 
