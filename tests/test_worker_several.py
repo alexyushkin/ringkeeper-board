@@ -146,7 +146,9 @@ def test_a_stop_ends_every_run_and_each_goes_on_later(home):
     shared = worker.Shared()
     workers = team(home, 2, shared, over=False)
     beats = [home / "beat-1", home / "beat-2"]
-    (home / "cc" / "script.json").write_text(json.dumps([{"do": "ok", "seconds": 60, "child": str(b)} for b in beats]), "utf-8")
+    for w, b in zip(workers, beats):
+        script = home / "cc" / f"script-{Path(w.cfg.folder).name}.json"
+        script.write_text(json.dumps([{"do": "ok", "seconds": 120, "child": str(b)}]), "utf-8")
     t = threading.Thread(target=worker.work_all, args=(workers, shared))
     t.start()
     wait_for(lambda: all(b.exists() and b.stat().st_size for b in beats))

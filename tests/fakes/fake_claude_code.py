@@ -1,6 +1,7 @@
 """A stand-in for Claude Code as the worker runs it (`claude -p --resume ... --restricted`). It never calls a model.
 
-FAKE_CC names a folder: script.json holds the next actions, calls.jsonl records each run, sessions/ holds the
+FAKE_CC names a folder: script.json holds the next actions (script-<name>.json those for runs in the working folder of that
+name, so runs at the same time don't take each other's), calls.jsonl records each run, sessions/ holds the
 conversations, so a missing one fails and two runs on one conversation at once are caught, as with the real program.
 Actions: {"do": "ok", "text": "...", "write": {"file": "text"}, "seconds": 0} | {"do": "limit", "resets_at": 0}
          | {"do": "crash"} | {"do": "apikey"} | {"do": "ok", "near_limit": <reset time>}  -> paid extra usage is on"""
@@ -25,9 +26,11 @@ def main() -> int:
     base = Path(os.environ["FAKE_CC"])
     (base / "sessions").mkdir(exist_ok=True)
     text = sys.stdin.buffer.read().decode("utf-8")
-    script = json.loads((base / "script.json").read_text("utf-8")) if (base / "script.json").exists() else []
+    file = base / f"script-{Path.cwd().name}.json"
+    file = file if file.exists() else base / "script.json"
+    script = json.loads(file.read_text("utf-8")) if file.exists() else []
     action = script.pop(0) if script else {"do": "ok"}
-    (base / "script.json").write_text(json.dumps(script), "utf-8")
+    file.write_text(json.dumps(script), "utf-8")
     option = lambda name: args[args.index(name) + 1] if name in args else ""  # noqa: E731
     with open(base / "calls.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps({"args": args, "prompt": text, "cwd": os.getcwd(), "env": dict(os.environ),
