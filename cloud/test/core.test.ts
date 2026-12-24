@@ -3,6 +3,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { beforeEach, describe, expect, it } from "vitest";
 import { BoardCore, NUDGE_MS, SCHEMA_VERSION } from "../src/core";
+import { beforeTasks } from "./older";
 import type { Message, Sql } from "../src/core";
 
 const BRIEF = {
@@ -318,6 +319,7 @@ describe("approvals move to grants (board version 3)", () => {
       board.postTurn("gpt", id, review());
       ids.push(id);
     }
+    beforeTasks(sql);
     const resultIndex = 1;
     const old = (id: string, extra: object) => {
       const s = JSON.parse(String(sql("SELECT settings_json FROM debates WHERE id = ?", id)[0].settings_json));

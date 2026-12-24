@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { beforeEach, describe, expect, it } from "vitest";
 import { BoardCore, SCHEMA_VERSION } from "../src/core";
+import { beforeTasks } from "./older";
 import type { Sql } from "../src/core";
 import { MB } from "../src/files";
 
@@ -45,6 +46,7 @@ describe("the move to version 8", () => {
   it("keeps a copy, and every seat from before is open to everyone", () => {
     const { id } = session();
     core.pageComment(OWNER, id, "@code keep the prices round");
+    beforeTasks(sql);
     for (const c of ["direct", "direct_people"]) sql(`ALTER TABLE session_seats DROP COLUMN ${c}`);
     for (const c of ["held_at", "sent_by", "sent_at"]) sql(`ALTER TABLE comment_reads DROP COLUMN ${c}`);
     sql("INSERT INTO comment_reads (comment_id, seat_key, shown_at) VALUES (1, 'claude', 5)");

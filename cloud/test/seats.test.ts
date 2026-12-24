@@ -3,6 +3,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { beforeEach, describe, expect, it } from "vitest";
 import { BoardCore, SCHEMA_VERSION } from "../src/core";
+import { beforeTasks } from "./older";
 import type { Sql } from "../src/core";
 
 const BRIEF = {
@@ -81,6 +82,7 @@ describe("migration to version 6", () => {
     await core.waitForTurn("claude", id, 0);
     core.postTurn("claude", id, TASK);
     core.addComment(id, "Keep it under $500.");
+    beforeTasks(sql);
     // Make it look like a version 5 board: seats in the old table, reads in the old columns.
     sql(`CREATE TABLE IF NOT EXISTS seats (debate_id TEXT NOT NULL, app TEXT NOT NULL, joined_at INTEGER, last_seen INTEGER, project TEXT NOT NULL DEFAULT '',
          chat TEXT NOT NULL DEFAULT '', link TEXT NOT NULL DEFAULT '', nudged_for INTEGER, handle TEXT, openai_session TEXT NOT NULL DEFAULT '',

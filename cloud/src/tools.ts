@@ -98,7 +98,7 @@ const OPEN = obj<OpenIn>({
   mode: { type: "string", enum: ["live", "tasks"], description: "live (default): this chat and one of the user's chats in the other app debate. tasks: this chat assigns work to one of the user's chats in the other app and reviews the results." },
   documents: DOCUMENTS("Files or notes from this chat the other side should read, as full text."),
   focus: str("Optional: what to concentrate on."),
-  max_rounds: { type: "integer", minimum: 1, maximum: MAX_TASKS_CAP, description: `Live: most rounds before the conclusion (at most ${ROUNDS_CAP}). Tasks: most tasks (default ${MAX_TASKS_DEFAULT}, at most ${MAX_TASKS_CAP}).` },
+  max_rounds: { type: "integer", minimum: 1, maximum: MAX_TASKS_CAP, description: `Live: most rounds before the conclusion (at most ${ROUNDS_CAP}). Tasks: most tasks in all (default ${MAX_TASKS_DEFAULT}, at most ${MAX_TASKS_CAP}; set it higher for a big project or several workers).` },
   other_chat: str('Which chat in the other app should join, in the user\'s words, e.g. "Business project, chat Harbor Bakery 30-day plan".'),
   other_chat_link: str("Optional: that chat's web address, if the user gave it; the reminder on their phone opens it."),
   project: str("This chat's project, if any."),
@@ -144,7 +144,8 @@ const OPEN_HELP =
   "agree on one conclusion. This chat holds one side; the user brings in one of their own chats in the other app. When the user names that app (\"discuss this with Grok\"), pass it as other_app. Put which project " +
   "and chat in other_chat if the user said. Afterwards call wait_for_turn and keep the loop going.\n\n" +
   'mode "tasks": use when the user wants this chat to give the other app\'s chat work to do (not a debate): this chat leads (writes ' +
-  "tasks, reviews results, assigns the next) and the other chat does the work with its own access; max_rounds then counts tasks.\n\n" +
+  "tasks, reviews results, assigns the next) and the other chat does the work with its own access; max_rounds then counts tasks. Several seats can work at the same time: add one for " +
+  "each with add_seat, then give each its own task; a task can wait for another. Each seat needs its own chat, or its own folder on the user's computer.\n\n" +
   "Write a thorough brief: the other chat sees the brief, documents and saved contexts, plus its own context.\n\n" +
   "For a debate, choose max_rounds by how much there is to settle (each round is one proposal and one critique): 1 for a quick check, " +
   `2 for a narrow question, 3 for a normal decision, ${ROUNDS_CAP} for a hard decision with many moving parts. Default ${DEFAULT_ROUNDS}. ` +

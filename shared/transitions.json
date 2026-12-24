@@ -156,6 +156,24 @@
       ],
       "why": "The user pressed Decline on the board page."
     },
+    "tasks_moved": {
+      "from": [
+        "running",
+        "in_review",
+        "flagged",
+        "waiting_approval"
+      ],
+      "to": [
+        "running",
+        "in_review",
+        "flagged",
+        "waiting_approval"
+      ],
+      "modes": [
+        "tasks"
+      ],
+      "why": "A session with several tasks at once shows the status of its tasks together: working while any of them can go on, and otherwise what they wait for."
+    },
     "to_review": {
       "from": [
         "running"
@@ -274,6 +292,7 @@
         "open",
         "running",
         "in_review",
+        "waiting_approval",
         "flagged",
         "finalizing"
       ],

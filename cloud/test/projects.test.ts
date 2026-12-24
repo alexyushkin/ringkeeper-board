@@ -2,7 +2,8 @@
 // Python board has the same cases in tests/test_projects.py.
 import { DatabaseSync } from "node:sqlite";
 import { beforeEach, describe, expect, it } from "vitest";
-import { BoardCore } from "../src/core";
+import { BoardCore, SCHEMA_VERSION } from "../src/core";
+import { beforeTasks } from "./older";
 import type { DebateView, Sql } from "../src/core";
 import { boardPages } from "../src/pages";
 import type { BoardApi } from "../src/pages";
@@ -259,8 +260,8 @@ describe("ways to get past it", () => {
   it("the same words posted again are a new result, though they get the same version id", async () => {
     const s = await approved();
     const o = await offer(s);
-    const again = sql("SELECT debate_id, round, author, role, kind, content, open_issues_json, sections_json, started_at, finished_at, seat_id, revision FROM turns WHERE kind = 'result'")[0];
-    sql("INSERT INTO turns (debate_id, round, author, role, kind, content, open_issues_json, sections_json, started_at, finished_at, seat_id, revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", ...Object.values(again));
+    const again = sql("SELECT debate_id, round, author, role, kind, content, open_issues_json, sections_json, started_at, finished_at, seat_id, revision, task_id FROM turns WHERE kind = 'result'")[0];
+    sql("INSERT INTO turns (debate_id, round, author, role, kind, content, open_issues_json, sections_json, started_at, finished_at, seat_id, revision, task_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", ...Object.values(again));
     expect(await start(s, o)).toMatchObject({ state: "no", reason: "The result changed since it was asked for" });
   });
 
@@ -466,13 +467,14 @@ describe("sessions outside a project, and older boards", () => {
     const id = first.openDebate("claude", { title: "Kept", brief: BRIEF, mode: "tasks" }).match(/d[0-9a-f]{8}/)![0];
     q("INSERT INTO session_seats (debate_id, key, app, job) VALUES ('dgone0000', 'claude', 'claude', 'an old job')");
     q("INSERT INTO comment_reads (comment_id, seat_key) VALUES (999, 'gpt')");
+    beforeTasks(q);
     for (const table of ["projects", "project_actions", "project_changes"]) q(`DROP TABLE ${table}`);
     for (const c of ["project_id", "action_id", "command", "commit_id", "revision", "seat_key", "expires_at", "finished_at", "outcome"]) q(`ALTER TABLE grants DROP COLUMN ${c}`);
     for (const c of ["kind", "project_id"]) q(`ALTER TABLE worker_keys DROP COLUMN ${c}`);
     q("ALTER TABLE debates DROP COLUMN project_id");
     q("UPDATE meta SET value = '8' WHERE key = 'schema_version'");
     const board = new BoardCore(q, () => ++t);
-    expect(board.migrationNote()).toMatchObject({ from: 8, to: 9, backup: "backup_v8_*", after: { leftover_seats_removed: 1, leftover_comment_reads_removed: 1 } });
+    expect(board.migrationNote()).toMatchObject({ from: 8, to: SCHEMA_VERSION, backup: "backup_v8_*", after: { leftover_seats_removed: 1, leftover_comment_reads_removed: 1 } });
     expect(q("SELECT job FROM backup_v8_session_seats WHERE debate_id = 'dgone0000'")).toHaveLength(1);
     expect(board.debateView(id)!.seats).toHaveLength(2);
   });
