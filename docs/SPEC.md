@@ -305,3 +305,15 @@ Production deploys of the cloud board (`ringkeeper-board` on Cloudflare), newest
 - **Not checked live:** pressing Delete or opening Settings on the live board (both need the owner's sign-in).
 - **Roll back the code:** `npx wrangler rollback ff4836b7-8982-44b8-8101-db39b6bea986` (in `cloud/`).
 - **Desktop app (this PC):** not rebuilt; it gets the moved card at the next rebuild.
+
+### 2026-12-24: the worker, and who can direct each seat (PRs 24, 25 and 26), board version 7 to 8 (cloud) and 8 to 10 (Python)
+
+- **Live before:** Worker version `fa5f59d5-8e35-4e2d-b730-e6a682398ad1`, board version 7.
+- **Deployed:** `main` at `b8ae4eb`, at 2026-12-24T14:55Z, after the three PRs were merged, as Worker version `9a2b5a02-e5e4-4278-b8f1-c6e60a3ee2af`.
+- **Checked first:** all four CI checks passed on each PR and on the merged `main`. On a temporary copy (`ringkeeper-board-bench`, deleted afterwards with its sign-in storage), the live version's code and then the new code: at most 8 ms of computing time per request in the Worker for both; in the board's storage at most 16 ms before and 13 ms after. With 60 messages held from two seats, a session page took 3 to 4 ms and Send it on 1 ms. The worker program's calls took 1 ms. The update from version 7 to 8, with one session and 60 messages in it, took 6 ms and held nothing.
+- **Counts on first start** (from `board_migrated` at 2026-12-24T14:58:05Z): from 7 to 8; 0 debates, 0 turns, 0 saved contexts, so there was nothing to copy first. 6 seat rows of sessions deleted earlier are still stored: deleting a session does not remove them.
+- **The storage part changed over about 3 minutes later:** Claude's background connection (`subscriptions/listen`) kept the old one running, so for that time the new worker calls answered 500 ("does not implement the method"). It changed by itself. After a deploy that adds calls to the board's storage, wait for `board_migrated` in the log before judging the checks.
+- **Checks after the deploy:** the smoke suite's checks without sign-in all passed; made-up keys were refused (401) by `/worker/next`, `/worker/post`, `/agent/mcp` and `/grants/check`; `list_debates` through the real connector answered. The four secrets are still set.
+- **Not checked live:** a real worker, and the seat setting on a session page (needs the owner's sign-in).
+- **Roll back the code:** `npx wrangler rollback fa5f59d5-8e35-4e2d-b730-e6a682398ad1` (in `cloud/`). The old code ignores the new columns, so the data does not need restoring, but it also ignores who can direct a seat: messages that were held would reach the seats.
+- **Desktop app (this PC):** not rebuilt.
