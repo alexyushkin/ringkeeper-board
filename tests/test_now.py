@@ -2,6 +2,8 @@
 as cloud/test/now.test.ts. Fake chats, a fake worker and a fake runner only."""
 
 import re
+import sqlite3
+import threading
 
 import pytest
 
@@ -311,6 +313,44 @@ def test_it_says_when_an_approved_command_still_runs_after_stop(board, env):
     pb.runner_start(s.store, runner, o["id"], o["command"], o["commit"], o["revision"])
     s.h.stop_all()
     assert "Still running on your computer:</strong> push main" in s.get(s.at)
+
+
+def test_a_page_reads_one_moment_and_neither_waits_for_a_writer_nor_holds_one_up(board, env):
+    s = Site(board, env)
+    s.r.post(task("Demo"))
+    path, real, opened, me = s.store.path, sqlite3.connect, [], threading.get_ident()  # the running board has threads too
+
+    def counted(file, *args, **more):
+        if str(file) == str(path) and threading.get_ident() == me:
+            opened.append(1)
+        return real(file, *args, **more)
+
+    writer = real(path, isolation_level=None, timeout=1)
+    try:
+        # While something else writes, each page still comes at once, and shows what was there before.
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE projects SET name = 'Harbor shop'")
+        with pytest.MonkeyPatch.context() as m:
+            m.setattr(sqlite3, "connect", counted)
+            for view in (s.h.now, s.h.view):
+                opened.clear()
+                assert view()["project"].name == "Harbor site"
+                assert len(opened) == 1
+        writer.execute("COMMIT")
+        with s.store.reading() as page:
+            assert pb.project(page, s.h.p).name == "Harbor shop"
+            # While a page is being read, a writer isn't held up, and the page keeps seeing the same moment.
+            writer.execute("UPDATE projects SET name = 'Harbor site'")
+            assert pb.project(page, s.h.p).name == "Harbor shop"
+            with page.reading() as inner:
+                assert inner is page
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                pb.page_add_project(page, OWNER_ID, "Harbor blog", None)
+        assert s.h.now()["project"].name == "Harbor site"
+    finally:
+        writer.close()
+    for at in (s.at, f"{s.at}/live", f"/d/{s.r.id}", f"/d/{s.r.id}/live"):
+        assert s.c.get(s.base + at).status_code == 200
 
 
 def test_only_the_owner_sees_or_stops_it_looking_changes_nothing_and_a_button_cant_lead_anywhere_else(board, env):

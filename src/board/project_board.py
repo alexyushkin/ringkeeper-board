@@ -191,6 +191,11 @@ def page_add_project(store: Store, user_id: int, name: str, client_id: int | Non
 
 
 def project_view(store: Store, user_id: int, project_id: int, max_seats: int) -> dict:
+    with store.reading() as page:
+        return _read_project(page, user_id, project_id, max_seats)
+
+
+def _read_project(store: Store, user_id: int, project_id: int, max_seats: int) -> dict:
     from board.now import project_now
     from board.project_setup import cant_start, setup_of
     from board.worker_seats import saved_worker, words_of

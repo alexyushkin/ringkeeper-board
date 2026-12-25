@@ -4,12 +4,13 @@ server, the runner and the CLI can share the file safely."""
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import secrets
 import sqlite3
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -823,6 +824,7 @@ class Store:
         self.user_id: int | None = None
         self.backup: Path | None = None
         self.watch = None  # the runner's SleepWatch, when one is running
+        self._page = False  # True in the view that `reading` gives
         self.path.parent.mkdir(parents=True, exist_ok=True)
         version = stored_version(self.path)
         if version is not None and version < SCHEMA_VERSION:
@@ -876,6 +878,25 @@ class Store:
         else:
             with self._conn() as conn:
                 yield conn
+
+    @contextmanager
+    def reading(self) -> Iterator[Store]:
+        """A view of the board for putting one page together: every read sees the same moment and uses one connection, so
+        an open page that refreshes by itself never holds up a chat or a worker that writes. It can't write."""
+        if self._page:
+            yield self
+            return
+        conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            view = copy.copy(self)
+            view._page, view._conn = True, functools.partial(nullcontext, conn)
+            yield view
+        finally:
+            conn.close()
 
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
