@@ -553,12 +553,26 @@ export class BoardCore {
   private waiters = new Set<() => void>();
   private depth = 0;
   private txFn: Tx;
+  private sql: Sql;
+  /** What the page being put together has read so far (see `reading`); null the rest of the time. */
+  private already: Map<string, Row[]> | null = null;
   /** Whether the done webhook is set up (BOARD_WEBHOOK_URL); without it nothing is queued for it. */
   webhookOn = false;
   /** Called after every status change; the tests use it to check no forbidden change ever happens. */
   onTransition?: (debateId: string, from: string, to: string) => void;
 
-  constructor(private sql: Sql, private clock: () => number = Date.now, tx?: Tx) {
+  constructor(sql: Sql, private clock: () => number = Date.now, tx?: Tx) {
+    this.sql = (query, ...args) => {
+      if (!this.already) return sql(query, ...args);
+      if (!/^\s*SELECT\b/i.test(query)) {
+        this.already.clear();
+        return sql(query, ...args);
+      }
+      const key = JSON.stringify([query, args]);
+      let rows = this.already.get(key);
+      if (!rows) this.already.set(key, rows = sql(query, ...args));
+      return rows.slice();
+    };
     this.txFn = tx ?? (<T>(fn: () => T): T => {
       this.sql("BEGIN");
       try {
@@ -584,6 +598,19 @@ export class BoardCore {
       return this.txFn(fn);
     } finally {
       this.depth--;
+    }
+  }
+
+  /** Puts one page together. The same question to the storage is asked once: an open page refreshes every 10 seconds, and
+   * the free plan counts every row read. Only for work that ends before anything else runs (no await in `fn`); a write
+   * in between forgets what was read. */
+  private reading<T>(fn: () => T): T {
+    if (this.already) return fn();
+    this.already = new Map();
+    try {
+      return fn();
+    } finally {
+      this.already = null;
     }
   }
 
@@ -1433,6 +1460,10 @@ export class BoardCore {
   }
 
   projectView(userId: number, id: number): ProjectView {
+    return this.reading(() => this.readProject(userId, id));
+  }
+
+  private readProject(userId: number, id: number): ProjectView {
     const project = this.mustProject(userId, id);
     const setup = this.setupOf(id);
     return {
@@ -1447,6 +1478,10 @@ export class BoardCore {
 
   /** What goes on in a project right now: what its page shows first, and refreshes by itself. */
   projectNow(userId: number, id: number): ProjectNow {
+    return this.reading(() => this.readNow(userId, id));
+  }
+
+  private readNow(userId: number, id: number): ProjectNow {
     const project = this.mustProject(userId, id);
     const line = (r: Row) => ({ id: String(r.id), title: String(r.title), status: r.status === "running" ? "Working" : STATUS_WORDS[r.status as Status] ?? String(r.status) });
     // One session at a time goes on in a project. An older board may have left more: they are listed, and Stop stops them too.
@@ -4481,6 +4516,10 @@ ${details}` : ""}`,
   }
 
   debateView(debateId: string, userId = OWNER_ID): DebateView | null {
+    return this.reading(() => this.readDebate(debateId, userId));
+  }
+
+  private readDebate(debateId: string, userId: number): DebateView | null {
     const d = this.debate(debateId);
     if (!d) return null;
     const a = this.access(userId, d.clientId);
