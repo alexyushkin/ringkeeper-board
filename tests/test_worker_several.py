@@ -77,13 +77,16 @@ def test_every_seat_gets_its_work_done_and_at_most_two_run_at_once(home, monkeyp
     shared = worker.Shared()
     workers = team(home, 4, shared, steps=2)
     worker.save_seats([w.cfg for w in workers], 2)
-    now, most, lock = [0], [0], threading.Lock()
+    now, most, lock, together = [0], [0], threading.Lock(), threading.Event()
 
     def launch(self, conversation, prompt):
         with lock:
             now[0] += 1
             most[0] = max(most[0], now[0])
-        time.sleep(0.08)
+            if now[0] == 2:
+                together.set()
+        together.wait(30)  # the first run goes on until a second one has started, however slow the computer is
+        time.sleep(0.08)  # time for a third one, which must not start
         with lock:
             now[0] -= 1
         return worker.Outcome("ok", RESULT, session=conversation[-1])
