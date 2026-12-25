@@ -165,6 +165,66 @@ describe("a round, as the project page sees it", () => {
   });
 });
 
+describe("a page asks the storage for each thing once", () => {
+  const views = (s: { p: number; id: string }) => [() => core.projectNow(1, s.p), () => core.projectView(1, s.p), () => core.debateView(s.id)];
+  /** A round with work, a question and a finished task, and every read from now on noted in `asked`. */
+  async function busy() {
+    const asked: string[] = [];
+    const plain = sql;
+    let note = false;
+    core = new BoardCore((q, ...args) => { if (note) asked.push(JSON.stringify([q, args])); return plain(q, ...args); }, () => t);
+    core.useBase("https://board.example.test");
+    const s = await lab();
+    s.post(task("Export") + task("Demo") + task("Demo", "task 1"));
+    await s.pc.Export.ask();
+    await s.pc.Demo.ask();
+    await s.pc.Export.post(result());
+    await s.pc.Demo.post(QUESTION);
+    note = true;
+    return { ...s, asked };
+  }
+
+  it("no read is made twice, and nothing is written", async () => {
+    const s = await busy();
+    for (const view of views(s)) {
+      s.asked.length = 0;
+      view();
+      expect(s.asked.length).toBeGreaterThan(5);
+      expect(s.asked.filter((q, i) => s.asked.indexOf(q) !== i)).toEqual([]);
+      expect(s.asked.filter((q) => !/^\["\s*(\\n\s*)*SELECT/.test(q))).toEqual([]);
+    }
+  });
+
+  it("the page is the same as when everything is read again each time", async () => {
+    const s = await busy();
+    const bare = core as unknown as { reading: (fn: () => unknown) => unknown };
+    const once = views(s).map((view) => view());
+    bare.reading = (fn) => fn();
+    expect(views(s).map((view) => view())).toEqual(once);
+  });
+
+  it("the next refresh shows what changed, also after a page that failed", async () => {
+    const s = await busy();
+    expect(core.projectNow(1, s.p).session!.debate.status).not.toBe("paused");
+    core.pageStopAll(1, s.p);
+    expect(core.projectNow(1, s.p).session!.debate.status).toBe("paused");
+    expect(() => core.projectNow(1, 99)).toThrow("no such project");
+    core.pageGoOn(1, s.p, s.id);
+    expect(core.projectNow(1, s.p).session!.debate.status).not.toBe("paused");
+  });
+
+  it("a write in between forgets what was read", async () => {
+    const s = await busy();
+    const inside = core as unknown as { reading: <T>(fn: () => T) => T; sql: Sql };
+    const label = () => String(inside.sql("SELECT label FROM session_seats WHERE debate_id = ? AND label IN ('Demo', 'Shop')", s.id)[0].label);
+    inside.reading(() => {
+      expect(label()).toBe("Demo");
+      inside.sql("UPDATE session_seats SET label = 'Shop' WHERE debate_id = ? AND label = 'Demo'", s.id);
+      expect(label()).toBe("Shop");
+    });
+  });
+});
+
 describe("Stop all seats", () => {
   it("stops the run on the computer, keeps the work, and resumes where it was", async () => {
     const s = await lab();
