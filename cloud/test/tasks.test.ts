@@ -93,7 +93,8 @@ describe("two workers side by side", () => {
     expect(view(s.id).debate.status).toBe("running");
     await core.workerPost(s.exp, "pc-1", a.step!, R("The export is written."));
     await core.waitForTurn("claude", s.id, 0, s.lead);
-    expect(lead(s, V(task(s.id, 1).revision))).toContain("The collaboration is finished");
+    expect(lead(s, V(task(s.id, 1).revision))).toContain("Every task of round 1 is finished");
+    expect(lead(s, "## Tested\n- Opened it and tried every page.\n\n## Failed\nnone\n\n## Not tested\nnone\n")).toContain("The collaboration is finished");
     expect(view(s.id).debate).toMatchObject({ status: "done", outcome: "accepted" });
     expect(subjects().filter((x) => x.startsWith("Tasks done"))).toHaveLength(1);
   });
@@ -252,7 +253,7 @@ describe("giving out and dropping", () => {
   it("the plan is refused with every problem in plain words", async () => {
     const s = await team({ most: 3, checker: true });
     const bad = lead(s, `${T("Write the menu export", "Nobody")}\n${T("Draw the demo page", "Demo site", "task 9")}\n${T("Look at everything", "Reviewer", "task 3")}\n${T("One more thing", "Export")}`);
-    for (const words of ['no seat named "Nobody"', '"Export", "Demo site"', "task 2 waits for task 9, which doesn't exist", 'no seat named "Reviewer"', "task 3 can't wait for itself", "this session can have 3 tasks"]) expect(bad).toContain(words);
+    for (const words of ['no seat named "Nobody"', '"Export", "Demo site"', "task 2 waits for task 9, which doesn't exist", 'no seat named "Reviewer"', "task 3 can't wait for itself", "this round can have only 3 more"]) expect(bad).toContain(words);
     expect(view(s.id).tasks).toHaveLength(0);
   });
 
@@ -429,6 +430,12 @@ describe("the rules by themselves", () => {
     expect(wrong(T("Write the first new part").replace("## Task", "## Task 7"))).toContain("its number here is 3");
     expect(wrong(T("Write the first new part", "", "the export"))).toContain("'Waits for' must name tasks by number");
     expect([isPlan(T("x")), isPlan(V("")), isPlan("## Drop\n1"), isPlan("hello")]).toEqual([true, false, true, false]);
+  });
+
+  it("a seat named in another alphabet isn't taken for no seat", () => {
+    const g = { ...f, seats: [...f.seats, { key: "c", label: "Экспорт" }] };
+    expect(parsePlan(T("Write the first new part", "Экспорт"), g).tasks[0].seat).toBe("c");
+    expect(() => parsePlan(T("Write the first new part", "Другой"), g)).toThrow('no seat named "Другой"');
   });
 
   it("reads a review with new tasks in it", () => {

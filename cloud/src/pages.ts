@@ -17,7 +17,7 @@ type Maybe<T> = T | Promise<T>;
 export type BoardApi = {
   [K in "signInLocked" | "wrongPassword" | "rightPassword" | "sessionOk" | "isTeammate" | "myClients" | "listView" | "topic" | "sendTest"
     | "contextsView" | "deleteContextAs" | "grantsViewAs" | "newCheckKey" | "checkKeyMade" | "decideWriteAs" | "revokeAs" | "debateView" | "comment"
-    | "control" | "answerAs" | "decideSteps" | "person" | "clients" | "teamView" | "addClient" | "renameClient" | "invite" | "setRole" | "remove"
+    | "control" | "answerAs" | "setRoundsAs" | "decideRoundAs" | "decideSteps" | "person" | "clients" | "teamView" | "addClient" | "renameClient" | "invite" | "setRole" | "remove"
     | "signInFor" | "signInLink" | "linkInfo" | "useLink" | "updatePerson" | "email" | "fileForPage" | "shareFileFromForm" | "deleteDebateAs" | "setSeatAs" | "setDirectAs" | "sendOnAs" | "undoJobAs" | "acceptAnywayAs" | "makeWorkerKeyAs" | "removeWorkerAs" | "freeSeatAs" | "sendBackAs" | "checkAs"
     | "agentsView" | "makeAgentKey" | "projectsAs" | "addProjectAs" | "projectViewAs" | "setListAs" | "addHandAs" | "removeActionAs" | "setProjectAs" | "addSeatAs"
     | "makeRunnerKeyAs" | "removeRunnerAs" | "revokeAgentKey"]: (...args: any[]) => Maybe<any>; // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -240,7 +240,7 @@ export async function boardPages(request: Request, b: BoardApi, password: string
     const view = r.kind === "invalid" ? await b.debateView(on[1], uid) : null;
     return view ? debatePage(view, (r as { message: string }).message) : failed(r, owner, `/d/${on[1]}`);
   }
-  const m = path.match(/^\/d\/(d[0-9a-f]{8})(\/live|\/stop|\/pause|\/resume|\/finalize|\/note|\/comment|\/approve|\/decline|\/answer)?$/);
+  const m = path.match(/^\/d\/(d[0-9a-f]{8})(\/live|\/stop|\/pause|\/resume|\/finalize|\/note|\/comment|\/approve|\/decline|\/answer|\/rounds?)?$/);
   if (!m) return notFound(owner);
   const [, id, action] = m;
   if (request.method === "POST" && action && action !== "/live") {
@@ -248,6 +248,9 @@ export async function boardPages(request: Request, b: BoardApi, password: string
     let r: PageResult;
     if (action === "/note" || action === "/comment") r = await b.comment(uid, id, String(form.get("text") ?? ""), base);
     else if (action === "/approve" || action === "/decline") r = await b.decideSteps(uid, id, action === "/approve", String(form.get("note") ?? ""), base, Number(form.get("task")) || 0);
+    else if (action === "/rounds") r = await b.setRoundsAs(uid, id, Number(form.get("rounds")) || 0, base);
+    else if (action === "/round") r = ["more", "finish"].includes(String(form.get("choice"))) ? await b.decideRoundAs(uid, id, form.get("choice") === "more", Number(form.get("round")) || 0, base)
+      : { ok: false, kind: "invalid", message: "Choose one more round or finish." };
     else if (action === "/answer") r = await b.answerAs(uid, id, Number(form.get("task")) || 0, Number(form.get("question")) || 0, String(form.get("text") ?? ""), base);
     else r = await b.control(uid, id, action.slice(1) as "stop", base);
     if (!r.ok) {

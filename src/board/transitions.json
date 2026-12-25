@@ -28,7 +28,8 @@
     "tasks": [
       "accepted",
       "stopped",
-      "task_limit"
+      "task_limit",
+      "not_passed"
     ]
   },
   "triggers": {
@@ -118,7 +119,7 @@
         "tasks"
       ],
       "guard": "task_outcome",
-      "why": "The lead accepted the last task, stopped, or reached the task limit."
+      "why": "The lead accepted the last task, stopped, or reached the task limit. With rounds: nothing failed in the last test, or the user chose to finish although something did (not_passed)."
     },
     "needs_approval": {
       "from": [
@@ -172,7 +173,7 @@
       "modes": [
         "tasks"
       ],
-      "why": "A session with several tasks at once shows the status of its tasks together: working while any of them can go on, and otherwise what they wait for."
+      "why": "A session with several tasks at once shows the status of its tasks together: working while any of them can go on, and otherwise what they wait for. After the last round it waits for the user: one more round, or finish."
     },
     "to_review": {
       "from": [

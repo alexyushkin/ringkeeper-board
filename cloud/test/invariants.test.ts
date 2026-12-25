@@ -28,6 +28,7 @@ const TEXTS: Record<string, string> = shared.texts;
 const CLIENT: { id: string; name: string } = shared.client ?? { id: "", name: "" };
 const CONNECTIONS: Record<string, string> = shared.connections ?? {};
 const SCENARIOS: { name: string; boards: string[]; repeat?: number; steps: Step[] }[] = shared.scenarios.filter((s: { boards: string[] }) => s.boards.includes("cloud"));
+const WORKS = "## Tested\n- Opened it and tried every page.\n\n## Failed\nnone\n\n## Not tested\nnone\n";
 const PASSWORD = "board-test-password";
 const ORIGIN = "https://board.example.test";
 const NEVER = neverPairs();
@@ -69,7 +70,9 @@ class Board {
 
   private sql: Sql;
 
-  constructor(seed: number) {
+  /** rounds: the Python board has none yet, so these scenarios end with their last task. Without rounds a session here is
+   * one from before them and must do exactly that. */
+  constructor(seed: number, private rounds = true) {
     this.seed = seed * 7919 + 17;
     // The clock moves a millisecond every time it is read, so a write and a revocation are always ordered.
     this.sql = memory();
@@ -249,6 +252,10 @@ class Board {
       const text = c.openDebate(step.app, { title: `Debate ${step.open}`, brief: BRIEF, mode: step.mode, maxRounds: step.rounds, project: step.project, chat: step.chat, client: step.client, otherApp, otherLabel: step.other_label });
       const id = text.match(/(d[0-9a-f]{8}) started/)![1];
       this.debates[step.open] = id;
+      if (!this.rounds) {
+        const { rounds: _, ...before } = c.debateView(id)!.debate.settings;
+        this.sql("UPDATE debates SET settings_json = ? WHERE id = ?", JSON.stringify(before), id);
+      }
       this.seats[step.open] = { debate: id, app: step.app, handle: this.handleIn(text) };
       return text;
     }
@@ -262,7 +269,11 @@ class Board {
     if (label) {
       const seat = this.seats[label];
       const id = step.debate ? this.debates[step.debate] : seat.debate;
-      if (step.post) return c.postTurn(seat.app, id, TEXTS[step.text], seat.handle);
+      if (step.post) {
+        const said = await c.postTurn(seat.app, id, TEXTS[step.text], seat.handle);
+        // With rounds, the lead's test follows the last task and finds nothing wrong (rounds.test.ts covers the rest).
+        return /next you test the real product/.test(said) ? c.postTurn(seat.app, id, WORKS, seat.handle) : said;
+      }
       if (step.wait && !step.wait_seconds) return c.waitForTurn(seat.app, id, 0, seat.handle);
       if (step.wait) {
         // A wait that holds: the board sleeps in real time, so the test clock moves meanwhile, four times as fast,
@@ -404,7 +415,7 @@ class Board {
     if (want.outcome) expect(d.outcome, where).toBe(want.outcome);
     if (want.status_text) expect(this.core.getStatus(id), where).toContain(want.status_text);
     if (want.status_text_not) expect(this.core.getStatus(id), where).not.toContain(want.status_text_not);
-    if (want.turns !== undefined) expect(turns.length, where).toBe(want.turns);
+    if (want.turns !== undefined) expect(turns.filter((x) => x.kind !== "test").length, where).toBe(want.turns);
     if (want.conclusions !== undefined) expect(turns.filter((t) => t.kind === "conclusion").length, where).toBe(want.conclusions);
     if (want.signoffs !== undefined) expect(turns.filter((t) => t.kind === "signoff").length, where).toBe(want.signoffs);
     if (want.superseded !== undefined) expect(turns.filter((t) => t.superseded).length, where).toBe(want.superseded);
@@ -565,7 +576,8 @@ describe.skipIf(!present)("shared handoff scenarios on the cloud board", () => {
   for (const scenario of SCENARIOS) {
     for (let run = 0; run < (scenario.repeat ?? 1); run++) {
       it(`${scenario.name} #${run}`, async () => {
-        const board = new Board(run);
+        // Half of the runs have rounds. Ending at the task limit is only for sessions without them.
+        const board = new Board(run, run % 2 === 0 && !scenario.steps.some((x) => x.expect?.outcome === "task_limit"));
         for (const [i, step] of scenario.steps.entries()) {
           try {
             await board.do(step);

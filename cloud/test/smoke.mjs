@@ -291,6 +291,31 @@ All three priced; the spend is the user's call.
   check(w3.state === "work" && w3.turn.includes("Show the export"), "once task 1 is accepted, task 3 starts");
   const three = await (await page(`/d/${sid}`)).text();
   check(three.includes("Show the export on the demo page") && three.includes("Write the export"), "the session page lists the tasks");
+  // Every task finished: the lead tests, what failed is round 2, and after the last round the user chooses on the page.
+  const form = (o) => ({ method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(o) });
+  const review = async () => {
+    const got = await call(claude, "wait_for_turn", { debate_id: sid, handle: leads });
+    return call(claude, "post_turn", { debate_id: sid, handle: leads, content: `## Reviewed\n${got.text.match(/## Reviewed\n(v\d+-[0-9a-f]{12})/)?.[1]}\n\n## Verdict\naccept\n\n## Notes\nMeets the criteria.\n` });
+  };
+  const tested = (failed, more = "") => call(claude, "post_turn", { debate_id: sid, handle: leads, content: `## Tested\n- Opened the demo page and pressed Download.\n\n## Failed\n${failed}\n\n## Not tested\nnone\n${more}` });
+  for (const [i, w] of [[1, w3], [1, null], [0, null]]) {
+    const has = w ?? await ask(i, "next", { state: "idle", commands: [] });
+    if (has.state === "work") { await ask(i, "post", { step: has.step, content: answer }); await review(); }
+  }
+  const toTest = await call(claude, "wait_for_turn", { debate_id: sid, handle: leads });
+  check(toTest.text.includes("test the real product yourself") && toTest.text.includes("## Failed"), "once every task is finished, the lead is asked to test");
+  check((await page(`/d/${sid}/rounds`, form({ rounds: "2" }))).status === 303, "the user sets the most rounds to 2");
+  const redo = await tested("- The Download button does nothing.", "\n## Task\nMake the Download button on the made-up demo page work.\n\n## For\nExport\n\n## Acceptance criteria\n- It downloads the file\n");
+  check(redo.text.includes("Round 2 starts."), "what failed starts round 2");
+  const fix = await ask(0, "next", { state: "idle", commands: [] });
+  check(fix.state === "work" && fix.turn.includes("Make the Download button"), "the worker gets the fix");
+  await ask(0, "post", { step: fix.step, content: answer });
+  await review();
+  check((await tested("- The file has no prices.")).text.includes("the board asked the user"), "after the last round the board asks the user");
+  const choice = await (await page(`/d/${sid}`)).text();
+  check(choice.includes("One more round</button>") && choice.includes("The file has no prices."), "the page shows what failed and the choice");
+  check((await page(`/d/${sid}/round`, form({ round: "2", choice: "more" }))).status === 303, "the user allows one more round");
+  check((await call(claude, "wait_for_turn", { debate_id: sid, handle: leads })).text.includes("The user allowed another round"), "the lead gives out its tasks");
   await page(`/d/${sid}/stop`, { method: "POST" });
   check((await ask(0, "next", { state: "idle", commands: [] })).state === "over", "Stop reaches the workers");
 
