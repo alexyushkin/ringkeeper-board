@@ -44,7 +44,7 @@ export const things = (n: number) => (n === 1 ? "1 thing" : `${n} things`);
 
 const TEST_SECTIONS = ["Tested", "Failed", "Not tested"];
 /** Only a plain "none" counts as nothing: "nothing loads" and "none of the links work" are failures. */
-const NOTHING = /^\W*$|^\W*(?:none|n\/a|nothing|no failures?|nothing failed)\s*(?:$|[,.;:()–—-])/i;
+const NOTHING = /^[^\p{L}\p{N}]*$|^[^\p{L}\p{N}]*(?:none|n\/a|nothing|no failures?|nothing failed)\s*(?:$|[,.;:()–—-])/iu;
 
 export const TEST_FORMAT = `## Tested
 - (what you tried on the real product, and what you saw)

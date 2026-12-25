@@ -93,7 +93,7 @@ export function answeredIn(text: string): { task: number; n: number } | null {
 }
 
 /** A source that is no source: the lead's own view, or nothing. */
-const NO_SOURCE = /^\W*(none|nothing|nowhere|n\/a|unknown|not sure)?\W*$|^\W*(i (think|guess|assume|believe)|(it'?s |this is |that'?s )?(just )?(my|own) (own )?(judg|opinion|guess|view|assum|choice|decision|recommend|experience|knowledge))/i;
+const NO_SOURCE = /^[^\p{L}\p{N}]*(none|nothing|nowhere|n\/a|unknown|not sure)?[^\p{L}\p{N}]*$|^[^\p{L}\p{N}]*(i (think|guess|assume|believe)|(it'?s |this is |that'?s )?(just )?(my|own) (own )?(judg|opinion|guess|view|assum|choice|decision|recommend|experience|knowledge))/iu;
 
 /** The lead's answer, or its reason to pass the question on: kind says which. */
 export function parseAnswer(text: string): Parsed & { kind: "answer" | "passed" } {

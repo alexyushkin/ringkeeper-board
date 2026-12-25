@@ -441,5 +441,6 @@ describe("reading the posts", () => {
     expect(() => parseAnswer(`${ANSWER(1, 1)}\n## Pass to the user\nNot sure.`)).toThrow("not both");
     expect(() => parseQuestion("## Question\nWhy?")).toThrow("too short");
     expect(parseAnswer(ANSWER(1, 1, "Yes.", "Nothing in the brief says no, but the user's words in this chat do: use cents.")).kind).toBe("answer");
+    expect(parseAnswer(ANSWER(1, 1, "Да.", "Бриф, решения")).kind).toBe("answer");
   });
 });

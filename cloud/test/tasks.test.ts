@@ -432,6 +432,12 @@ describe("the rules by themselves", () => {
     expect([isPlan(T("x")), isPlan(V("")), isPlan("## Drop\n1"), isPlan("hello")]).toEqual([true, false, true, false]);
   });
 
+  it("a seat named in another alphabet isn't taken for no seat", () => {
+    const g = { ...f, seats: [...f.seats, { key: "c", label: "Экспорт" }] };
+    expect(parsePlan(T("Write the first new part", "Экспорт"), g).tasks[0].seat).toBe("c");
+    expect(() => parsePlan(T("Write the first new part", "Другой"), g)).toThrow('no seat named "Другой"');
+  });
+
   it("reads a review with new tasks in it", () => {
     const got = parseLeadReview(V("v2-1a2b3c4d5e6f", "accept", T("Write the next part", "Demo site")), f);
     expect([got.revision, got.sections.Verdict, got.plan.tasks.map((x) => x.seat)]).toEqual(["v2-1a2b3c4d5e6f", "accept", ["b"]]);

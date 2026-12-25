@@ -366,6 +366,10 @@ describe("reading a test", () => {
     for (const bad of ["None of the links work", "Nothing loads on a phone", "No prices in the file"]) expect(parseTest(TEST([bad], FIX), f, false).openIssues).toEqual([bad]);
     expect(parseTest("## Tested\nOpened the page.\n\n## Failed\nThe button does nothing.\nNo prices.\n", f, true).openIssues).toEqual(["The button does nothing.", "No prices."]);
   });
+  it("a failure written in another alphabet is a failure", () => {
+    for (const bad of ["Кнопка не работает", "ボタンが動かない"]) expect(parseTest(TEST([bad]), f, true).openIssues).toEqual([bad]);
+    expect(parseTest("## Tested\n- Открыл страницу\n\n## Failed\nnone\n", f, true).openIssues).toEqual([]);
+  });
   it("refuses a test that leaves the board guessing", () => {
     const no = (text: string, last = false) => { try { parseTest(text, f, last); return ""; } catch (e) { expect(e).toBeInstanceOf(FormatError); return (e as Error).message; } };
     expect(no("## Tested\nnone\n\n## Failed\nnone\n")).toContain("say what you tried");

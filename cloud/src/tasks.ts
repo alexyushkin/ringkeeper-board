@@ -69,8 +69,9 @@ export const taskList = (ts: { n: number }[]) => {
 export const PLAN_SECTIONS = ["Task", "For", "Waits for", "Context", "Acceptance criteria", "Limits", "Drop", "Start anyway"];
 const TASK_HEAD = /^\s*#{1,4}\s+\**\s*task(?:\s+#?(\d+))?\**\s*:?\s*$/i;
 const PLAN_HEAD = /^\s*#{1,4}\s+\**\s*(?:task(?:\s+#?\d+)?|drop|start anyway)\**\s*:?\s*$/i;
-const EMPTY = /^\W*(none|n\/a)?\W*$/i;
-const NONE = /^\W*$|^\W*(none|nothing|no|n\/a)\b(?!\s+of\b)/i;
+// Letters of any alphabet count as words, so nothing written in another language is taken for "none".
+const EMPTY = /^[^\p{L}\p{N}]*(none|n\/a)?[^\p{L}\p{N}]*$/iu;
+const NONE = /^[^\p{L}\p{N}]*$|^[^\p{L}\p{N}]*(none|nothing|no|n\/a)\b(?!\s+of\b)/iu;
 
 /** The format of one task when the session has several seats that can do one; repeated for each task. */
 export const PLAN_FORMAT = `## Task
