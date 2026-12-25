@@ -73,6 +73,8 @@ The lead can test only what it can reach. Something that has to be published fir
 
 This works on all three boards. Sessions opened before this version finish the old way.
 
+To see a whole project first with nothing real, run `uv run python scripts/round_practice.py`: two workers side by side, a question, an approval, a test that fails and a second round, with a stand-in for Claude Code, in about a minute.
+
 ### Give each chat a job
 
 A task session can have more than two seats (up to eight, unless you change `MAX_SEATS`, or `BOARD_MAX_SEATS` on the Docker board), and each seat's job is whatever you tell it, in your own words. No list of roles: "review every result against the spec", "fact-check every claim with real sources", "edit for plain English" or "translate to Russian" all work, and so does a job nobody thought of.

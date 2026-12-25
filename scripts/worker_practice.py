@@ -95,6 +95,8 @@ class Line:
 
 
 class Practice:
+    seat = "Site code"
+
     def __init__(self, base: str, password: str, tmp: Path):
         self.base, self.tmp, self.worker = base, tmp, None
         self.web = httpx2.Client(base_url=base, timeout=20, headers={"Origin": base})
@@ -138,7 +140,7 @@ class Practice:
         self.cc.mkdir()
         self.home.mkdir()
         opened = self.lead("open_debate", title="Practice: spring menu", brief=BRIEF, mode="tasks", other_app="claude",
-                           other_label="Site code")
+                           other_label=self.seat)
         self.id = re.search(r"\bd[0-9a-f]{8}\b", opened).group(0)
         self.handle = re.search(r"\bh-[0-9a-f]+", opened).group(0)
         seat = re.search(rf"/d/{self.id}/seat/([^/\"]+)/worker\"", self.page(f"/d/{self.id}")).group(1)
