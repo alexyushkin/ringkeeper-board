@@ -403,7 +403,7 @@ Production deploys of the cloud board (`ringkeeper-board` on Cloudflare), newest
 ### 2026-12-25: several workers, questions and rounds on the online board (PRs 31, 32 and 33), board version 9 to 10 (cloud)
 
 - **Live before:** Worker version `cfbdebb7-0e19-4326-8ab8-82dccf6806df`, board version 9.
-- **Deployed:** `main` at `26c06d6`, at 2026-12-25T00:35Z, after the three PRs were merged, as Worker version `12eb1cb8-b41b-419c-adc9-9370142f8096`. Only the online board: the Python board gets the same in a PR of its own.
+- **Deployed:** `main` at `26c06d6`, at 2026-12-25T00:36Z, after the three PRs were merged, as Worker version `12eb1cb8-b41b-419c-adc9-9370142f8096`. Only the online board: the Python board gets the same in a PR of its own.
 - **Checked first:** all four CI checks passed on each PR, and the merged `cloud/` was the same as the tested branch. On a temporary copy (`ringkeeper-board-bench`, deleted afterwards with its sign-in storage), all 93 end-to-end checks passed: at most 4 ms of computing time per request in the Worker and 9 ms in the board's storage, and 12 ms for the update from version 9 to 10.
 - **Checks after the deploy:** `board_migrated` was logged from 9 to 10. The board had no sessions, so there was nothing to copy first. The smoke suite's 4 checks without sign-in passed; made-up keys were refused (401) by `/runner/next`, `/runner/start`, `/runner/done`, `/worker/next`, `/worker/post`, `/agent/mcp` and `/grants/check`; `list_debates` through the real connector answered. The four secrets are still set. The live log had no errors; the storage part took 32 ms at the first real request after the deploy, 15 ms at its first start and at most 5 ms otherwise.
 - **Not checked live:** a real task session with several workers.
