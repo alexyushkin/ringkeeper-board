@@ -432,3 +432,13 @@ Production deploys of the cloud board (`ringkeeper-board` on Cloudflare), newest
 - **Checks after the deploy:** the smoke suite's 4 checks without sign-in passed; made-up keys were refused (401) by `/runner/next`, `/runner/start`, `/runner/done`, `/worker/next`, `/worker/post`, `/agent/mcp` and `/grants/check`; `list_debates` through the real connector answered. The four secrets are still set. The live log, recorded for a few requests a few minutes after the deploy, had no errors and at most 7 ms of computing time. The recording started before the deploy came out empty, so the first requests weren't seen.
 - **Not checked live:** a real task session with several workers.
 - **Roll back the code:** `npx wrangler rollback 12eb1cb8-b41b-419c-adc9-9370142f8096` (in `cloud/`).
+
+### 2026-12-25: a project's saved setup, and rounds from one sentence (PR 36), board version 10 to 11 (cloud)
+
+- **Live before:** Worker version `1fce9050-2aac-4ff4-9812-e472264577e9`, board version 10, no sessions.
+- **Deployed:** `main` at `14af614`, at 2026-12-25T03:26Z, after PR 36 was merged, as Worker version `e9a59ba7-f2a3-4418-a14d-8fcde1115f41`. Only the online board: the Python board gets the same in a PR of its own.
+- **Checked first:** all four CI checks passed on the PR, and the merged `cloud/` was the same as the tested branch. On a temporary copy (`ringkeeper-board-bench`, deleted afterwards with its sign-in storage), a debate and a task session begun on the version before went on after the update, and all end-to-end checks passed, with two rounds started from a saved setup: at most 7 ms of computing time per recorded request in the Worker and 9 ms in the board's storage.
+- **Checks after the deploy:** the smoke suite's 4 checks without sign-in passed; made-up keys were refused (401) by `/runner/next`, `/runner/start`, `/runner/done`, `/worker/next`, `/worker/post`, `/agent/mcp` and `/grants/check`; `list_debates` through the real connector answered. The four secrets are still set. The live log had 39 events and no errors: at most 10 ms in the Worker and 14 ms in the storage part.
+- **Not seen:** the `board_migrated` line, on the copy or live, because the log missed it.
+- **Not checked live:** the setup on the project page (needs the owner's sign-in), and a round with real chats and a real worker. Chat apps keep an old list of tools until their connection is refreshed, so `start_round` may be missing there at first.
+- **Roll back the code:** `npx wrangler rollback 1fce9050-2aac-4ff4-9812-e472264577e9` (in `cloud/`). The old code ignores the new columns, but it doesn't know lasting worker keys, so stop any session started from a setup first.
