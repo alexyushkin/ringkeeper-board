@@ -90,7 +90,7 @@ def cmd_status(args, s: Settings) -> int:
         print(f"There is no debate with id '{args.id}'.", file=sys.stderr)
         return 2
     turns = store.turns(d.id)
-    st = next_step(d, turns)
+    st = None if d.settings.per_task else next_step(d, turns)
     print(f"{d.id}: {d.title}\nStatus: {summary_line(d)}")
     done = [t for t in turns if t.kind == "turn"]
     if done:
@@ -102,6 +102,10 @@ def cmd_status(args, s: Settings) -> int:
     if st:
         print(f"Next: {d.name(st.author)} writes the {st.kind if st.kind != 'turn' else st.role + ' turn'}"
               f" (round {st.round}).")
+    if d.settings.per_task:
+        from board.threads import now_line
+
+        print(now_line(store, d, turns))
     return 0
 
 

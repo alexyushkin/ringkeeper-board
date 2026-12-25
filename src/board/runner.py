@@ -91,7 +91,8 @@ class Runner:
         d = self.store.get_debate(debate_id)
         text = transcript.render(d, self.store.all_turns(debate_id), self.store.comments(debate_id),
                                  self.store.tool_calls(debate_id), self.store.checks(debate_id),
-                                 self.store.sleep_notes(debate_id), left_out=transcript.blocked(self.store, debate_id))
+                                 self.store.sleep_notes(debate_id), left_out=transcript.blocked(self.store, debate_id),
+                                 tasks=self.store.tasks_of(debate_id))
         path = self.transcript_path(debate_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")

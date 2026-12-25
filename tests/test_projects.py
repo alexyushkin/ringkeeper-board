@@ -12,7 +12,9 @@ from board import approvals, debates, files, live, project_board as pb, seats, t
 from board.debates import DebateError
 from board.projects import action_name, check_asks, parse_ask
 from board.store import OWNER_ID, SCHEMA_VERSION, Store
+from board.threads import threads
 from conftest import GOOD_BRIEF
+from older import before_tasks
 from test_headless import web
 from test_server import board  # noqa: F401  (a fixture)
 
@@ -112,8 +114,8 @@ class Lab:
         return self.store.get_debate(self.id).status
 
     def lead_hears(self):
-        d, turns = self.store.get_debate(self.id), self.store.turns(self.id)
-        return pb.decided_text(self.store, d, turns, d.origin)
+        th = threads(self.store, self.store.get_debate(self.id))[-1]
+        return pb.decided_text(self.store, th.d, th.turns, th.d.origin)
 
 
 @pytest.fixture
@@ -493,12 +495,13 @@ def test_the_move_to_version_11_keeps_a_copy_and_the_worker_keys(lab):
         for col in cols:
             conn.execute(f"ALTER TABLE {table} DROP COLUMN {col}")
     conn.execute("DROP TABLE projects")
+    before_tasks(conn)
     conn.execute("UPDATE meta SET value = '10' WHERE key = 'schema_version'")
     conn.commit()
     conn.close()
     store = Store(path, clock=lab.env.clock)
     note = store.migration_note()
-    assert note["from"] == 10 and note["to"] == SCHEMA_VERSION == 11 and "before-v11" in note["backup"]
+    assert note["from"] == 10 and note["to"] == SCHEMA_VERSION == 12 and "before-v12" in note["backup"]
     assert note["worker_keys_kept"] == 1
     st, w = worker_seats.for_key(store, lab.worker)
     assert {k: w[k] for k in before if k not in ("kind", "project_id")} == {

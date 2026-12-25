@@ -17,23 +17,26 @@ from datetime import datetime, timezone
 from board import live, project_board
 from board.brief import Brief
 from board.debates import DebateError
-from board.engine import current_result, open_steps
+from board.engine import current_result
 from board.models import Debate, Seat, Turn
 from board.notify import status_text
 from board.projects import offered
+from board.rounds import last_test
+from board.several import builds_on, is_open
 from board.store import OWNER_ID, Store, new_handle
 from board.team import OWNER, Access, TeamError
+from board.threads import GOING, Thread, open_in, task_words, tasks_in, threads
 from board.transitions import ENDED
 
 PREFIX = "rbw_"
 SEEN_EVERY = 60  # the worker asks about every 15 seconds; the board notes it at most once a minute
 LEASE = 180  # a computer that hasn't asked for this long has let go of the seat's work
-STATES = ("idle", "working", "limit", "failed")
+STATES = ("idle", "working", "queued", "limit", "failed")
 FILE_TEXT = 60_000
 MAX_ANSWER = 60_000
 
 FOR_WORKER = ("Your last message is posted to the board exactly as you write it: put the full text in that format there, "
-              "and nothing else. You have no board tools and nobody to ask.")
+              "and nothing else. You have no board tools, and nobody answers while you work.")
 _CALL = re.compile(r'Then call post_turn with debate_id\s+"[^"]*"\s+and the full text\. Do not stop to ask the user\s+first\.')
 
 
@@ -116,6 +119,8 @@ def line(store: Store, debate_id: str, seat_key: str) -> str:
     if w["state"] == "failed":
         return ("the worker needs you: Claude Code failed 3 times in a row. Look at the worker's window, then start it "
                 "again")
+    if w["state"] == "queued":
+        return "the worker does this next, once another seat's run on that computer is done"
     return "the worker is on it" if w["state"] == "working" else "the worker is connected and waiting"
 
 
@@ -132,15 +137,6 @@ def for_key(store: Store, key: str) -> tuple[Store, dict] | None:
     with store._conn() as c:
         r = c.execute("SELECT user_id FROM debates WHERE id = ?", (w["debate_id"],)).fetchone()
     return store.scoped(r["user_id"] if r else OWNER_ID), w
-
-
-def _step_id(st, turns: list[Turn]) -> str:
-    """What identifies one piece of work, however often it is handed out."""
-    last = turns[-1].id if turns else 0
-    if st.kind == "check":
-        res = current_result(turns)
-        return f"check-{(res.revision if res is not None else '') or last}"
-    return f"{st.kind}-{last}"
 
 
 def _hold(store: Store, w: dict, instance: str, report: dict) -> bool:
@@ -170,8 +166,6 @@ def _hold(store: Store, w: dict, instance: str, report: dict) -> bool:
 
 def worker_next(store: Store, w: dict, instance: str, report: dict | None = None) -> dict:
     """The worker asks for work, and says what it is doing."""
-    from board.tools import now_line
-
     report = report or {}
     d = store.get_debate(w["debate_id"])
     seat = store.seats(d.id).get(w["seat_key"]) if d else None
@@ -195,18 +189,32 @@ def worker_next(store: Store, w: dict, instance: str, report: dict | None = None
         base["commands"] = [a.command for a in project_board.actions(store, p.id)
                             if a.place == "agent" and a.list == "ahead"]
     turns = store.turns(d.id)
-    if d.status not in ("open", "running", "in_review"):
-        return {"state": "wait", **base, "reason": now_line(store, d, turns, store.clock())}
-    st = next((x for x in open_steps(d, turns, now=store.clock()) if x.author == seat.key), None)
-    if st is None:
-        return {"state": "wait", **base, "reason": "Nothing to do yet."}
-    step = _step_id(st, turns)
+    every = threads(store, d, turns)
+    o = next((x for x in open_in(store, d, turns, every) if x.st.author == seat.key), None)
+    if o is None:
+        return {"state": "wait", **base, "reason": _idle_words(store, d, turns, every, seat)}
+    st, th, step = o.st, o.th, o.id
     if report.get("have") == step:
         return {"state": "work", **base, "step": step}
-    turn = _CALL.sub(lambda _: FOR_WORKER, live.task(store, d, st, turns, seat.key))
-    return {"state": "work", **base, "step": step, "turn": turn, "context": _context(store, d, seat, turns),
-            "files": _files(store, d, seat, st, turns),
-            **({"approvals": project_board.told_approvals(store, d, turns)} if p is not None else {})}
+    turn = _CALL.sub(lambda _: FOR_WORKER, live.task(store, th, st, turns, seat.key))
+    return {"state": "work", **base, "step": step, "turn": turn, "context": _context(store, th, seat, turns, every),
+            "files": _files(store, th, seat, st, turns),
+            **({"approvals": project_board.told_approvals(store, th.d, th.turns)} if p is not None else {})}
+
+
+def _idle_words(store: Store, d: Debate, turns: list[Turn], every: list[Thread], seat: Seat) -> str:
+    """Why there is nothing for this seat to do right now."""
+    from board.tools import now_line
+
+    if d.status not in GOING or (not d.settings.per_task and d.status in ("waiting_approval", "flagged")):
+        return now_line(store, d, turns, store.clock())
+    tasks = tasks_in(every)
+    mine = next((th for th in every if th.task is not None and is_open(th.task) and th.task.seat == seat.key), None)
+    if mine is None:
+        return "Nothing to do yet."
+    if len(tasks) > 1 or mine.ask is not None:
+        return f"Task {mine.task.n}: {task_words(store, mine, tasks)}"
+    return mine.d.wait_reason or "Nothing to do yet."
 
 
 def worker_post(store: Store, s, runner, w: dict, instance: str, step: str, content: str) -> dict:
@@ -223,16 +231,14 @@ def worker_post(store: Store, s, runner, w: dict, instance: str, step: str, cont
     if not _hold(store, w, instance, {"state": "working"}):
         return {"status": "busy", "message": "Another computer runs this seat right now."}
     turns = store.turns(d.id)
-    st = (next((x for x in open_steps(d, turns, now=store.clock()) if x.author == seat.key), None)
-          if d.status in ("open", "running", "in_review") else None)
-    if st is None or _step_id(st, turns) != step:
+    if not any(x.st.author == seat.key and x.id == step for x in open_in(store, d, turns)):
         return {"status": "moved", "message": "The session moved on, so this answer wasn't posted."}
     if len(content) > MAX_ANSWER:
         return {"status": "rejected", "message": f"The answer is too long ({len(content)} characters, at most "
                                                  f"{MAX_ANSWER}). Shorten it."}
     before = {t.id for t in turns}
     message = live.post_turn(store, s, runner, "claude", d.id, content,
-                             handle=seat.handle).split("\n\nThis chat's handle for ")[0]
+                             handle=seat.handle, doing=step).split("\n\nThis chat's handle for ")[0]
     if not any(t.author == seat.key and t.id not in before for t in store.turns(d.id)):
         return {"status": "rejected", "message": message}
     with store._conn() as c:
@@ -241,11 +247,38 @@ def worker_post(store: Store, s, runner, w: dict, instance: str, step: str, cont
     return {"status": "posted", "message": message}
 
 
-def _context(store: Store, d: Debate, seat: Seat, turns: list[Turn]) -> str:
+def session_so_far(store: Store, th: Thread, key: str, turns: list[Turn], every: list[Thread]) -> list[str]:
+    """The session's posts for one seat. With several tasks, those of its own tasks and of the ones it builds on come in
+    full, and the others in a line each."""
+    from board.questions import is_ask_post
+    from board.tasks import gist
+
+    def post(t: Turn) -> str:
+        what = live._label(t) if is_ask_post(t) or t.kind == "test" else f"{t.kind} {t.round}"
+        return f"### {t.who} ({what})\n\n{t.content.strip()}"
+
+    tasks = tasks_in(every)
+    if len(tasks) < 2:
+        return [post(t) for t in turns]
+    near = builds_on(th.task) if th.task is not None else []
+    out = []
+    for x in every:
+        if x.task.seat == key or x.task.n in near:
+            out += [post(t) for t in x.posts]
+        else:
+            out.append(f"### Task {x.task.n}, for {x.d.name(x.task.seat)}: {task_words(store, x, tasks)}\n\n"
+                       f"{gist(x.task.text)}")
+    if last_test(turns) is not None:
+        out.append("The lead's last test:\n\n" + post(next(t for t in reversed(turns) if t.kind == "test")))
+    return out
+
+
+def _context(store: Store, th: Thread, seat: Seat, turns: list[Turn], every: list[Thread]) -> str:
     """What a chat would know from joining: the brief, documents and the session so far. The worker shows it to a new
     Claude Code conversation; one that already knows the project gets only its turn."""
+    d = th.d
     docs = "\n\n".join(f"### {x.name}\n\n{x.content}" for x in store.documents(d.id))
-    thread = "\n\n".join(f"### {t.who} ({t.kind} {t.round})\n\n{t.content.strip()}" for t in turns)
+    thread = "\n\n".join(session_so_far(store, th, seat.key, turns, every))
     parts = [f"# Task session: {d.title}",
              f"You hold the seat \"{seat.label}\". {d.name(d.origin)} leads and gives out the work.",
              f"## Brief\n\n{Brief.from_dict(d.brief).to_markdown()}", f"## Focus\n\n{d.focus}" if d.focus else "",
@@ -254,13 +287,14 @@ def _context(store: Store, d: Debate, seat: Seat, turns: list[Turn]) -> str:
     return "\n\n".join(p for p in parts if p)
 
 
-def _files(store: Store, d: Debate, seat: Seat, st, turns: list[Turn]) -> list[dict]:
+def _files(store: Store, th: Thread, seat: Seat, st, turns: list[Turn]) -> list[dict]:
     """The files this step is about: for a check, exactly the versions the result covers; otherwise what was shared
     since this seat last posted."""
     from board.files import held_files, latest_files
 
+    d = th.d
     held = held_files(store, d.id, seat.key)
-    res = current_result(turns) if st.kind == "check" else None
+    res = current_result(th.turns) if st.kind == "check" else None
     if res is not None and res.files:
         found = [store.file_named("debate", d.id, f.key, f.version) for f in res.files]
     else:

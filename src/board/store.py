@@ -18,12 +18,13 @@ from board.grants import Check, Grant
 from board.direct import Direct, can_direct, default_direct, to_direct
 from board.models import (Comment, Debate, DebateSettings, Decision, Document, SavedContext, Seat, SharedFile,
                           ToolCall, Turn)
+from board.several import Task
 from board.transitions import TransitionRefused
 
 if TYPE_CHECKING:
     from board.sleep import Sleep
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 # Every row belongs to one user. A self-hosted board has a single user, the owner, with id 1; rows from
 # before accounts existed belong to the owner too.
@@ -426,6 +427,24 @@ CREATE TABLE IF NOT EXISTS comment_reads (
     shown_at REAL,
     PRIMARY KEY (comment_id, seat_key)
 );
+-- Several tasks at once: each task with its seat, what it waits for and where it stands (several.py).
+CREATE TABLE IF NOT EXISTS session_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    debate_id TEXT NOT NULL REFERENCES debates(id) ON DELETE CASCADE,
+    n INTEGER NOT NULL,
+    round INTEGER NOT NULL DEFAULT 1,
+    seat_key TEXT NOT NULL,
+    waits_json TEXT NOT NULL DEFAULT '[]',
+    state TEXT NOT NULL DEFAULT 'open',
+    outcome TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    turn_id INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    started_at REAL,
+    ended_at REAL,
+    UNIQUE (debate_id, n)
+);
 """
 
 DELIVERY_NOTIFY = "notify"  # the delivery target for the phone notification
@@ -714,6 +733,25 @@ def _add_v11(conn: sqlite3.Connection, upgrading: bool) -> dict | None:
     return {"worker_keys_kept": conn.execute("SELECT COUNT(*) FROM worker_keys").fetchone()[0]}
 
 
+_V12_COLUMNS = {
+    "turns": [("task_id", "INTEGER")],
+    "session_seats": [("handed_step", "TEXT NOT NULL DEFAULT ''")],  # the piece of work this seat was last given
+}
+
+
+def _add_v12(conn: sqlite3.Connection, upgrading: bool) -> dict | None:
+    """Files from schema version 11 and older: several tasks at once, questions and rounds. Sessions from before have no
+    tasks of their own and go on in one line, as they did."""
+    for table, cols in _V12_COLUMNS.items():
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for name, kind in cols:
+            if name not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+    if not upgrading:
+        return None
+    return {"task_sessions_in_one_line": conn.execute("SELECT COUNT(*) FROM debates WHERE mode = 'tasks'").fetchone()[0]}
+
+
 def stored_version(path: Path) -> int | None:
     """The schema version a board file was written with: None for a new or empty file, 0 for one older than
     the version marker."""
@@ -787,10 +825,11 @@ class Store:
             revisions = _add_v9(conn, version is not None and version < 9)
             directs = _add_v10(conn, version is not None and version < 10)
             projects = _add_v11(conn, version is not None and version < 11)
-            if moved is not None or revisions is not None or directs is not None or projects is not None:
+            several = _add_v12(conn, version is not None and version < 12)
+            if any(x is not None for x in (moved, revisions, directs, projects, several)):
                 note = {"from": version, "to": SCHEMA_VERSION, "at": clock(),
                         "backup": str(self.backup) if self.backup else "", **(moved or {}),
-                        "revisions": revisions or {}, **(directs or {}), **(projects or {})}
+                        "revisions": revisions or {}, **(directs or {}), **(projects or {}), **(several or {})}
                 conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (f"migration_v{SCHEMA_VERSION}", json.dumps(note)))
             conn.execute("INSERT OR IGNORE INTO users (id, email, name, created_at) VALUES (?, NULL, 'Owner', ?)",
                          (OWNER_ID, clock()))
@@ -1086,7 +1125,7 @@ class Store:
         d.labels = {r["key"]: r["label"] for r in seats if r["label"]}
         d.labels[USER_KEY] = self.owner_name(c=c)
         if d.mode == "tasks":
-            d.decision = self.decision(d.id, c)
+            d.decision = None if d.settings.per_task else self.decision(d.id, c)  # threads.py: one for each task
             # The seats that must pass results, besides the lead (who reviews anyway) and the worker (who can't
             # pass its own).
             d.checkers = [(r["key"], bool(r["sees_every_version"])) for r in seats if r["must_pass"]
@@ -1329,14 +1368,15 @@ class Store:
             cur = c.execute(
                 """INSERT INTO turns (debate_id, round, author, role, kind, content, agree,
                    open_issues_json, sections_json, tool_log_json, log_path, started_at, finished_at, seat_id,
-                   revision, files_json, stale)
+                   revision, files_json, stale, task_id)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,
-                   COALESCE(?, (SELECT id FROM session_seats WHERE debate_id = ? AND key = ?)),?,?,?)""",
+                   COALESCE(?, (SELECT id FROM session_seats WHERE debate_id = ? AND key = ?)),?,?,?,?)""",
                 (turn.debate_id, turn.round, turn.author, turn.role, turn.kind, turn.content,
                  None if turn.agree is None else int(turn.agree), json.dumps(turn.open_issues),
                  json.dumps(turn.sections), json.dumps(turn.tool_log), turn.log_path,
                  turn.started_at, turn.finished_at, turn.seat_id, turn.debate_id, turn.author,
-                 turn.revision, json.dumps([f.as_dict() for f in turn.files]), int(turn.stale)),
+                 turn.revision, json.dumps([f.as_dict() for f in turn.files]), int(turn.stale),
+                 turn.task_id),
             )
             turn.id = cur.lastrowid
         return turn
@@ -1366,7 +1406,7 @@ class Store:
                  superseded=bool(r["superseded"]), seat_id=r["seat_id"],
                  name=owner if r["author"] == USER_KEY else (r["seat_label"] or ""),
                  revision=r["revision"] or "", files=[FileRef(**f) for f in json.loads(r["files_json"] or "[]")],
-                 stale=bool(r["stale"]))
+                 stale=bool(r["stale"]), task_id=r["task_id"])
             for r in rows
         ]
 
@@ -1618,11 +1658,12 @@ class Store:
                       ("granted" if approve else "declined", name, by, self.clock(), note, turns, debate_id,
                        f"turn:{result_turn_id}"))
 
-    def decision(self, debate_id: str, c: sqlite3.Connection | None = None) -> Decision | None:
-        """The user's latest decision on the steps a task result asked for."""
+    def decision(self, debate_id: str, c: sqlite3.Connection | None = None, posts: set[int] | None = None) -> Decision | None:
+        """The user's latest decision on the steps a task result asked for; with `posts`, on a result among those."""
         with self._use(c) as c:
-            r = c.execute("""SELECT source, state, decided_turns FROM grants WHERE debate_id = ? AND source LIKE 'turn:%'
-                             AND state != 'pending' ORDER BY granted_at DESC, id DESC LIMIT 1""", (debate_id,)).fetchone()
+            rows = c.execute("""SELECT source, state, decided_turns FROM grants WHERE debate_id = ? AND source LIKE 'turn:%'
+                                AND state != 'pending' ORDER BY granted_at DESC, id DESC""", (debate_id,)).fetchall()
+            r = next((x for x in rows if posts is None or int(x["source"][5:]) in posts), None)
             if r is None:
                 return None
             from board.project_board import action_grants
@@ -1944,6 +1985,45 @@ class Store:
             row = c.execute("SELECT handed_revision FROM session_seats WHERE debate_id = ? AND key = ?",
                             (debate_id, key)).fetchone()
         return (row["handed_revision"] or "") if row else ""
+
+    def set_handed_step(self, debate_id: str, key: str, step: str, c: sqlite3.Connection | None = None) -> None:
+        """The piece of work a seat was last given and hasn't posted yet ("" once it did)."""
+        with self._use(c) as c:
+            c.execute("UPDATE session_seats SET handed_step = ? WHERE debate_id = ? AND key = ?", (step, debate_id, key))
+
+    def handed_step(self, debate_id: str, key: str, c: sqlite3.Connection | None = None) -> str:
+        with self._use(c) as c:
+            row = c.execute("SELECT handed_step FROM session_seats WHERE debate_id = ? AND key = ?",
+                            (debate_id, key)).fetchone()
+        return row["handed_step"] if row else ""
+
+    # --- a session's tasks (several.py) -----------------------------------------------------------
+
+    def tasks_of(self, debate_id: str, c: sqlite3.Connection | None = None) -> list[Task]:
+        with self._use(c) as c:
+            self._guard(c, debate_id)
+            rows = c.execute("SELECT * FROM session_tasks WHERE debate_id = ? ORDER BY n", (debate_id,)).fetchall()
+        return [Task(id=r["id"], n=r["n"], round=r["round"], seat=r["seat_key"], waits=json.loads(r["waits_json"]),
+                     state=r["state"], outcome=r["outcome"], text=r["text"], reason=r["reason"], turn_id=r["turn_id"],
+                     created_at=r["created_at"], started_at=r["started_at"], ended_at=r["ended_at"]) for r in rows]
+
+    def add_task(self, debate_id: str, n: int, round_: int, seat: str, waits: list[int], text: str, turn_id: int,
+                 c: sqlite3.Connection | None = None) -> None:
+        with self._use(c) as c:
+            self._guard(c, debate_id)
+            c.execute("""INSERT INTO session_tasks (debate_id, n, round, seat_key, waits_json, text, turn_id, created_at)
+                         VALUES (?,?,?,?,?,?,?,?)""",
+                      (debate_id, n, round_, seat, json.dumps(waits), text, turn_id, self.clock()))
+
+    _TASK_FIELDS = {"state", "outcome", "reason", "waits", "started_at", "ended_at"}
+
+    def update_task(self, task_id: int, c: sqlite3.Connection | None = None, **f) -> None:
+        bad = set(f) - self._TASK_FIELDS
+        if bad:
+            raise ValueError(f"cannot set {bad}")
+        f = {"waits_json" if k == "waits" else k: json.dumps(v) if k == "waits" else v for k, v in f.items()}
+        with self._use(c) as c:
+            c.execute(f"UPDATE session_tasks SET {', '.join(f'{k} = ?' for k in f)} WHERE id = ?", (*f.values(), task_id))
 
     def set_seat(self, debate_id: str, key: str, c: sqlite3.Connection | None = None, **fields) -> None:
         """Make a seat (if there isn't one with this key) and change its fields."""

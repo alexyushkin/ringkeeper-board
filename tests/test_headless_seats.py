@@ -182,3 +182,44 @@ def test_in_a_live_debate_a_seat_that_runs_on_its_own_takes_its_turns_like_a_sta
     [call] = env.calls()
     assert call["agent"] == "codex" and '"push back on every cost"' in call["stdin"]
     assert [t.author for t in env.store.turns(d)] == ["claude", "gpt"]
+
+
+def test_two_seats_that_run_on_their_own_work_side_by_side_and_one_asks_a_question(env):
+    s, store = env.settings, env.store
+    opened = tools.open_debate(store, s, title="Spring menu", brief=BRIEF, documents=None, invite=None, focus="",
+                               max_rounds=None, mode="tasks", client=None, caller_app="claude")
+    d = re.search(r"Task session (d[0-9a-f]{8})", opened).group(1)
+    lead = handle_of(opened)
+    for app, label in (("claude", "Writer"), ("chatgpt", "Allergy desk")):
+        seats.add_seat(store, s, "claude", d, lead, app=app, label=label, job="do your task",
+                       switches={"runs_headless": True}, users_words=f"Bring in a {label} that runs on its own: do your task.")
+
+    def post(text):
+        return live.post_turn(store, s, env.runner, "claude", d, text, handle=lead)
+
+    lead_turn(env, d, lead)
+    tasks = [("Write the spring menu page with six priced items.", "Writer"),
+             ("List the allergens of every item on the menu.", "Allergy desk")]
+    said = post("\n".join(f"## Task\n{what}\n\n## Acceptance criteria\n- complete\n\n## For\n{who}\n\n## Waits for\n- none\n"
+                          for what, who in tasks))
+    assert "Task 1, for Writer: started." in said and "Task 2, for Allergy desk: started." in said
+    assert len(env.runner.headless_due()) == 2
+    env.script(claude=[{"do": "say", "text": "## Question\nShould the prices have cents?\n\n## Why it matters\nThe page "
+                                             "layout depends on it.\n"}],
+               codex=[{"do": "turn"}])
+    env.runner.tick()
+    by_app = {c["agent"]: c["context"] + c["stdin"] for c in env.calls()}
+    assert "six priced items" in by_app["claude"] and "List the allergens" not in by_app["claude"].split("## Task")[-1]
+    assert "List the allergens" in by_app["codex"]
+    assert sorted(t.kind for t in store.turns(d) if t.kind in ("question", "result")) == ["question", "result"]
+    assert env.runner.headless_due() == []  # one waits for an answer, the other for the lead
+    assert "Should the prices have cents?" in lead_turn(env, d, lead)
+    post("## Answers\ntask 1, question 1\n\n## Answer\nYes, with cents.\n\n## Source\nThe brief, summary.\n")
+    env.script(claude=[{"do": "turn"}])
+    env.runner.tick()
+    assert "Yes, with cents." in env.calls()[-1]["context"]
+    for _ in range(2):
+        turn = lead_turn(env, d, lead)
+        rev = re.search(r"## Reviewed\n(v\d+-[0-9a-f]+)", turn).group(1)
+        post(f"## Reviewed\n{rev}\n\n## Verdict\naccept\n\n## Notes\nChecked against the criteria, one by one.\n")
+    assert "## Tested" in lead_turn(env, d, lead)

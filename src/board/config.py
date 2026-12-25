@@ -53,9 +53,9 @@ def _json_object(name: str) -> dict:
 def _seats() -> int:
     raw = (os.environ.get("BOARD_MAX_SEATS") or os.environ.get("MAX_SEATS") or "").strip()
     try:
-        n = int(raw) if raw else 4
+        n = int(raw) if raw else 8
     except ValueError:
-        n = 4
+        n = 8
     return min(max(n, 2), 12)
 
 
@@ -152,7 +152,7 @@ class Settings:
     max_files_mb: float = 1024
 
     # Seats a session may have (the lead, the worker, checkers...), from BOARD_MAX_SEATS or MAX_SEATS. At least 2.
-    max_seats: int = 4
+    max_seats: int = 8
 
     @property
     def db_path(self) -> Path:

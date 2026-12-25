@@ -13,6 +13,7 @@ import pytest
 
 from board import debates, live, team, worker, worker_seats
 from board.store import OWNER_ID
+from older import WORKS
 from test_server import board  # noqa: F401  (board is a fixture)
 from test_worker_seats import open_session, seat_key
 
@@ -93,6 +94,8 @@ def test_a_quiet_seat_gets_its_task_done_and_keeps_one_conversation(lab):
     assert "Work only in the folder" in first["prompt"] and "## Brief" in first["prompt"]
     assert "## Brief" not in second["prompt"] and "summer menu" in second["prompt"]  # it already knows the session
     lab.give(ACCEPT)
+    assert isinstance(w.tick(), float | int)  # not over yet: the lead tests the real product first
+    lab.give(WORKS)
     assert "over" in w.tick()
 
 
@@ -216,7 +219,7 @@ def test_lost_connection_during_a_run_and_a_reply_that_never_arrives(lab):
 
     w.board.next, w.board.post = next_, post
     slept = []
-    w.sleep = lambda n: slept.append(n) or (lab.results() and not w.st.step and lab.give(ACCEPT))
+    w.sleep = lambda n: slept.append(n) or (lab.results() and not w.st.step and (lab.give(ACCEPT), lab.give(WORKS)))
     assert "over" in w.run()
     assert lost and len(lab.calls) == 1 and len(lab.results()) == 1
 

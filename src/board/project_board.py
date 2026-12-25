@@ -20,6 +20,7 @@ from board.projects import (APPROVAL_LASTS, LIST_WORDS, MAX_ACTIONS, OUTCOMES, P
 from board.revision import short_rev
 from board.store import OWNER_ID, Store
 from board.team import NotFound, TeamError
+from board.threads import Thread, thread_with, threads, turn_of
 from board.transitions import ENDED, STATUS_WORDS
 
 PREFIX = "rbr_"  # keys for the runner: each works for one project
@@ -112,13 +113,15 @@ def _now_for(store: Store, g: ActionGrant, c=None) -> Now:
     """How things stand now for an approval: what why_not compares it with."""
     with store._use(c) as c:
         d = store.get_debate(g.debate_id, c=c)
-        here = d if d is not None and d.project_id == g.project_id else None
+        d = d if d is not None and d.project_id == g.project_id else None
+        th = thread_with(store, d, turn_of(g.source), c) if d is not None else None
+        here = th.d if th is not None else None
         # The latest result, and only if it is the very post the approval was asked for: the same text posted again gets
         # the same version id.
-        last = next((t for t in reversed(store.turns(here.id, c=c)) if t.kind == "result"), None) if here else None
+        last = next((t for t in reversed(th.turns) if t.kind == "result"), None) if th else None
         return Now(action=action(store, g.action_id, c) if here else None,
                    revision=last.revision if last is not None and g.source == f"turn:{last.id}" else "",
-                   # A command runs only while the session waits for it; something done by hand is done by the seat's
+                   # A command runs only while its task waits for it; something done by hand is done by the seat's
                    # next turn.
                    waiting=here is not None and (here.status == "waiting_approval"
                                                  or (g.place == "hand" and here.status == "running")),
@@ -217,7 +220,7 @@ def page_set_list(store: Store, user_id: int, project_id: int, action_id: int, t
                   (to, by, store.clock(), a.id))
         _log(store, project_id, by, f'Moved "{a.name}" from "{LIST_WORDS[a.list]}" to "{LIST_WORDS[to]}"', c)
         if to != "ask":
-            _end_unused(store, "action_id = ?", (a.id,), f'The action was moved to "{LIST_WORDS[to]}"', c)
+            end_unused(store, "action_id = ?", (a.id,), f'The action was moved to "{LIST_WORDS[to]}"', c)
         settle_project(store, project_id, c)
 
 
@@ -264,7 +267,7 @@ def _put(store: Store, project_id: int, place: str, name: str, command: str, by:
 
 def _drop(store: Store, a: Action, by: str, c) -> None:
     c.execute("UPDATE project_actions SET removed_at = ? WHERE id = ?", (store.clock(), a.id))
-    _end_unused(store, "action_id = ?", (a.id,), "The action isn't set up any more", c)
+    end_unused(store, "action_id = ?", (a.id,), "The action isn't set up any more", c)
     _log(store, a.project_id, by, f'Took out "{a.name}"', c)
 
 
@@ -305,7 +308,7 @@ def page_set_project(store: Store, user_id: int, debate_id: str, project_id: int
             raise DebateError("Only task sessions belong to a project.")
         if d.status in ENDED:
             raise DebateError("This session has ended.")
-        if d.status == "waiting_approval":
+        if any(th.state == "waiting_approval" for th in threads(store, d, c=c)):
             raise DebateError("Something in this session waits for approval. Decide that first.")
         p = _must(store, user_id, project_id, c) if project_id else None
         if d.project_id == (p.id if p else None):
@@ -314,7 +317,7 @@ def page_set_project(store: Store, user_id: int, debate_id: str, project_id: int
             raise DebateError(f"That project is for {store.client(p.client_id, c=c)['name']}, and this session is for "
                               f"{store.client(d.client_id, c=c)['name']}.")
         c.execute("UPDATE debates SET project_id = ? WHERE id = ?", (p.id if p else None, d.id))
-        _end_unused(store, "debate_id = ?", (d.id,), "The session was moved to another project", c)
+        end_unused(store, "debate_id = ?", (d.id,), "The session was moved to another project", c)
         by = _cap(store.owner_name(c=c))
         store.add_comment(d.id, f"{by} put this session in the project \"{p.name}\". Its lists decide what goes ahead, "
                                 "what waits for approval and what never happens." if p
@@ -393,7 +396,8 @@ def decide_action(store: Store, user_id: int, grant_id: int, approve: bool, note
     with store.tx() as c:
         g = next(iter(action_grants(store, "id = ?", (grant_id,), c)), None)
         d = store.get_debate(g.debate_id, c=c) if g else None
-        if g is None or g.state != "pending" or d is None or d.status != "waiting_approval":
+        th = thread_with(store, d, turn_of(g.source), c) if d is not None else None
+        if g is None or g.state != "pending" or th is None or th.d.status != "waiting_approval":
             raise ApprovalError("That action isn't waiting for your approval any more.")
         problem = changed(g, _now_for(store, g, c))
         if approve and problem:
@@ -401,7 +405,7 @@ def decide_action(store: Store, user_id: int, grant_id: int, approve: bool, note
         now, by = store.clock(), store.owner_name(c=c)
         store.update_grant(g.id, c=c, state="granted" if approve else "declined", scope="once", granted_by=by,
                            granted_by_user=user_id, granted_at=now, note=_one(note)[:1000],
-                           decided_turns=store.turn_count(d.id, c=c), expires_at=now + APPROVAL_LASTS if approve else None)
+                           decided_turns=len(th.turns), expires_at=now + APPROVAL_LASTS if approve else None)
         at = f" at commit {g.commit[:12]}" if g.commit else ""
         store.add_comment(d.id, f"{_cap(by)} {'approved' if approve else 'declined'} \"{g.action}\"{at}, for "
                                 f"{short_rev(g.revision)} ({g.revision}){', once' if approve else ''}.", c=c)
@@ -433,7 +437,7 @@ def _say(store: Store, debate_id: str, text: str, c) -> None:
         store.add_comment(debate_id, text, c=c)
 
 
-def _end_unused(store: Store, where: str, args: tuple, why: str, c) -> None:
+def end_unused(store: Store, where: str, args: tuple, why: str, c) -> None:
     """Ends approvals that weren't used, with the reason."""
     for g in action_grants(store, f"state = 'granted' AND used_at IS NULL AND revoked_at IS NULL AND {where}", args, c):
         store.update_grant(g.id, c=c, revoked_at=store.clock(), revoked_by="the board", revoke_reason=why)
@@ -449,7 +453,7 @@ def settle(store: Store, debate_id: str, c) -> None:
         if g.used_at is None:
             why = why_not(g, _now_for(store, g, c))
             if why:
-                _end_unused(store, "id = ?", (g.id,), why, c)
+                end_unused(store, "id = ?", (g.id,), why, c)
         elif store.clock() - g.used_at > RUN_LOST:
             _finish(store, g, "unknown", None, c)
     after_decision(store, debate_id, False, c)
@@ -464,9 +468,13 @@ def give_up_lost(store: Store, c, where: str = "1", args: tuple = ()) -> None:
         settle(store, g.debate_id, c)
 
 
+# A session, or one of its tasks, waits for the user or the runner. Not while it is paused or over.
+_WAITING = ("(status = 'waiting_approval' OR (status IN ('open', 'running', 'in_review', 'flagged') AND EXISTS (SELECT 1 "
+            "FROM session_tasks t WHERE t.debate_id = debates.id AND t.state = 'waiting_approval')))")
+
+
 def settle_project(store: Store, project_id: int, c) -> None:
-    for (debate_id,) in c.execute("SELECT id FROM debates WHERE project_id = ? AND status = 'waiting_approval'",
-                                  (project_id,)).fetchall():
+    for (debate_id,) in c.execute(f"SELECT id FROM debates WHERE project_id = ? AND {_WAITING}", (project_id,)).fetchall():
         settle(store, debate_id, c)
 
 
@@ -474,8 +482,7 @@ def settle_all(store: Store) -> None:
     """Called by the board's loop: approvals run out, and a command may never report back."""
     with store.tx() as c:
         give_up_lost(store, c)
-        for (debate_id,) in c.execute("SELECT id FROM debates WHERE project_id IS NOT NULL AND status = "
-                                      "'waiting_approval'").fetchall():
+        for (debate_id,) in c.execute(f"SELECT id FROM debates WHERE project_id IS NOT NULL AND {_WAITING}").fetchall():
             settle(store, debate_id, c)
 
 
@@ -487,7 +494,7 @@ def _finish(store: Store, g: ActionGrant, outcome: str, code: int | None, c) -> 
     ended = f" (exit code {code})" if outcome == "failed" and code is not None else ""
     _say(store, g.debate_id, f"\"{g.action}\" {outcome_words(g)}{ended}.", c)
     if outcome != "ok":
-        _end_unused(store, "debate_id = ? AND source = ?", (g.debate_id, g.source),
+        end_unused(store, "debate_id = ? AND source = ?", (g.debate_id, g.source),
                     f"\"{g.action}\" before it didn't finish well", c)
     if outcome == "unknown":
         d = store.get_debate(g.debate_id, c=c)
@@ -497,12 +504,13 @@ def _finish(store: Store, g: ActionGrant, outcome: str, code: int | None, c) -> 
                           urgent=True, c=c)
 
 
-def hands_used(store: Store, debate_id: str, c) -> None:
-    """The seat that asked for something done by hand posted its next result: those approvals are used up."""
+def hands_used(store: Store, th: Thread, c) -> None:
+    """The seat that asked for something done by hand posted that task's next result: those approvals are used up."""
     now = store.clock()
-    c.execute("""UPDATE grants SET used_at = ?, finished_at = ?, outcome = 'ok' WHERE debate_id = ? AND project_id IS NOT NULL AND
-                 command = '' AND state = 'granted' AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?""",
-              (now, now, debate_id, now))
+    for g in action_grants(store, "debate_id = ? AND command = '' AND state = 'granted' AND used_at IS NULL AND revoked_at IS "
+                                  "NULL AND expires_at > ?", (th.d.id, now), c):
+        if any(t.id == turn_of(g.source) for t in th.turns):
+            store.update_grant(g.id, c=c, used_at=now, finished_at=now, outcome="ok")
 
 
 # --- what the seats are told --------------------------------------------------------------------------------------
@@ -704,7 +712,7 @@ def runner_done(store: Store, key: str, grant_id: int, outcome: str, code: int |
             if g.used_at is not None or g.state != "granted":
                 return {"state": "already"}
             # One of the board's own sentences: the runner's text is never shown as it is.
-            _end_unused(store, "id = ?", (g.id,), REFUSED.get(reason, "The runner couldn't prepare it"), c)
+            end_unused(store, "id = ?", (g.id,), REFUSED.get(reason, "The runner couldn't prepare it"), c)
         elif outcome not in OUTCOMES:
             raise DebateError("outcome must be ok, failed, unknown, not_run or refused.")
         elif g.used_at is None:

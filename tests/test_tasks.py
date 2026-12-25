@@ -5,7 +5,9 @@ import asyncio
 import pytest
 
 from board import debates, live, tasks, tools, web
+from board.threads import threads, view_of
 from conftest import GOOD_BRIEF
+from older import WORKS, change_settings
 
 TASK = ("## Task\nBuild the review queue of garage firms with a verified email and a permit signal.\n\n"
         "## Context\nUse the Dec 6 lists.\n\n## Acceptance criteria\n- One row per firm\n- A CLEAR/HOLD reason\n\n"
@@ -56,7 +58,9 @@ def test_lead_assigns_worker_reports_lead_reviews_and_assigns_the_next_task(env)
     post(env, "gpt", d, review(next_task=NEXT))
     assert "Task 2 from the ChatGPT chat" in wait(env, "claude", d) and "first-touch emails" in wait(env, "claude", d)
     post(env, "claude", d, result())
-    done = post(env, "gpt", d, review())  # accept without a next task: finished
+    last = post(env, "gpt", d, review())  # accept without a next task: the round is finished, and the lead tests it
+    assert "Every task of round 1 is finished" in last and "test the real product yourself" in wait(env, "gpt", d)
+    done = post(env, "gpt", d, WORKS)
     assert "collaboration is finished" in done and "2 task(s) assigned, 2 accepted" in done
     assert env.store.get_debate(d.id).status == "done"
     assert env.notifier.sent[-1][0] == "Tasks done: Garage queue"
@@ -82,7 +86,7 @@ def test_the_lead_reviews_first_then_only_accepted_risky_steps_go_to_the_user(en
     assert "sending is the user's call" not in body  # nor the lead's review
     assert "approves or declines on the board page" in wait(env, "gpt", d)  # keeps waiting, doesn't stop
     assert "Nothing was posted" in post(env, "claude", d, result())
-    page = web.thread_page(e, "", "", 4, env.store.turns(d.id))
+    page = web.thread_page(e, "", "", 4, views=[view_of(env.store, th, []) for th in threads(env.store, e)])
     assert "Your approval is needed" in page and "Send the 12 drafts" in page and "/approve" in page
     assert "reviewed the result and accepted it: Drafts meet the criteria" in page
     report = page[:page.index("Approve</button>")]  # the whole report sits above the Approve button
@@ -130,8 +134,10 @@ def test_a_task_can_be_sent_back_twice_then_must_be_accepted_or_stopped(env):
     assert "collaboration is finished" in post(env, "gpt", d, review("stop", "Good enough for now."))
 
 
-def test_the_task_limit_ends_the_session(env):
+def test_the_task_limit_ends_a_session_from_before_rounds(env):
     d = start(env, max_tasks=1)
+    with env.store.tx() as c:
+        change_settings(c, rounds=None)
     post(env, "gpt", d, TASK)
     post(env, "claude", d, result())
     assert "collaboration is finished" in post(env, "gpt", d, review(next_task=NEXT))
@@ -149,7 +155,7 @@ def test_none_with_an_explanation_asks_for_nothing(env):
     post(env, "gpt", d, TASK)
     post(env, "claude", d, result(approval="none (drafts only; sending is left for later, as you asked)"))
     assert env.store.turns(d.id)[-1].open_issues == []
-    assert "collaboration is finished" in post(env, "gpt", d, review())  # accept goes straight through
+    assert "Every task of round 1 is finished" in post(env, "gpt", d, review())  # accept goes straight through
     assert "Approval needed" not in env.notifier.sent[-1][0]
 
 

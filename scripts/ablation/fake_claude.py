@@ -20,6 +20,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 TEXTS = json.loads((ROOT / "shared" / "scenarios.json").read_text(encoding="utf-8"))["texts"]
+# A task session ends with the lead's own test of the real product.
+TEXTS["works"] = "## Tested\n- Opened it and tried every page.\n\n## Failed\nnone\n\n## Not tested\nnone\n"
 
 
 def emit(event: dict) -> None:
@@ -139,7 +141,7 @@ class Chat:
     async def op_loop(self, message: str) -> str:
         focus = self.state.get("focus")
         lead = self.expect.get("mode") == "tasks"
-        candidates = ["task", "accept", "stop"] if lead else ["agree", "conclusion", "signoff"]
+        candidates = ["task", "accept", "works", "stop"] if lead else ["agree", "conclusion", "signoff"]
         last = ""
         for _ in range(60):
             last = await self.call("wait_for_turn", self.with_handle({"debate_id": focus}))

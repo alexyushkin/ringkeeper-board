@@ -31,6 +31,9 @@ const byNumber = (all: Task[], ns: number[]) => ns.map((n) => all.find((t) => t.
 export const waitsOn = (t: Task, all: Task[]) => byNumber(all, t.waits).filter(isOpen);
 /** The tasks it waits for that ended, but not well: it won't start by itself. */
 export const failedWaits = (t: Task, all: Task[]) => byNumber(all, t.waits).filter((x) => !isOpen(x) && x.outcome !== "accepted");
+/** The tasks whose results are shown with this one: those it waited for, and those it was started without waiting for
+ * ("Start anyway"), which are kept as a minus number so nothing waits for them any more. */
+export const buildsOn = (t: Task) => t.waits.map(Math.abs);
 /** Tasks the lead has to decide on, because one they wait for didn't end well. */
 export const stuck = (all: Task[]) => all.filter((t) => t.state === "open" && failedWaits(t, all).length > 0);
 

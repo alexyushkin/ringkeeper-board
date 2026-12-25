@@ -9,6 +9,7 @@ from board import approvals, debates, live, tasks
 from board.grants import Grant, block_message, env_mismatch, env_of, matching, stamp_on
 from board.store import Store
 from conftest import GOOD_BRIEF
+from older import before_tasks
 
 
 def grant(**over) -> Grant:
@@ -131,6 +132,7 @@ def test_old_approvals_become_grants_and_the_old_fields_go(env):
     conn.execute("UPDATE debates SET settings_json = ?, status = 'running', wait_reason = '' WHERE id = ?",
                  (json.dumps(raw), ids[0]))
     conn.execute("ALTER TABLE debates ADD COLUMN allow_writes INTEGER NOT NULL DEFAULT 0")
+    before_tasks(conn)
     conn.execute("UPDATE meta SET value = '4' WHERE key = 'schema_version'")
     conn.commit()
     conn.close()

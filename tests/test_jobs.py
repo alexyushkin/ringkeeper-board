@@ -8,6 +8,8 @@ import pytest
 
 from board import debates, live, seats, team, tools
 from board.store import OWNER_ID
+from board.threads import threads, view_of
+from older import WORKS
 
 BRIEF = {
     "summary": "A made-up bakery, Harbor Bakery, wants a one-page spring menu with prices and allergy notes, written for "
@@ -121,6 +123,7 @@ def test_a_result_reaches_the_lead_only_once_both_checkers_have_passed_it(b):
     assert "Every checker passed it" in b.post("claude", d, PASS, rev)
     assert "checked and passed by Fact-checker and Reviewer" in b.wait("claude", d, lead)
     assert "finished" in b.post("claude", d, ACCEPT, lead)
+    b.post("claude", d, WORKS, lead)
     assert b.status(d) == "done"
 
 
@@ -313,21 +316,21 @@ def test_post_as_me_posts_the_users_exact_words_marked_as_coming_through_that_ch
 
 def test_stops_at_the_seat_limit_with_a_plain_message(b):
     d, lead, _, _, _ = b.team()
+    b.s.max_seats = 4
     with pytest.raises(debates.DebateError, match="already has 4 seats"):
         b.add_seat(d, lead, app="chatgpt", label="Fifth", switches={}, users_words="one more")
 
 
 def test_the_session_page_shows_seats_jobs_and_the_review_card(b):
     from board import web
-    from board.engine import pending_checkers
     from board.transcript import render
 
     d, lead, worker, fact, rev = b.team()
     b.post("claude", d, result(1), worker)
     deb = b.store.get_debate(d)
     turns = b.store.turns(d)
-    html = web.thread_page(deb, render(deb, turns, [], []), "x", turns=turns, seats=list(b.store.seats(d).values()),
-                           pending_checks=pending_checkers(deb, turns), viewer_id=OWNER_ID,
+    html = web.thread_page(deb, web.to_html(render(deb, turns, [], [])), "x", seats=list(b.store.seats(d).values()),
+                           views=[view_of(b.store, th, []) for th in threads(b.store, deb)], viewer_id=OWNER_ID,
                            headless_reason=seats.NO_HEADLESS)
     assert "fact-check every claim with real sources" in html
     assert "Being checked by Fact-checker and Reviewer" in html and "Accept anyway" in html
@@ -339,7 +342,7 @@ def test_max_seats_comes_from_board_max_seats_or_max_seats(monkeypatch):
 
     monkeypatch.delenv("MAX_SEATS", raising=False)
     monkeypatch.delenv("BOARD_MAX_SEATS", raising=False)
-    assert Settings.from_env().max_seats == 4
+    assert Settings.from_env().max_seats == 8
     monkeypatch.setenv("MAX_SEATS", "6")
     assert Settings.from_env().max_seats == 6
     monkeypatch.setenv("BOARD_MAX_SEATS", "3")

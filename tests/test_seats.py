@@ -9,6 +9,7 @@ import pytest
 
 from board import live, tools
 from board.store import SCHEMA_VERSION, Store
+from older import WORKS, before_tasks
 
 BRIEF = {
     "summary": "A made-up garage door company wants more calls from its website. It gets 40 visits a day and 2 calls "
@@ -74,11 +75,13 @@ def test_this_claude_chat_leads_and_a_second_claude_chat_or_claude_code_works(en
     assert "Not posted" not in post(env, "claude", debate_id, RESULT, worker)
     assert "The Claude Code chat's result for task 1" in wait(env, "claude", debate_id, lead)
     assert "finished" in post(env, "claude", debate_id, ACCEPT, lead)
+    post(env, "claude", debate_id, WORKS, lead)
     assert env.store.get_debate(debate_id).status == "done"
     # Each turn points at its seat's id.
     ids = {x.key: x.id for x in env.store.seats(debate_id).values()}
     assert [(t.author, t.seat_id) for t in env.store.turns(debate_id)] == \
-        [("claude", ids["claude"]), ("s2", ids["s2"]), ("claude", ids["claude"])]
+        [("claude", ids["claude"]), ("s2", ids["s2"]), ("claude", ids["claude"]),
+         ("claude", ids["claude"])]  # the last one is the lead's test
 
 
 def test_a_chat_without_a_handle_still_finds_its_seat_by_app(env):
@@ -119,6 +122,7 @@ def test_a_version_7_board_moves_to_seats_with_ids_and_the_session_runs_on(env, 
         UPDATE turns SET seat_id = NULL; UPDATE debates SET partner = '';
         UPDATE meta SET value = '7' WHERE key = 'schema_version';
     """)
+    before_tasks(conn)
     conn.commit()
     conn.close()
     cid = sqlite3.connect(path).execute("SELECT id FROM comments").fetchone()[0]
