@@ -13,12 +13,15 @@ import markdown as md
 from markdown.treeprocessors import Treeprocessor
 
 from board.grants import env_changed, env_label, env_mismatch, person, scope_label, scope_means, stamp
+from board.models import DISPLAY
+from board.now import STATE_WORDS
 from board.projects import LIST_WORDS, PLACE_WORDS, lists_for
+from board.setup import TEXT_WORDS, TEXTS
 from board.transcript import STATUS_WORDS, summary_line
 
 STYLE = """
-:root{--bg:#0b1020;--card:#141a2e;--text:#e8ecf7;--muted:#9aa4bf;--accent:#7c5cff;--cyan:#22d3ee;--line:#26304d}
-@media (prefers-color-scheme: light){:root{--bg:#f6f7fb;--card:#fff;--text:#141a2e;--muted:#5b647d;--line:#e3e6ef}}
+:root{--bg:#0b1020;--card:#141a2e;--text:#e8ecf7;--muted:#9aa4bf;--accent:#7c5cff;--cyan:#22d3ee;--line:#26304d;--bad:#f87171}
+@media (prefers-color-scheme: light){:root{--bg:#f6f7fb;--card:#fff;--text:#141a2e;--muted:#5b647d;--line:#e3e6ef;--cyan:#0e7490;--bad:#b42318}}
 *{box-sizing:border-box}body{margin:0;font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif;background:var(--bg);color:var(--text)}
 header{display:flex;flex-wrap:wrap;align-items:center;gap:.75rem;padding:1rem 1.5rem;border-bottom:1px solid var(--line)}
 header a{color:var(--text);text-decoration:none;font-weight:600}header .sp{flex:1}
@@ -30,7 +33,12 @@ input,select,textarea,button{font:inherit;border-radius:8px;border:1px solid var
 button{background:var(--accent);border:0;color:#fff;cursor:pointer}button.secondary{background:var(--line);color:var(--text)}input[type=file]::file-selector-button{font:inherit;background:var(--line);color:var(--text);border:0;border-radius:6px;padding:.3rem .7rem;margin-right:.6rem;cursor:pointer}
 textarea{width:100%;min-height:4.5rem}.row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}
 .what{display:grid;grid-template-columns:max-content 1fr;gap:.2rem 1rem;margin:.5rem 0}.what dt{color:var(--muted)}.what dd{margin:0}
-button[disabled]{opacity:.45;cursor:not-allowed}.error{color:#f87171}
+button[disabled]{opacity:.45;cursor:not-allowed}.error{color:var(--bad)}button.stop{background:var(--bad);color:var(--bg)}
+.st{font-weight:600;font-size:.85rem;padding:.1rem .6rem;border-radius:99px;border:1px solid var(--line);white-space:nowrap}
+.st.you{background:var(--accent);border-color:var(--accent);color:#fff}.st.working{border-color:var(--cyan)}
+.st.other,.st.quiet,.st.stopped,.st.stopping{color:var(--muted)}code{word-break:break-all}
+details.card>summary{cursor:pointer;font-weight:600}details.card[open]>summary{margin-bottom:.75rem}
+ul.list{list-style:none;padding:0;margin:0}ul.list li{padding:.6rem 0;border-bottom:1px solid var(--line)}
 .thread h2{border-top:1px solid var(--line);padding-top:1rem;margin-top:1.5rem}details{margin:.5rem 0}
 .files{display:grid;grid-template-columns:repeat(auto-fill,minmax(11rem,1fr));gap:.75rem;margin:.5rem 0}
 .file{border:1px solid var(--line);border-radius:10px;padding:.5rem}
@@ -46,6 +54,8 @@ PAGE_CSP = ("default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'u
 FILE_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"
 
 
+H2 = '<h2 style="font-size:1.1rem;margin-top:0">'
+
 # Which board this is ("this PC" on the desktop app), shown after the name on every page; set by build_app.
 LABEL = ""
 
@@ -58,7 +68,7 @@ def page(title: str, body: str, *, signed_in: bool = True, refresh_url: str | No
     script = ""
     if refresh_url:
         script = f"""<script>
-setInterval(async()=>{{const live=document.getElementById("live");if(live&&live.contains(document.activeElement))return;try{{const r=await fetch("{refresh_url}",{{credentials:"same-origin"}});
+setInterval(async()=>{{const live=document.getElementById("live");if(document.hidden||live&&(live.contains(document.activeElement)||[].some.call(live.querySelectorAll("textarea"),x=>x.value!==x.defaultValue)))return;try{{const r=await fetch("{refresh_url}",{{credentials:"same-origin"}});
 if(r.ok){{const el=document.getElementById("live");const t=await r.text();if(el.innerHTML!==t)el.innerHTML=t;}}}}catch(e){{}}}},15000);
 </script>"""
     script += "".join(f'<script src="{html.escape(src)}" defer></script>' for src in scripts)
@@ -394,15 +404,15 @@ def projects_page(projects, clients, error: str = "") -> str:
                      '</li>' for p in projects)
     err = f'<p class="error">{e(error)}</p>' if error else ""
     options = "".join(f'<option value="{c["id"]}">{e(c["name"])}</option>' for c in clients)
-    return page("Projects", f"""<h1>Projects</h1>{err}<p class="muted">A project says what an agent may do by itself, what waits
-for your approval, and what never happens. Put a task session in one on its page.</p>
+    return page("Projects", f"""<h1>Projects</h1>{err}<p class="muted">A project keeps its seats, your rules, and what an agent
+may do by itself, what waits for your approval and what never happens. One sentence in a chat then starts a round.</p>
 <div class="card">{f'<ul>{rows}</ul>' if rows else '<p class="muted">None yet.</p>'}</div>
 <div class="card"><h2 style="font-size:1.1rem;margin-top:0">New project</h2><form method="post" action="/projects"><p class="row">
 <input name="name" placeholder="Name" maxlength="80" required><select name="client" aria-label="Client"><option value="">No
 client</option>{options}</select><button>Add</button></p></form></div>""")
 
 
-def _list_card(v: dict, which: str, note: str) -> str:
+def _list_part(v: dict, which: str, note: str) -> str:
     e, at, rows = html.escape, f"/projects/{v['project'].id}", []
     for a in v["actions"]:
         if a.list != which:
@@ -419,19 +429,126 @@ def _list_card(v: dict, which: str, note: str) -> str:
         rows.append(f'<li><strong>{e(a.name)}</strong> <span class="muted">{e(PLACE_WORDS[a.place])}</span>{command}{off}'
                     f'<div class="muted" style="font-size:.85rem">Set by {e(a.changed_by)}, {stamp(a.changed_at)}</div>'
                     f'<div class="row" style="margin-top:.25rem">{moves}{out}</div></li>')
-    return (f'<div class="card"><h2 style="font-size:1.1rem;margin-top:0">{LIST_WORDS[which]}</h2><p class="muted">{note}</p>'
-            + (f'<ul>{"".join(rows)}</ul>' if rows else '<p class="muted">Nothing here.</p>') + "</div>")
+    return (f'<h3 style="font-size:1rem">{LIST_WORDS[which]}</h3><p class="muted">{note}</p>'
+            + (f'<ul class="list">{"".join(rows)}</ul>' if rows else '<p class="muted">Nothing here.</p>'))
 
 
-def project_page(v: dict, error: str = "", top: str = "") -> str:
-    """One project: its three lists, the runner, its approvals and every change."""
-    e, p = html.escape, v["project"]
-    at = f"/projects/{p.id}"
+TEXT_HINTS = {
+    "rules": ("What every seat should keep to, and decisions already made. The lead answers questions from this.",
+              "Prices are always shown with cents."),
+    "test": ("How the lead tests the real product at the end of a round.",
+             "Open the menu page, press Download, and check the file against the page."),
+    "publish": ("How a finished change goes live, and who does it.",
+                "The site: push main. The booking app: I publish it by hand."),
+    "links": ("Where things are. One per line.", "Live site: https://harbor-bakery.example")}
+HOLDERS = (("worker", "Claude Code on my computer (the worker)"), ("claude", "A Claude chat"), ("gpt", "A ChatGPT chat"),
+           ("grok", "A Grok chat"), ("person", "Me, on the board page"))
 
-    def rows(items: list[str], none: str) -> str:
-        return f'<ul>{"".join(items)}</ul>' if items else f'<p class="muted">{none}</p>'
 
-    has = v["has_runner"]
+def _seat_form(at: str, seat_id: str, s: dict) -> str:
+    """The form for one saved seat; `s`: what it holds now, or what was typed when the board couldn't save it."""
+    e, holder = html.escape, "worker" if s.get("worker", True) else s["app"]
+    picks = "".join(f'<option value="{k}"{" selected" if k == holder else ""}>{words}</option>' for k, words in HOLDERS)
+    wide = 'style="width:100%"'
+    return f"""<form method="post" action="{at}/seat{f"/{e(seat_id)}" if seat_id else ""}"><p><label>Name<input name="label"
+maxlength="60" required value="{e(s.get("label", ""))}" placeholder="Site code" {wide}></label></p>
+<p><label>Who holds it<br><select name="app" {wide}>{picks}</select></label></p>
+<p><label>Job, in your words<textarea name="job" maxlength="1400">{e(s.get("job", ""))}</textarea></label></p>
+<p><label>What it may change<textarea name="may" maxlength="500" style="min-height:3rem"
+placeholder="Only the export package, on its own branch">{e(s.get("may", ""))}</textarea></label></p>
+<p><label>Your name for its folder (only for the worker)<input name="folder" maxlength="60" value="{e(s.get("folder", ""))}"
+placeholder="export package" {wide}></label></p>
+<p style="font-size:.9rem"><label><input type="checkbox" name="must_pass" value="1"{" checked" if s.get("must_pass") else ""}> Must
+pass results (it checks the others' work and gets no tasks)</label></p><p><button>{"Save" if seat_id else "Add seat"}</button></p>
+</form>"""
+
+
+def _setup_part(v: dict, draft: dict) -> str:
+    """The saved setup: the seats, each with its worker, and the user's own texts."""
+    e, at, setup, rows = html.escape, f"/projects/{v['project'].id}", v["setup"], []
+    typed = draft.get("seat")
+
+    def button(action: str, label: str, ask: str = "", quiet: bool = True) -> str:
+        return (f'<form method="post" action="{action}"{_ask_first(ask) if ask else ""}>'
+                f'<button{" class=secondary" if quiet else ""}>{label}</button></form>')
+
+    for s in setup.seats:
+        here, words = f"{at}/seat/{s.id}", v["workers"].get(s.id, "")
+        who = ("me, on the board page" if s.app == "person" else "Claude Code on my computer" if s.worker
+               else f"{DISPLAY[s.app]} chat")
+        key = now = ""
+        if s.worker:
+            now = f'<div style="font-size:.9rem">Now: {e(words or "not connected to your computer yet")}.</div>'
+            key = '<div class="row" style="margin-top:.25rem">' + (
+                button(f"{here}/worker", "New worker key",
+                       f"Make a new worker key for {s.label}? The one it uses now stops working at once.")
+                + button(f"{here}/worker/remove", "End its key", f"End the worker key of {s.label}? The worker on your computer "
+                         "stops working this seat at once.")
+                if words else button(f"{here}/worker", "Connect my computer", quiet=False)) + "</div>"
+        change = typed if typed and typed["id"] == s.id else s.__dict__
+        rows.append(
+            f'<li><strong>{e(s.label)}</strong> <span class="muted">({e(who)}{f", in “{e(s.folder)}”" if s.folder else ""}'
+            f'{", must pass results" if s.must_pass else ""})</span><div>'
+            + (f"Job: “{e(s.job)}”" if s.job else '<span class="muted">No job set.</span>') + "</div>"
+            + (f'<div class="muted" style="font-size:.9rem">May change: {e(s.may)}</div>' if s.may else "") + now + key
+            + f'<details{" open" if change is typed else ""}><summary style="padding:.4rem 0">Change</summary>'
+            + _seat_form(at, s.id, change)
+            + button(f"{here}/remove", "Take it out", f"Take {s.label} out of the setup?"
+                     + (" Its worker key stops working at once." if s.worker else "")) + "</details></li>")
+    fresh = typed if typed and not typed["id"] else {}
+    texts = "".join(
+        f'<p><label><strong>{TEXT_WORDS[n]}</strong> <span class="muted">{TEXT_HINTS[n][0]}</span><textarea name="{n}" '
+        f'placeholder="{e(TEXT_HINTS[n][1])}">{e((draft.get("texts") or setup.texts())[n])}</textarea></label></p>'
+        for n in TEXTS)
+    filled = ", ".join(TEXT_WORDS[n].lower() for n in TEXTS if getattr(setup, n))
+    intro = (f'<p class="muted">Save the seats and your texts once. Then one sentence in a chat starts a round. '
+             f'{e(v["cant_start"])}</p>' if v["cant_start"] else _how_to_start(v["project"].name))
+    return f"""{intro}{f'<ul class="list">{"".join(rows)}</ul>' if rows else ""}
+<details{" open" if fresh or not rows else ""}><summary style="padding:.4rem 0">Add a seat</summary><p class="muted"
+style="font-size:.9rem">The chat that starts the round leads, so it needs no seat here. Neither does an app without agents, such as
+a website builder: add what is done there under “Add something done by hand”.</p>{_seat_form(at, "", fresh)}</details>
+<details{" open" if draft.get("texts") else ""}><summary style="padding:.4rem 0">What every round knows</summary><p class="muted"
+style="font-size:.9rem">{f"Saved: {e(filled)}." if filled else "Nothing saved yet."} Every seat reads this, so leave out passwords
+and keys. It guides the agents but doesn't stop them: the three lists do.</p><form method="post" action="{at}/setup">{texts}<p>
+<button>Save</button></p></form></details><p class="muted" style="font-size:.85rem;margin-bottom:0">Only you can change this, here.
+A session that goes on keeps what it started with.</p>"""
+
+
+def _how_to_start(name: str) -> str:
+    return (f"<p>To start a round, say in the chat that should lead it: <strong>“Start a round on {html.escape(name)}: …”</strong> "
+            "and what you want.</p>")
+
+
+def seat_key_card(v: dict, seat_id: str, key: str, base: str) -> str:
+    """A saved seat's new worker key, shown once, with what to do with it."""
+    e, s = html.escape, v["setup"].seat(seat_id)
+    folder = f" (you call it “{e(s.folder)}”)" if s and s.folder else ""
+    return f"""<div class="card" style="border-color:var(--accent)">{H2}Connect your computer to {e(s.label if s else "the seat")}</h2>
+<p>On the computer with the project, in the Ringkeeper Board folder, run <code>uv run board worker add</code>. It asks for these
+two, and for the folder the agent may work in{folder}:</p><p>Board address: <code>{e(base)}</code></p>
+<p style="overflow-wrap:anywhere">Worker key (shown only now): <code>{e(key)}</code></p><p class="muted">Then start it with
+<code>uv run board worker run</code>. You do this once: the key runs this seat in every round of this project, and nothing else. It
+can't lead, approve or start a round.</p></div>"""
+
+
+def _count(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def project_page(v: dict, error: str = "", top: str = "", opened: str = "", draft: dict | None = None) -> str:
+    """One project: what goes on now, then its setup, its three lists, the runner, its approvals and every change, folded.
+    `opened`: the folded part a button was in. `draft`: what was typed when the board couldn't save it."""
+    e, p, draft = html.escape, v["project"], draft or {}
+    at, has = f"/projects/{p.id}", v["has_runner"]
+
+    def rows(items: list[str], none: str = "None yet.") -> str:
+        return f'<ul class="list">{"".join(items)}</ul>' if items else f'<p class="muted">{none}</p>'
+
+    def fold(name: str, title: str, hint: str, inner: str, is_open: bool = False) -> str:
+        """What is set once and rarely looked at stays folded, with one line on how it stands."""
+        return (f'<details class="card" id="{name}"{" open" if is_open or opened == name else ""}><summary>{title} <span '
+                f'class="muted" style="font-weight:normal">{e(hint)}</span></summary>{inner}</details>')
+
     new_key = _ask_first("Make a new runner key? The one it uses now stops working at once.") if has else ""
     off = (f'<form method="post" action="{at}/runner/remove"{_ask_first("Turn the runner off? Its key stops working at once.")}>'
            '<button class="secondary">Turn it off</button></form>') if has else ""
@@ -439,24 +556,134 @@ def project_page(v: dict, error: str = "", top: str = "") -> str:
                 for x in v["sessions"]]
     approvals = [f'<li><span class="pill">Waiting for you</span> <a href="/d/{e(x["g"].debate_id)}">{e(x["g"].action)}</a></li>'
                  if x["g"].state == "pending" else action_row(x, at, x["title"], True) for x in v["approvals"]]
+    waiting = sum(x["g"].state == "pending" for x in v["approvals"])
     changes = [f'<li>{e(x["what"])} <span class="muted">· {e(x["by"])}, {stamp(x["at"])}</span></li>' for x in v["changes"]]
     client = f'<p class="muted">For {e(v["client"])}</p>' if v["client"] else ""
     err = f'<p class="error">{e(error)}</p>' if error else ""
-    return page(p.name, f"""<h1>{e(p.name)}</h1>{client}{err}{top}
-{_list_card(v, "ahead", "The agent does these without asking, besides work on its own branch.")}
-{_list_card(v, "ask", "Everything new starts here. Each approval is for one exact version and works once.")}
-{_list_card(v, "never", "These can't be asked for or approved.")}
-<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Add something done by hand</h2><p class="muted">For what a person or a
-chat does itself, such as publishing on a website. The board records your approval but can't stop a click there. Commands are
-typed on your computer, not here.</p><form method="post" action="{at}/add"><p class="row"><input name="name"
-placeholder="publish the site" maxlength="60" required><button>Add</button></p></form></div>
-<div class="card"><h2 style="font-size:1.1rem;margin-top:0">The runner</h2><p>Now: {e(v["runner"])}.</p><p class="muted">It runs the
-commands you approve, in your own account, where the agent can't reach it. Your computer has to be on.</p><div class="row">
-<form method="post" action="{at}/runner"{new_key}><button class="secondary">{"New runner key" if has else "Set up the runner"}
-</button></form>{off}</div></div>
-<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Sessions</h2>{rows(sessions, "None yet. Open a task session and pick this project there.")}</div>
-<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Approvals</h2>{rows(approvals, "None yet.")}</div>
-<div class="card"><details><summary>Every change to the lists</summary>{rows(changes, "None yet.")}</details></div>""")
+    seats = len(v["setup"].seats)
+    lists = f"""{_list_part(v, "ahead", "The agent does these without asking, besides work on its own branch.")}
+{_list_part(v, "ask", "Everything new starts here. Each approval is for one exact version and works once.")}
+{_list_part(v, "never", "These can't be asked for or approved.")}
+<h3 style="font-size:1rem">Add something done by hand</h3><p class="muted">For what a person or a chat does itself, such as
+publishing on a website. The board records your approval but can't stop a click there. Commands are typed on your computer, not
+here.</p><form method="post" action="{at}/add"><p class="row"><input name="name" placeholder="publish the site" maxlength="60"
+required><button>Add</button></p></form>"""
+    runner = f"""<p>Now: {e(v["runner"])}.</p><p class="muted">It runs the commands you approve, in your own account, where the agent
+can't reach it. Your computer has to be on.</p><div class="row"><form method="post" action="{at}/runner"{new_key}><button
+class="secondary">{"New runner key" if has else "Set up the runner"}</button></form>{off}</div>"""
+    ask = sum(a.list == "ask" for a in v["actions"])
+    start = (f'<div class="card">{_how_to_start(p.name)}</div>'
+             if v["now"]["session"] is None and not v["cant_start"] else "")
+    return page(p.name, f"""<h1 style="font-size:1.4rem">{e(p.name)}</h1>{client}{err}{top}
+<div id="live">{project_live(v["now"])}</div>{start}
+{fold("setup", "Setup", _count(seats, "seat") if seats else "nothing saved yet", _setup_part(v, draft), bool(v["cant_start"] or draft))}
+{fold("lists", "What agents may do", f"{_count(ask, 'action')} waiting for your approval each time", lists)}
+{fold("runner", "The runner", v["runner"], runner)}
+{fold("sessions", "Sessions", _count(len(sessions), "session"), rows(sessions))}
+{fold("approvals", "Approvals", f"{waiting} waiting for you" if waiting else _count(len(approvals), "approval"), rows(approvals))}
+{fold("changes", "Changes", "to the setup and the lists", rows(changes))}""", refresh_url=f"{at}/live")
+
+
+def _needs(p: dict, at: str) -> list[str]:
+    """The cards of the project page that wait for the user, with their buttons."""
+    v, e = p["session"], html.escape
+    if v is None:
+        return []
+    d, views, rounds = v["debate"], v["views"], v["rounds"]
+    several, asks = len(views) > 1, bool(rounds and rounds.asks)
+    out = [round_card(d, rounds, True, at)]
+    out += [question_card(d, x, True, at) for x in views if x.question is not None and x.question.passed is not None]
+    for x in v["actions"]:
+        if x["g"].state == "pending":
+            t = next((t for t in views if t.approval and f"turn:{t.approval.turn_id}" == x["g"].source), None)
+            out.append(action_card(x, at, True, t.approval.result if t else "", t.title if t and several else ""))
+    out += [request_card(g, at, True) for g in v["requests"]]
+    # A result other seats still check needs nobody yet; one that was flagged, or that the user checks, does.
+    mine = {x.key for x in v["seats"] if x.kind == "person" and x.user_id == v["viewer"]}
+    out += [review_card(d, x, v["seats"], v["viewer"], True, x.title if several else "", at) for x in views
+            if x.question is None and not asks
+            and (x.status == "flagged" or (x.status == "in_review" and mine & set(x.pending_checks)))]
+    stuck = [x for x in p["seats"] if x["now"].ask]
+    if stuck:
+        out.append(f'<div class="card" style="border-color:var(--accent)">{H2}'
+                   + ("A seat needs a hand" if len(stuck) == 1 else f"{len(stuck)} seats need a hand")
+                   + '</h2><ul class="list" style="overflow-wrap:anywhere">'
+                   + "".join(f'<li><strong>{e(x["name"])}</strong> <span class="muted">({e(x["who"])})</span>: '
+                             f'{e(x["now"].words)}</li>' for x in stuck) + "</ul></div>")
+    return [x for x in out if x]
+
+
+def _last_test_card(p: dict) -> str:
+    e, t = html.escape, p["last_test"]
+
+    def listed(xs) -> str:
+        return ('<ul style="overflow-wrap:anywhere">' + "".join(f"<li>{e(x)}</li>" for x in xs) + "</ul>") if xs else ""
+
+    if t is None:
+        return (f'<div class="card">{H2}Last test</h2><p class="muted" style="margin-bottom:0">Nothing was tested yet. The lead '
+                "tests the real product once a round's tasks are done.</p></div>")
+    test, v = t["test"], p["session"]
+    where = "" if v is not None and v["debate"].id == t["id"] else f', in <a href="/d/{e(t["id"])}">{e(t["title"])}</a>'
+    skipped = (f'<p class="muted" style="margin-bottom:.25rem">Not tested:</p>{listed(test.not_tested)}' if test.not_tested
+               else "")
+    tested = (f'<details><summary style="padding:.4rem 0">What was tested</summary>{_said(test.tested)}</details>'
+              if test.tested else "")
+    return (f'<div class="card">{H2}Last test</h2><p><strong>'
+            f'{f"{len(test.failed)} failed" if test.failed else "Nothing failed"}</strong> <span class="muted">· round '
+            f'{test.round}, {stamp(t["at"])}{where}</span></p>{listed(test.failed)}{skipped}{tested}</div>')
+
+
+def _stop_card(p: dict, at: str, paused: bool) -> str:
+    e, v = html.escape, p["session"]
+    running = (f'<p><strong>Still running on your computer:</strong> {e(", ".join(p["running"]))}. You approved it and it '
+               "already started, so Stop doesn't end it.</p>" if p["running"] else "")
+    if v is None:
+        return f'<div class="card">{running}</div>' if running else ""
+    d, go = v["debate"], ""
+    if paused:
+        go = (f'<form method="post" action="{at}/go" style="margin:0"><input type="hidden" name="session" value="{e(d.id)}">'
+              '<button style="width:100%;padding:.8rem">Resume all seats</button></form><p class="muted" '
+              'style="font-size:.85rem;margin-bottom:0">Everything goes on where it stopped. To end the session for good, press '
+              f'Stop on <a href="/d/{e(d.id)}">its own page</a>.</p>')
+    stop = ""
+    if not paused or any(x["status"] != STATUS_WORDS["paused"] for x in p["others"]):
+        sure = _ask_first("Stop all seats? Runs on your computer end within about 15 seconds. The work stays in its folders, and "
+                          "you can go on later.")
+        stop = (f'<form method="post" action="{at}/stop" style="margin:0"{sure}><button class="stop" style="width:100%;'
+                'padding:.8rem">Stop all seats</button></form><p class="muted" style="font-size:.85rem;margin-bottom:0">Runs on '
+                "your computer end within about 15 seconds, and chats get no more work. The work stays, and you can go on "
+                "later. A command you approved that already started still finishes.</p>")
+    return f'<div class="card">{running}{go}{stop}</div>'
+
+
+def project_live(p: dict) -> str:
+    """The part of the project page that says how things stand, for a phone first: what needs the user, what each seat
+    does, the last test, and Stop. It refreshes by itself."""
+    e, at, v = html.escape, f"/projects/{p['project'].id}", p["session"]
+    paused = v is not None and v["debate"].status == "paused"
+    top, now = "", ""
+    if v is None:
+        x = p["last"]
+        last = (f' The last session: <a href="/d/{e(x["id"])}">{e(x["title"])}</a> <span class="pill">{e(x["status"])}</span>'
+                if x else "")
+        now = f'<div class="card">{H2}Now</h2><p style="margin-bottom:0">Nothing is going on.{last}</p></div>'
+    else:
+        d, r, waiting = v["debate"], v["rounds"], _needs(p, at)
+        head = (f"Needs you ({len(waiting)})" if waiting else "Everything is stopped" if paused
+                else "Nothing needs you right now")
+        top = f'<h2 id="needs-you" style="font-size:1.1rem;margin-top:0">{head}</h2>{"".join(waiting)}'
+        seats = "".join(f'<li><div class="row"><strong>{e(x["name"])}</strong><span class="st {x["now"].state}">'
+                        f'{STATE_WORDS[x["now"].state]}</span></div><div class="muted" style="font-size:.9rem;overflow-wrap:'
+                        f'anywhere">{e(x["now"].words)}</div></li>' for x in p["seats"])
+        lead = [x for x in v["views"] if x.question is not None and x.question.passed is None]
+        asked = (f'<details><summary style="padding:.4rem 0">{_count(len(lead), "question")} the lead is looking at</summary>'
+                 + "".join(question_card(d, x, True, at) for x in lead) + "</details>" if lead else "")
+        others = ("<p>Also not finished: " + ", ".join(f'<a href="/d/{e(x["id"])}">{e(x["title"])}</a> ({e(x["status"])})'
+                                                       for x in p["others"]) + ".</p>" if p["others"] else "")
+        which = f": round {r.now} of at most {r.most}" if r is not None else ""
+        now = (f'<div class="card">{H2}{"Stopped" if paused else "Now"}{which}</h2><p style="overflow-wrap:anywhere"><a '
+               f'href="/d/{e(d.id)}">{e(d.title)}</a></p><ul class="list">{seats}</ul>{asked}{others}</div>')
+    return f"{top}{now}{_last_test_card(p)}{_stop_card(p, at, paused)}"
 
 
 def runner_key_card(key: str, base: str) -> str:
@@ -470,7 +697,7 @@ approve:</p><p>Board address: <code>{e(base)}</code></p><p style="overflow-wrap:
 only. It can't approve anything.</p></div>"""
 
 
-def _project_card(d, project, projects, owner: bool) -> str:
+def _project_card(d, project, projects, owner: bool, seats: int = 0) -> str:
     """The Owner puts a task session in a project."""
     e = html.escape
     if d.mode != "tasks" or (project is None and not owner):
@@ -480,14 +707,19 @@ def _project_card(d, project, projects, owner: bool) -> str:
         name = f'<a href="/projects/{project.id}">{e(project.name)}</a>' if owner else e(project.name)
         now = (f'<p>{name}. <span class="muted">Its lists decide what goes ahead, what waits for approval and what never '
                'happens. Seats, jobs and switches change only on this page.</span></p>')
-    if owner and d.status not in ("done", "stopped", "failed"):
+    if owner and d.settings.setup is None and d.status not in ("done", "stopped", "failed"):
         options = "".join(f'<option value="{p.id}"{" selected" if project is not None and p.id == project.id else ""}>'
                           f'{e(p.name)}</option>' for p in projects)
         pick = (f'<form method="post" action="/d/{d.id}/project"><p class="row"><select name="project" aria-label="Project">'
                 f'<option value="0">No project</option>{options}</select><button class="secondary">Save</button></p></form>'
                 if options else '<p class="muted">Not in a project. <a href="/projects">Make one</a> to set what an agent may '
                                 'do by itself and what waits for you.</p>')
-    return (f'<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Project</h2>{now}{pick}</div>' if now or pick else "")
+    save = (f'<form method="post" action="/d/{d.id}/save-setup"'
+            + _ask_first("Copy this session's seats and jobs into the project's setup? Seats there with the same name are changed.")
+            + '><button class="secondary">Save these seats to the project\'s setup</button></form>') \
+        if owner and project is not None and seats > 1 else ""
+    return (f'<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Project</h2>{now}{pick}{save}</div>'
+            if now or pick else "")
 
 
 def _add_seat_form(d, owner: bool) -> str:
@@ -637,7 +869,7 @@ conclusion.</p><form method="post" action="/d/{d.id}/extend"><div class="row">
     if seats:
         panel = seats_panel(d, list(seats), owner, headless_reason, workers, direct, crew, project is not None,
                             {v.seat for v in views if v.n}) + panel
-    panel = rounds_panel(d, rounds, owner) + _project_card(d, project, projects, owner) + panel
+    panel = rounds_panel(d, rounds, owner) + _project_card(d, project, projects, owner, len(seats)) + panel
     delete = (f'<form method="post" action="/d/{d.id}/delete" onsubmit="return confirm(\'Delete this session for good, '
               f'with its files? Approvals stay on record.\')"><p><button class="secondary">Delete this session</button> '
               f'<span class="muted">Deletes its turns, comments, documents and files. Approvals stay on record.</span>'
@@ -679,7 +911,12 @@ def tasks_card(d, views) -> str:
     return (f'<div class="card"><strong>Tasks</strong><ul style="overflow-wrap:anywhere">{"".join(rows)}</ul></div>')
 
 
-def round_card(d, r, owner: bool) -> str:
+def _back(back: str) -> str:
+    """A button pressed on the project page comes back to it."""
+    return f'<input type="hidden" name="back" value="{html.escape(back)}">' if back else ""
+
+
+def round_card(d, r, owner: bool, back: str = "") -> str:
     """After the last round something still failed: the Owner decides."""
     from board.rounds import things
 
@@ -690,7 +927,7 @@ def round_card(d, r, owner: bool) -> str:
         return ('<ul style="overflow-wrap:anywhere">' + "".join(f"<li>{html.escape(x)}</li>" for x in xs) + "</ul>")
 
     def button(choice: str, label: str, attrs: str = "", cls: str = "") -> str:
-        return (f'<form method="post" action="/d/{d.id}/round"{attrs}><input type="hidden" name="round" value="{r.now}">'
+        return (f'<form method="post" action="/d/{d.id}/round"{attrs}>{_back(back)}<input type="hidden" name="round" value="{r.now}">'
                 f'<input type="hidden" name="choice" value="{choice}"><button class="{cls}">{label}</button></form>')
 
     n = len(r.test.failed)
@@ -726,7 +963,7 @@ def rounds_panel(d, r, owner: bool) -> str:
     return f'<div class="card"><strong>Round {r.now} of at most {r.most}</strong><p class="muted">{last}</p>{form}</div>'
 
 
-def question_card(d, v, may: bool) -> str:
+def question_card(d, v, may: bool, back: str = "") -> str:
     """A question a task waits for. The user can answer it at any time: it needs them only once the lead passed it on."""
     e, q = html.escape, v.question
     who, lead, mine = e(d.name(v.seat)), e(d.name(d.origin)), q.passed is not None
@@ -737,7 +974,7 @@ def question_card(d, v, may: bool) -> str:
     passed = (f'<p class="muted" style="margin-bottom:.25rem">{lead} couldn\'t answer it:</p>{_said(q.passed)}'
               if q.passed else "")
     if may:
-        form = (f'<form method="post" action="/d/{d.id}/answer"><input type="hidden" name="task" value="{v.n}"><input '
+        form = (f'<form method="post" action="/d/{d.id}/answer">{_back(back)}<input type="hidden" name="task" value="{v.n}"><input '
                 f'type="hidden" name="question" value="{q.n}"><label style="display:block;margin-top:1rem">Your answer'
                 '<textarea name="text" required maxlength="4000"></textarea></label><p><button>Send the answer</button></p>'
                 '</form><p class="muted" style="font-size:.85rem">Only this task waits for it. An answer approves nothing: '
@@ -749,14 +986,15 @@ def question_card(d, v, may: bool) -> str:
             f'style="margin-bottom:.25rem">Why it matters:</p>{_said(q.why)}{passed}{form}</div>')
 
 
-def review_card(d, v, seats, viewer_id: int | None, can_approve: bool, title: str = "") -> str:
+def review_card(d, v, seats, viewer_id: int | None, can_approve: bool, title: str = "",
+                back_to: str = "") -> str:
     """A result being checked, or flagged for the user: Accept anyway, Send back, and a person seat's own check. Each
     button names the version it was pressed on; the board refuses it if a newer version arrived meanwhile."""
     from board.revision import short_rev
 
     e, pending, revision, version_lines = html.escape, v.pending_checks, v.revision, v.version_lines
     which = f" · version {e(short_rev(revision))}" if revision else ""
-    rev = f'<input type="hidden" name="revision" value="{e(revision)}">'
+    rev = f'{_back(back_to)}<input type="hidden" name="revision" value="{e(revision)}">'
     lines = ('<ul class="muted" style="font-size:.9rem">' + "".join(f"<li>{e(x)}</li>" for x in version_lines)
              + "</ul>") if version_lines else ""
     flagged = v.status == "flagged"
@@ -770,7 +1008,7 @@ def review_card(d, v, seats, viewer_id: int | None, can_approve: bool, title: st
         buttons = (f'<form method="post" action="/d/{d.id}/accept-anyway">{rev}<label>Optional note<textarea name="note" '
                    f'maxlength="1000"></textarea></label><p class="row"><button>Accept anyway</button>{back}</p></form>'
                    '<p class="muted" style="font-size:.85rem">Accept anyway gives the result to the lead now and is '
-                   'logged. Send back returns it to the worker with your note. Stop is below.</p>')
+                   f'logged. Send back returns it to the worker with your note.{"" if back_to else " Stop is below."}</p>')
     check = ""
     if mine is not None:
         check = (f'<form method="post" action="/d/{d.id}/check">{rev}<h3 style="font-size:1rem">Your check, as '
@@ -794,6 +1032,11 @@ def _worker_forms(d, x) -> str:
         return (f'<form method="post" action="{action}"{sure} style="margin:.25rem 0"><button class="secondary">{button}'
                 '</button></form>')
 
+    if x.saved_seat:
+        return (form(f"{at}/remove", "Take it back from the worker", f"Take {label} back from the worker for this session? The "
+                     "seat then waits for a chat.") if x.kind == "worker" else "") + (
+            f'<p class="muted" style="font-size:.9rem">Its worker key is on the <a href="/projects/{d.project_id}">project '
+            'page</a>.</p>' if x.kind == "worker" else "")
     if x.kind == "worker":
         return (form(at, "New worker key", f"Make a new worker key for {label}? The one it uses now stops working at once.")
                 + form(f"{at}/remove", "Take it back from the worker", f"Take {label} back from the worker? Its key stops "

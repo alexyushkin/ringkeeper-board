@@ -19,7 +19,9 @@ def start_debate(store: Store, settings: Settings, *, title: str, brief: Brief |
                  mode: str = "handoff", client: str | None = None, focus: str = "",
                  documents: list[Document] | None = None, max_rounds: int | None = None,
                  turn_interval: int | None = None, turn_timeout: int | None = None,
-                 claude_effort: str | None = None, codex_effort: str | None = None, partner: str = "") -> Debate:
+                 claude_effort: str | None = None, codex_effort: str | None = None, partner: str = "",
+                 project=None, setup: dict[str, str] | None = None, c=None) -> Debate:
+    """`project`, `setup`: a round of a project (project_setup.start_round), and the user's saved texts it starts with."""
     if origin not in AUTHORS:
         raise DebateError("origin must be 'claude', 'gpt' or 'grok'.")
     if mode == "handoff" and origin not in BACKGROUND_APPS:
@@ -30,7 +32,8 @@ def start_debate(store: Store, settings: Settings, *, title: str, brief: Brief |
     if not title.strip():
         raise DebateError("The debate needs a short title.")
     b = brief if isinstance(brief, Brief) else Brief.from_dict(brief)
-    validate(b)
+    if setup is None:  # the board writes a round's brief itself, from what the user said
+        validate(b)
     if mode == "tasks":  # here "rounds" counts tasks
         rounds = min(max_rounds or 5, MAX_TASKS_CAP)
     else:
@@ -44,11 +47,12 @@ def start_debate(store: Store, settings: Settings, *, title: str, brief: Brief |
             max_rounds=rounds, time_limit_hours=settings.debate_hours or None,
             turn_interval=settings.turn_interval if turn_interval is None else turn_interval,
             turn_timeout=turn_timeout or settings.turn_timeout,
-            claude_effort=claude_effort, codex_effort=codex_effort,
+            claude_effort=claude_effort, codex_effort=codex_effort, setup=setup,
             **({"per_task": True, "rounds": ROUNDS_DEFAULT} if mode == "tasks" else {})),
         next_run_at=store.clock(), partner=partner or other(origin),
+        client_id=project.client_id if project else None, project_id=project.id if project else None,
     )
-    return store.create_debate(debate, documents)
+    return store.create_debate(debate, documents, c=c)
 
 
 def _get(store: Store, debate_id: str) -> Debate:
@@ -70,9 +74,10 @@ def add_comment(store: Store, debate_id: str, text: str):
     return team_comment(store, Access(store.owner_id, OWNER, d.client_id, store), debate_id, text)
 
 
-def pause(store: Store, debate_id: str) -> None:
-    _get(store, debate_id)
-    store.transition(debate_id, "user_pause", wait_reason="Paused by you.")
+def pause(store: Store, debate_id: str, c=None) -> None:
+    if c is None:
+        _get(store, debate_id)
+    store.transition(debate_id, "user_pause", c=c, wait_reason="Paused by you.")
 
 
 def resume(store: Store, debate_id: str) -> None:

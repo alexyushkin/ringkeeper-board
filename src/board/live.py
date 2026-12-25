@@ -289,8 +289,9 @@ def join(store: Store, s: Settings, caller_app: str | None, debate_id: str = "",
     seat_ = store.seats(d.id)[target.key]
     from board.brief import Brief
     from board.files import files_block
+    from board.project_setup import texts_of
 
-    brief = Brief.from_dict(d.brief).to_markdown()
+    brief, saved = Brief.from_dict(d.brief).to_markdown(), texts_of(store, d)
     background = [doc.name for doc in store.documents(d.id) if doc.kind == "context"]
     bg = ("\nBackground attached to the debate: " + "; ".join(background) + ".\n") if background else ""
     lead = d.name(d.origin)
@@ -302,7 +303,7 @@ def join(store: Store, s: Settings, caller_app: str | None, debate_id: str = "",
     rules = tasks.TASK_RULES if d.mode == "tasks" else LIVE_RULES
     job = job_block(seat_)
     return (f"This chat now {role}.\n\n" + (f"{job}\n\n" if job else "")
-            + f"The brief from the {lead} chat that opened it:\n\n{brief}\n{bg}{files_block(store, d.id, seat_.key)}\n"
+            + f"The brief from the {lead} chat that opened it:\n\n{brief}\n" + (f"\n{saved}\n" if saved else "") + f"{bg}{files_block(store, d.id, seat_.key)}\n"
             f"{rules}\n"
             f"Now call wait_for_turn with debate_id \"{d.id}\" and handle \"{seat_.handle}\"." + handle_line(d, seat_))
 

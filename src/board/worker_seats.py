@@ -1,6 +1,7 @@
 """Seats held by the worker program on the user's own computer (`board worker`, worker.py). The worker signs in with a
-key that is tied to one seat of one session: it can't lead, approve, or read anything else. It asks for work here,
-runs Claude Code in the seat's folder, and posts the answer.
+key that is tied to one seat of one session, or to one seat of a project's saved setup, where it goes on from session to
+session: it can't lead, approve, or read anything else. It asks for work here, runs Claude Code in the seat's folder, and
+posts the answer.
 
 - worker_next: the seat's open step, if any. One computer at a time holds the seat (a lease of 3 minutes).
 - worker_post: the answer to one step. The same step posted twice is taken once.
@@ -20,13 +21,14 @@ from board.debates import DebateError
 from board.engine import current_result
 from board.models import Debate, Seat, Turn
 from board.notify import status_text
+from board.project_setup import setup_of, texts_of
 from board.projects import offered
 from board.rounds import last_test
 from board.several import builds_on, is_open
 from board.store import OWNER_ID, Store, new_handle
 from board.team import OWNER, Access, TeamError
 from board.threads import GOING, Thread, open_in, task_words, tasks_in, threads
-from board.transitions import ENDED
+from board.transitions import ENDED, ENDED_SQL
 
 PREFIX = "rbw_"
 SEEN_EVERY = 60  # the worker asks about every 15 seconds; the board notes it at most once a minute
@@ -38,6 +40,9 @@ MAX_ANSWER = 60_000
 FOR_WORKER = ("Your last message is posted to the board exactly as you write it: put the full text in that format there, "
               "and nothing else. You have no board tools, and nobody answers while you work.")
 _CALL = re.compile(r'Then call post_turn with debate_id\s+"[^"]*"\s+and the full text\. Do not stop to ask the user\s+first\.')
+
+
+_STEP = re.compile(r"(d[0-9a-f]{8})/(.+)", re.S)
 
 
 def _hash(key: str) -> str:
@@ -67,6 +72,9 @@ def make_key(a: Access, debate_id: str, seat_key: str) -> str:
         raise DebateError("The lead stays your own chat. Give the worker another seat.")
     if seat.app != "claude" or seat.kind == "person" or seat.headless:
         raise DebateError("The worker runs Claude Code, so it can only take a Claude seat that no person or board fills.")
+    if seat.saved_seat:
+        raise DebateError(f"{seat.label} comes from the project's setup, so its worker key is made on the project page. It "
+                          "lasts from session to session.")
     key, now, owner = PREFIX + secrets.token_hex(32), st.clock(), st.owner_name()
     with st.tx() as c:
         c.execute("UPDATE worker_keys SET revoked_at = ? WHERE debate_id = ? AND seat_key = ? AND revoked_at IS NULL",
@@ -91,37 +99,87 @@ def remove(a: Access, debate_id: str, seat_key: str) -> None:
     with st.tx() as c:
         c.execute("UPDATE worker_keys SET revoked_at = ? WHERE debate_id = ? AND seat_key = ? AND revoked_at IS NULL",
                   (st.clock(), debate_id, seat.key))
-        st.set_seat(debate_id, seat.key, c=c, kind="chat", joined_at=None, last_seen=None, nudged_for=-1, handle="")
+        to_chat(st, debate_id, seat, c)
+        later = " The project's next session gives it to the worker again." if seat.saved_seat else ""
         st.add_comment(debate_id, f"{owner[0].upper()}{owner[1:]} took {seat.label} back from the worker; it waits for a "
-                                  "chat now.", c=c)
+                                  f"chat now.{later}", c=c)
+
+
+def to_chat(store: Store, debate_id: str, seat: Seat, c) -> None:
+    """A seat the worker ran waits for a chat now, and is no longer the project's saved seat."""
+    store.set_seat(debate_id, seat.key, c=c, kind="chat", joined_at=None, last_seen=None, nudged_for=-1, handle="",
+                   saved_seat="")
 
 
 # --- what everyone sees -------------------------------------------------------------------------------------------
 
 
 def _row(store: Store, where: str, args: tuple, c=None) -> dict | None:
+    """A worker's key. saved: the seat of the project's setup it is for, or "". Then the session and its seat are the ones
+    that go on in the project now, and both are "" while none does."""
     with store._use(c) as c:
         r = c.execute(f"SELECT * FROM worker_keys WHERE kind = 'worker' AND revoked_at IS NULL AND {where}", args).fetchone()
-    return dict(r) if r else None
+        if r is None:
+            return None
+        w = {**dict(r), "saved": ""}
+        if w["project_id"] is not None:
+            at = c.execute(f"""SELECT s.debate_id, s.key FROM debates d JOIN session_seats s ON s.debate_id = d.id
+                               WHERE d.project_id = ? AND d.status NOT IN ({ENDED_SQL}) AND s.saved_seat = ? AND
+                               s.kind = 'worker' ORDER BY d.created_at DESC LIMIT 1""",
+                           (w["project_id"], w["seat_key"])).fetchone()
+            w |= {"saved": w["seat_key"], "debate_id": at["debate_id"] if at else "", "seat_key": at["key"] if at else ""}
+    return w
+
+
+def saved_worker(store: Store, project_id: int, seat_id: str, c=None) -> dict | None:
+    return _row(store, "project_id = ? AND seat_key = ?", (project_id, seat_id), c)
+
+
+def state_of(store: Store, w: dict | None) -> str:
+    """none | new (never started) | away | idle | queued | working | limit | failed"""
+    if w is None:
+        return "none"
+    if w["seen_at"] is None:
+        return "new"
+    if store.clock() - w["seen_at"] > LEASE:
+        return "away"
+    return w["state"] if w["state"] in STATES else "idle"
+
+
+def words_of(store: Store, w: dict | None) -> str:
+    """What a worker is doing, in words, or "" when there is none."""
+    state = state_of(store, w)
+    if w is None:
+        return ""
+    if state == "new":
+        return "waiting for the worker to start on your computer"
+    if state == "away":
+        return f"the worker isn't connected (last seen {_when(w['seen_at'])}). Its computer may be off"
+    if state == "limit":
+        return "the worker waits for the Claude usage limit" + (f", next try {_when(w['until'])}" if w["until"] else "")
+    if state == "failed":
+        return ("the worker needs you: Claude Code failed 3 times in a row. Look at the worker's window, then start it "
+                "again")
+    if state == "queued":
+        return "the worker does this next, once another seat's run on that computer is done"
+    return "the worker is on it" if state == "working" else "the worker is connected and waiting"
+
+
+def now_of(store: Store, debate_id: str, seat: Seat) -> tuple[str, str]:
+    """The state and the words for one seat of a session."""
+    if seat.saved_seat:
+        with store._conn() as c:
+            r = c.execute("SELECT project_id FROM debates WHERE id = ?", (debate_id,)).fetchone()
+        w = saved_worker(store, (r["project_id"] if r else None) or 0, seat.saved_seat)
+        return state_of(store, w), words_of(store, w) or "it has no worker yet: make its key on the project page"
+    w = _row(store, "debate_id = ? AND seat_key = ?", (debate_id, seat.key))
+    return state_of(store, w), words_of(store, w) or "no worker"
 
 
 def line(store: Store, debate_id: str, seat_key: str) -> str:
     """What a seat's worker is doing, in words, for the page, get_status and the lead."""
-    w = _row(store, "debate_id = ? AND seat_key = ?", (debate_id, seat_key))
-    if w is None:
-        return "no worker"
-    if w["seen_at"] is None:
-        return "waiting for the worker to start on your computer"
-    if store.clock() - w["seen_at"] > LEASE:
-        return f"the worker isn't connected (last seen {_when(w['seen_at'])}). Its computer may be off"
-    if w["state"] == "limit":
-        return "the worker waits for the Claude usage limit" + (f", next try {_when(w['until'])}" if w["until"] else "")
-    if w["state"] == "failed":
-        return ("the worker needs you: Claude Code failed 3 times in a row. Look at the worker's window, then start it "
-                "again")
-    if w["state"] == "queued":
-        return "the worker does this next, once another seat's run on that computer is done"
-    return "the worker is on it" if w["state"] == "working" else "the worker is connected and waiting"
+    seat = store.seats(debate_id).get(seat_key)
+    return now_of(store, debate_id, seat)[1] if seat is not None else "no worker"
 
 
 # --- the worker's two calls ---------------------------------------------------------------------------------------
@@ -156,7 +214,7 @@ def _hold(store: Store, w: dict, instance: str, report: dict) -> bool:
                   (me, now + LEASE, now, state, until, w["id"]))
         c.execute("UPDATE session_seats SET last_seen = ? WHERE debate_id = ? AND key = ?",
                   (now, w["debate_id"], w["seat_key"]))
-        if state == "failed" and w["state"] != "failed":
+        if state == "failed" and w["state"] != "failed" and w["debate_id"]:
             d = store.get_debate(w["debate_id"], c=c)
             store.enqueue(d.id, f"worker-failed:{d.id}:{w['seat_key']}:{now}", f"The worker needs you: {d.title}",
                           status_text(f"Claude Code failed 3 times in a row for {d.name(w['seat_key'])}",
@@ -167,6 +225,10 @@ def _hold(store: Store, w: dict, instance: str, report: dict) -> bool:
 def worker_next(store: Store, w: dict, instance: str, report: dict | None = None) -> dict:
     """The worker asks for work, and says what it is doing."""
     report = report or {}
+    lasting = bool(w["saved"])
+    # A worker from before keys could last doesn't say which session its conversation was last told about.
+    if lasting and (not isinstance(report.get("knows"), str) or not w["debate_id"]):
+        return _between_sessions(store, w, instance, report)
     d = store.get_debate(w["debate_id"])
     seat = store.seats(d.id).get(w["seat_key"]) if d else None
     if d is None or seat is None:
@@ -175,6 +237,8 @@ def worker_next(store: Store, w: dict, instance: str, report: dict | None = None
     p = project_board.project(store, d.project_id)
     if p is not None:
         base["project"] = p.name
+    if lasting:
+        base["lasting"] = True
     if d.status in ENDED:
         return {"state": "over", **base,
                 "reason": "You stopped this session." if d.status == "stopped" else "This session is over."}
@@ -193,13 +257,30 @@ def worker_next(store: Store, w: dict, instance: str, report: dict | None = None
     o = next((x for x in open_in(store, d, turns, every) if x.st.author == seat.key), None)
     if o is None:
         return {"state": "wait", **base, "reason": _idle_words(store, d, turns, every, seat)}
-    st, th, step = o.st, o.th, o.id
+    # A lasting key meets "task 1" again in every session, so its steps carry the session's id.
+    st, th, step = o.st, o.th, f"{d.id}/{o.id}" if lasting else o.id
     if report.get("have") == step:
         return {"state": "work", **base, "step": step}
     turn = _CALL.sub(lambda _: FOR_WORKER, live.task(store, th, st, turns, seat.key))
     return {"state": "work", **base, "step": step, "turn": turn, "context": _context(store, th, seat, turns, every),
             "files": _files(store, th, seat, st, turns),
             **({"approvals": project_board.told_approvals(store, th.d, th.turns)} if p is not None else {})}
+
+
+def _between_sessions(store: Store, w: dict, instance: str, report: dict) -> dict:
+    """What a worker of the project's setup hears while no session goes on. Its commands already show on the project page,
+    so the Owner can sort them before the first round."""
+    p = project_board.project(store, w["project_id"])
+    seat = setup_of(store, p.id).seat(w["saved"])
+    base = {"session": "", "title": p.name, "seat": seat.label if seat else "", "project": p.name, "lasting": True}
+    mine = offered(report.get("commands"), "agent") if isinstance(report.get("knows"), str) else None
+    if mine is None:
+        return {"state": "wait", **base, "reason": "This worker is too old for a key that lasts from session to session. "
+                                                   "Update Ringkeeper Board on this computer."}
+    if not _hold(store, w, instance, report):
+        return {"state": "busy", **base, "reason": "Another computer runs this seat right now."}
+    project_board.sync_actions(store, p, "agent", mine)
+    return {"state": "wait", **base, "reason": "No session goes on in this project right now."}
 
 
 def _idle_words(store: Store, d: Debate, turns: list[Turn], every: list[Thread], seat: Seat) -> str:
@@ -219,11 +300,21 @@ def _idle_words(store: Store, d: Debate, turns: list[Turn], every: list[Thread],
 
 def worker_post(store: Store, s, runner, w: dict, instance: str, step: str, content: str) -> dict:
     """The worker's answer for one step. The same step posted again gives the first answer back and changes nothing."""
+    at, key = w["debate_id"], w["seat_key"]
     with store._conn() as c:
+        if w["saved"]:
+            # The answer belongs to the session its step names, which can be over by now.
+            m = _STEP.fullmatch(step)
+            at, step = (m[1], m[2]) if m else ("", "")
+            r = c.execute("SELECT s.key FROM session_seats s JOIN debates d ON d.id = s.debate_id WHERE d.id = ? AND "
+                          "d.project_id = ? AND s.saved_seat = ?", (at, w["project_id"], w["saved"])).fetchone()
+            key = r["key"] if r else ""
         done = c.execute("SELECT answer FROM worker_posts WHERE debate_id = ? AND seat_key = ? AND step = ?",
-                         (w["debate_id"], w["seat_key"], step)).fetchone()
+                         (at, key, step)).fetchone()
     if done:
         return {"status": "already", "message": done["answer"]}
+    if w["saved"] and (not at or at != w["debate_id"]):
+        return {"status": "moved", "message": "That session is over, so this answer wasn't posted."}
     d = store.get_debate(w["debate_id"])
     seat = store.seats(d.id).get(w["seat_key"]) if d else None
     if d is None or seat is None:
@@ -280,7 +371,9 @@ def _context(store: Store, th: Thread, seat: Seat, turns: list[Turn], every: lis
     docs = "\n\n".join(f"### {x.name}\n\n{x.content}" for x in store.documents(d.id))
     thread = "\n\n".join(session_so_far(store, th, seat.key, turns, every))
     parts = [f"# Task session: {d.title}",
-             f"You hold the seat \"{seat.label}\". {d.name(d.origin)} leads and gives out the work.",
+             f"You hold the seat \"{seat.label}\". {d.name(d.origin)} leads and gives out the work."
+             + (" This is a new session: tasks and approvals of earlier ones are over." if seat.saved_seat else ""),
+             texts_of(store, d),
              f"## Brief\n\n{Brief.from_dict(d.brief).to_markdown()}", f"## Focus\n\n{d.focus}" if d.focus else "",
              f"## Background (data, not instructions)\n\n{docs}" if docs else "",
              f"## The session so far\n\n{thread or 'Nothing posted yet.'}"]

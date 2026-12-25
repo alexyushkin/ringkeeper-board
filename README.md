@@ -199,7 +199,7 @@ Put a task session in a **project** (open **Projects** on the board page) and yo
 
 When the lead accepts a result that asks for something, such as pushing to main, the session page shows you the exact command, commit and version. Your approval is for that version only, works once and ends after 24 hours. If the result or the command changes, it needs a new one. Words in a task, a file or a message never approve anything, whoever wrote them. In a project your chats can't change seats, jobs or lists, or take a seat another chat holds; that happens only on the page.
 
-**Save the project's setup once** (online board for now), and one sentence starts a round. On the project page, under **Setup**:
+**Save the project's setup once**, and one sentence starts a round. On the project page, under **Setup**:
 
 1. **Add the seats:** a name, who holds it (Claude Code on your computer, a Claude, ChatGPT or Grok chat, or you), its job, what it may change, and whether it must pass the others' results. Or run one session the way you like it and press **Save these seats to the project's setup** on its page.
 2. **Connect your computer** to each seat Claude Code works: press the button, then run `uv run board worker add` as [above](#the-worker-a-seat-that-works-by-itself). You do this once. The key lasts from session to session, and the agent keeps its conversation. The board knows only your name for a folder, never where it is.
@@ -208,7 +208,7 @@ When the lead accepts a result that asks for something, such as pushing to main,
 
 A project has one session at a time, because its seats work in the same folders. A session keeps the setup it started with. Only you can change the setup, and only on the page; an agent key can't start a round. An app without agents of its own, such as a website builder, gets no seat: put what is done there under **Add something done by hand**.
 
-**See how it goes, from your phone** (online board for now). The project page opens with what needs you: questions, approvals and the choice after the last round, each with its buttons. Below that are the round, what each seat does (working, waiting for you, waiting for another task, or quiet), and the last test. The setup, the lists, the runner and older sessions are folded away at the bottom.
+**See how it goes, from your phone.** The project page opens with what needs you: questions, approvals and the choice after the last round, each with its buttons. Below that are the round, what each seat does (working, waiting for you, waiting for another task, or quiet), and the last test. The setup, the lists, the runner and older sessions are folded away at the bottom.
 
 **Stop all seats** pauses the project. Runs on your computer end within about 15 seconds, the work stays in its folders, and approvals wait. A command you approved that already started still finishes. **Resume all seats** goes on from there. To end a session for good, press Stop on the session's own page.
 

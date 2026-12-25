@@ -403,7 +403,7 @@ def test_a_teammate_who_may_approve_for_the_client_cant_approve_revoke_or_change
     with pytest.raises(team.TeamError, match="only the Owner"):
         approvals.revoke(st, g.id, by=dana)
     for refused in (lambda: pb.page_set_list(st, dana, lab.project, lab.action("publish").id, "never"),
-                    lambda: pb.project_view(st, dana, lab.project), lambda: pb.make_runner_key(st, dana, lab.project)):
+                    lambda: pb.project_view(st, dana, lab.project, 8), lambda: pb.make_runner_key(st, dana, lab.project)):
         with pytest.raises(team.NotFound):
             refused()
     with pytest.raises(team.TeamError, match="Only the Owner"):
@@ -483,7 +483,7 @@ def test_everything_new_waits_and_a_runner_command_never_goes_ahead_by_itself(la
     with pytest.raises(DebateError, match="always needs your approval"):
         lab.move("push main", "ahead")
     lab.move("npm test", "ahead")
-    assert pb.project_view(lab.store, OWNER_ID, lab.project)["changes"][0]["what"] == (
+    assert pb.project_view(lab.store, OWNER_ID, lab.project, 8)["changes"][0]["what"] == (
         'Moved "npm test" from "Waits for my approval" to "Goes ahead by itself"')
 
 
@@ -573,7 +573,7 @@ def test_the_move_to_version_11_keeps_a_copy_and_the_worker_keys(lab):
     conn.close()
     store = Store(path, clock=lab.env.clock)
     note = store.migration_note()
-    assert note["from"] == 10 and note["to"] == SCHEMA_VERSION == 12 and "before-v12" in note["backup"]
+    assert note["from"] == 10 and note["to"] == SCHEMA_VERSION == 13 and "before-v13" in note["backup"]
     assert note["worker_keys_kept"] == 1
     st, w = worker_seats.for_key(store, lab.worker)
     assert {k: w[k] for k in before if k not in ("kind", "project_id")} == {
@@ -623,7 +623,7 @@ def test_a_project_from_start_to_finish_on_the_pages(board, env):
     assert "Goes ahead by itself" in text and PUSH in text and key not in text
     push = next(a.id for a in pb.actions(store, int(at.split("/")[2])) if a.name == "push main")
     assert c.post(f"{base}{at}/action/{push}", data={"list": "ahead"}).status_code == 400
-    assert c.post(f"{base}{at}/action/{push}", data={"list": "never"}).headers["location"] == at
+    assert c.post(f"{base}{at}/action/{push}", data={"list": "never"}).headers["location"] == f"{at}?open=lists#lists"
     assert c.post(f"{base}{at}/runner/remove").status_code == 303 and pb.runner_next(store, key, OFFERS) is None
     assert c.get(f"{base}/projects/999").status_code == 404 and c.get(f"{base}/projects/x").status_code == 404
     assert httpx2.post(f"{base}{at}/runner").headers["location"] == "/login"

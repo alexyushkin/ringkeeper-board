@@ -24,7 +24,7 @@ from board.transitions import TransitionRefused
 if TYPE_CHECKING:
     from board.sleep import Sleep
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 # Every row belongs to one user. A self-hosted board has a single user, the owner, with id 1; rows from
 # before accounts existed belong to the owner too.
@@ -57,7 +57,8 @@ CREATE TABLE IF NOT EXISTS saved_contexts (
 """
 
 # The programs on the user's computer, each key kept only as a hash. kind worker: tied to one seat of one session.
-# kind runner: tied to one project, and to no session.
+# kind runner: tied to one project, and to no session. A worker's key with a project is for a seat of its saved setup: seat_key is
+# that seat's id, and it goes on from session to session.
 WORKER_KEYS = """
 CREATE TABLE IF NOT EXISTS worker_keys (
     id INTEGER PRIMARY KEY,
@@ -752,6 +753,27 @@ def _add_v12(conn: sqlite3.Connection, upgrading: bool) -> dict | None:
     return {"task_sessions_in_one_line": conn.execute("SELECT COUNT(*) FROM debates WHERE mode = 'tasks'").fetchone()[0]}
 
 
+_V13_COLUMNS = {
+    "projects": [("setup_json", "TEXT NOT NULL DEFAULT ''")],  # the saved setup (setup.py)
+    "session_seats": [("saved_seat", "TEXT NOT NULL DEFAULT ''")],  # which of its seats a session's seat was made from
+}
+
+
+def _add_v13(conn: sqlite3.Connection, upgrading: bool) -> dict | None:
+    """Files from schema version 12 and older: a project's saved setup. Projects from before have none, and no session
+    changes."""
+    for table, cols in _V13_COLUMNS.items():
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for name, kind in cols:
+            if name not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+    conn.execute("CREATE INDEX IF NOT EXISTS debates_going ON debates (project_id) WHERE status NOT IN ('done', 'stopped', "
+                 "'failed')")
+    if not upgrading:
+        return None
+    return {"projects_without_a_setup": conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0]}
+
+
 def stored_version(path: Path) -> int | None:
     """The schema version a board file was written with: None for a new or empty file, 0 for one older than
     the version marker."""
@@ -826,10 +848,12 @@ class Store:
             directs = _add_v10(conn, version is not None and version < 10)
             projects = _add_v11(conn, version is not None and version < 11)
             several = _add_v12(conn, version is not None and version < 12)
-            if any(x is not None for x in (moved, revisions, directs, projects, several)):
+            setups = _add_v13(conn, version is not None and version < 13)
+            if any(x is not None for x in (moved, revisions, directs, projects, several, setups)):
                 note = {"from": version, "to": SCHEMA_VERSION, "at": clock(),
                         "backup": str(self.backup) if self.backup else "", **(moved or {}),
-                        "revisions": revisions or {}, **(directs or {}), **(projects or {}), **(several or {})}
+                        "revisions": revisions or {}, **(directs or {}), **(projects or {}), **(several or {}),
+                        **(setups or {})}
                 conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (f"migration_v{SCHEMA_VERSION}", json.dumps(note)))
             conn.execute("INSERT OR IGNORE INTO users (id, email, name, created_at) VALUES (?, NULL, 'Owner', ?)",
                          (OWNER_ID, clock()))
@@ -1084,20 +1108,21 @@ class Store:
 
     # --- debates -------------------------------------------------------------------------
 
-    def create_debate(self, debate: Debate, documents: list[Document] | None = None) -> Debate:
+    def create_debate(self, debate: Debate, documents: list[Document] | None = None,
+                      c: sqlite3.Connection | None = None) -> Debate:
         now = self.clock()
         debate.created_at = debate.updated_at = now
-        with self._conn() as c:
+        with self._use(c) as c:
             if debate.client_id is None and debate.client and client_key(debate.client):
                 debate.client_id = self.client_for_name(debate.client, c=c)
             c.execute(
                 """INSERT INTO debates (id, title, status, origin, mode, brief_json, focus, client,
-                   settings_json, next_run_at, created_at, updated_at, user_id, client_id, partner)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   settings_json, next_run_at, created_at, updated_at, user_id, client_id, partner, project_id)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (debate.id, debate.title, debate.status, debate.origin, debate.mode,
                  json.dumps(debate.brief), debate.focus, debate.client,
                  json.dumps(debate.settings.to_dict()),
-                 debate.next_run_at, now, now, self.owner_id, debate.client_id, debate.partner),
+                 debate.next_run_at, now, now, self.owner_id, debate.client_id, debate.partner, debate.project_id),
             )
             for doc in documents or []:
                 c.execute("INSERT INTO documents (debate_id, name, content, kind) VALUES (?,?,?,?)",
@@ -1952,7 +1977,7 @@ class Store:
                     nudged_for=r["nudged_for"], handle=r["handle"] or "", openai_session=r["openai_session"],
                     session_mismatches=r["session_mismatches"], failures=r["failures"], limit_waits=r["limit_waits"],
                     next_try_at=r["next_try_at"], wait_reason=r["wait_reason"], created_at=r["created_at"],
-                    direct=to_direct(r["direct"], r["direct_people"]))
+                    direct=to_direct(r["direct"], r["direct_people"]), saved_seat=r["saved_seat"])
 
     def seat_by_handle(self, handle: str) -> Seat | None:
         """The seat a chat's handle belongs to, in any of this user's debates."""
@@ -1972,7 +1997,7 @@ class Store:
     _SEAT_FIELDS = {"app", "kind", "label", "job", "job_by", "job_at", "job_undo", "gives_work", "must_pass",
                     "runs_headless", "sees_every_version", "user_id", "joined_at", "last_seen", "project", "chat",
                     "link", "stand_in", "nudged_for", "handle", "openai_session", "session_mismatches", "failures",
-                    "limit_waits", "next_try_at", "wait_reason", "direct", "direct_people"}
+                    "limit_waits", "next_try_at", "wait_reason", "direct", "direct_people", "saved_seat"}
 
     def set_handed_revision(self, debate_id: str, key: str, revision: str, c: sqlite3.Connection | None = None) -> None:
         """The version id a checker seat was last shown to check: a verdict that names none counts for it."""
@@ -2034,6 +2059,8 @@ class Store:
         bad = set(fields) - self._SEAT_FIELDS
         if bad:
             raise ValueError(f"cannot set {bad}")
+        if fields.get("handle") == "":  # no two seats share a handle, so "none" is NULL
+            fields = {**fields, "handle": None}
         with self._use(c) as c:
             self._guard(c, debate_id)
             app = fields.get("app") or (key if key in AUTHORS else "claude")
