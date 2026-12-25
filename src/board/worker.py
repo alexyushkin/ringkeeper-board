@@ -179,8 +179,8 @@ def save_seats(seats: list[Config], at_once: int) -> None:
 def need_seats() -> tuple[list[Config], int]:
     seats, at_once = load_seats()
     if not seats:
-        raise WorkerError("No seat is connected yet. On the board, open the session, then Seats, press \"Run it with "
-                          "the worker on my computer\", and run `board worker add` here.")
+        raise WorkerError("No seat is connected yet. On the board, open the project, then Setup, and press \"Connect my "
+                          "computer\" (or, in a session, \"Run it with the worker on my computer\"). Then run `board worker add` here.")
     return seats, at_once
 
 
@@ -325,7 +325,7 @@ class Board:
             r = self.http.post(path, json={"instance": self.instance, **body})
             if r.status_code == 401:
                 raise WrongKey("The board doesn't take this worker key any more: the seat was taken back, or a new key was "
-                               "made. Make a new key on the session page and run `board worker add` again.")
+                               "made. Make a new key on the project or session page and run `board worker add` again.")
             if r.status_code == 413:
                 return {"status": "rejected", "message": "The answer is too long. Shorten it."}
             if r.status_code != 200:
@@ -337,8 +337,10 @@ class Board:
             raise Offline("the board's answer can't be read")
         return answer
 
-    def next(self, state: str, have: str = "", until: float | None = None, commands: list[str] | None = None) -> dict:
-        return self._call("/worker/next", {"state": state, "have": have, "until": until, "commands": commands or []})
+    def next(self, state: str, have: str = "", until: float | None = None, commands: list[str] | None = None,
+             knows: str = "") -> dict:
+        return self._call("/worker/next", {"state": state, "have": have, "until": until, "commands": commands or [],
+                                           "knows": knows})
 
     def post(self, step: str, content: str) -> dict:
         return self._call("/worker/post", {"step": step, "content": content})
@@ -575,6 +577,7 @@ class State:
     key_mark: str = ""  # which key this belongs to, without holding it
     session: str = ""  # the seat's Claude Code conversation
     knows: bool = False  # it has been told the session so far
+    at: str = ""  # which session that is: a key for a seat of a project's setup goes on from session to session
     step: str = ""
     title: str = ""
     turn: str = ""
@@ -681,7 +684,7 @@ class Worker:
         waiting = until > now
         queued = self.cfg.mark in self.shared.queue
         state = "failed" if s.fails >= MAX_FAILS else "limit" if limit > now else "queued" if queued else "idle"
-        got = self.board.next(state, s.step, limit if state == "limit" else None, self.cfg.commands)
+        got = self.board.next(state, s.step, limit if state == "limit" else None, self.cfg.commands, s.at)
         if got.get("state") != "work" or got.get("step") != s.step or waiting:
             self.shared.leave(self.cfg.mark)
         if got.get("state") == "over":
@@ -689,7 +692,9 @@ class Worker:
             return got.get("reason") or "This session is over."
         if got.get("state") != "work":
             self.note("Another computer runs this seat right now." if got.get("state") == "busy"
-                      else str(got["reason"]) if got.get("project") and "too old" in str(got.get("reason")) else f"Connected as {got.get('seat')} in \"{got.get('title')}\". Waiting for work.")
+                      else str(got["reason"]) if got.get("project") and "too old" in str(got.get("reason"))
+                      else f"Connected as {got.get('seat')} in the project \"{got.get('project')}\". Waiting for the next round." if got.get("lasting") and not got.get("session")
+                      else f"Connected as {got.get('seat')} in \"{got.get('title')}\". Waiting for work.")
             return self.poll
         s.project = str(got.get("project") or "")
         s.allowed = self.may_run(got)
@@ -699,6 +704,9 @@ class Worker:
                               "try things out with a made-up project, add it with --practice.")
         if got["step"] != s.step:
             self.clear()
+            if got.get("session") and got["session"] != s.at:
+                # A lasting key met its next session: the same conversation, but it hasn't heard of this one.
+                s.at, s.knows = str(got["session"]), s.knows and not got.get("lasting")
             s.step, s.title, s.turn = got["step"], str(got.get("title") or ""), str(got.get("turn") or "")
             s.context, s.files = str(got.get("context") or ""), got.get("files") or []
             s.approvals = got.get("approvals") or []
@@ -855,7 +863,7 @@ class Worker:
     def still_wanted(self) -> bool:
         """The sign of life during a run. No connection is no reason to stop: the answer waits here until there is one."""
         try:
-            got = self.board.next("working", self.st.step, commands=self.cfg.commands)
+            got = self.board.next("working", self.st.step, commands=self.cfg.commands, knows=self.st.at)
         except Offline:
             return True
         if got.get("state") == "work" and set(self.st.allowed) - set(self.may_run(got)):
@@ -938,7 +946,7 @@ def add(args) -> int:
             got = Board(cfg).next("idle", commands=cfg.commands)
         except Offline as e:
             raise WorkerError(f"Can't reach the board at {board} ({e}). Check the address and the connection.") from None
-        cfg.name = f"{got.get('seat')} ({got.get('title')})"
+        cfg.name = f"{got.get('seat')} ({got.get('project') if got.get('lasting') else got.get('title')})"
         seats = [c for c in seats if c.key != key]
         while (other := clash(folder, seats)) and not in_use(other):
             forget(other)
@@ -954,9 +962,9 @@ def add(args) -> int:
             print(f"Made {folder}, from the last commit, on a branch of its own. Files git leaves out, such as installed "
                   "packages, aren't there: install them again.")
         save_seats([*seats, cfg], at_once)
-    print(f"Connected: {got.get('seat')} in \"{got.get('title')}\", working in {cfg.folder}.\n" +
+    print(f"Connected: {got.get('seat')} in \"{got.get('project') if got.get('lasting') else got.get('title')}\", working in {cfg.folder}.\n" +
           (f"This computer now works {len(seats) + 1} seats, at most {at_once} at the same time.\n" if seats else "") +
-          "Start it with `board worker run`.")
+          "Start it with `board worker run`." + (" It then works every round of this project." if got.get("lasting") else ""))
     if got.get("project") and commands:
         print(f"This seat is in the project \"{got['project']}\": Claude may run a command only once you moved it to \"Goes "
               "ahead by itself\" on the project page.")

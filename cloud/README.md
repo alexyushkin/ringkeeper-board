@@ -46,9 +46,11 @@ Emails say only who, which client and what happened, with a link to the board. T
 
 ## The worker
 
-A small program on your own computer can work a Claude seat of a task session by itself. On the session page, open **Seats**, then the seat, and press **Run it with the worker on my computer**; then follow [the worker's steps](../README.md#the-worker-a-seat-that-works-by-itself). The key runs that one seat of that one session. Making a new one, or **Take it back from the worker**, stops the old one at once.
+A small program on your own computer can work a Claude seat of a task session by itself. On the session page, open **Seats**, then the seat, and press **Run it with the worker on my computer**; then follow [the worker's steps](../README.md#the-worker-a-seat-that-works-by-itself). The key runs that one seat of that one session. Making a new one, or **Take it back from the worker**, stops the old one at once. For work you do again and again, save the seat in a project's setup instead: its key then lasts from session to session.
 
 ## Projects and the runner
+
+A project keeps its seats, your rules, how to test and how to publish, so one sentence in a chat starts a round: "Start a round on Harbor site: the Download link is broken." Save them once under **Setup** on the project page; the steps are in [the main README](../README.md#projects-what-an-agent-may-do-and-what-waits-for-you).
 
 Open **Projects** on the board page to set what an agent may do by itself, what waits for your approval and what never happens. The runner, a program in your own account, runs the commands you approve, each once and for one exact commit. Setting it up, with a separate account for the agent, is in [the main README](../README.md#projects-what-an-agent-may-do-and-what-waits-for-you). The worker and the runner each ask the board every 15 seconds, about 5,800 requests a day each, of the 100,000 the free plan allows.
 

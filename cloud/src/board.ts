@@ -1,16 +1,17 @@
 import { DurableObject } from "cloudflare:workers";
 import { createMcpHandler } from "agents/mcp/server";
 import { BoardCore } from "./core";
-import type { ContextArgs, FileLimits, Message, OpenArgs, OutboxItem, ShareArgs, Switches, Value, WorkerReport } from "./core";
+import type { ContextArgs, FileLimits, Message, OpenArgs, OutboxItem, RoundArgs, ShareArgs, Switches, Value, WorkerReport } from "./core";
 import { DEFAULT_IMAGE_MB, DEFAULT_TOTAL_MB, MB } from "./files";
 import { createServer } from "./tools";
-import { missingHandle, requestInfo } from "./request";
+import { isAgent, missingHandle, requestInfo } from "./request";
 import { asResult, asResultAsync } from "./result";
 import { WEBHOOK_GIVE_UP, sendWebhook, webhookSettings } from "./webhook";
 export type { PageResult } from "./result";
 import type { CheckRequest } from "./grants";
 import { BoardError } from "./rules";
 import type { App } from "./rules";
+import type { SeatIn, SetupTexts } from "./setup";
 
 export { DEFAULT_ROUNDS, ROUNDS_CAP } from "./core";
 export type { CheckAnswer, DebateView, SavedContext } from "./core";
@@ -185,6 +186,7 @@ export class Board extends DurableObject<Env> {
 
   // --- chat tools ---
   openDebate(caller: App, a: OpenArgs, base: string) { return this.run(base, () => this.core.openDebate(caller, a)); }
+  startRound(caller: App, a: RoundArgs, base: string) { return this.run(base, () => this.core.startRound(caller, a, isAgent())); }
   join(caller: App, id: string, project: string, chat: string, session: string, base: string, seat = "") { return this.run(base, () => this.core.join(caller, id, project, chat, session, seat)); }
   /** For calls that act as a seat: an agent has to say which one (missingHandle). */
   private asSeat<T>(handle: string, base: string, fn: () => T | Promise<T>): Promise<T> {
@@ -263,6 +265,12 @@ export class Board extends DurableObject<Env> {
   removeActionAs(userId: number, id: number, actionId: number, base: string) { return this.run(base, () => asResult(() => this.core.pageRemoveAction(userId, id, actionId))); }
   setProjectAs(userId: number, id: string, projectId: number, base: string) { return this.run(base, () => asResult(() => this.core.pageSetProject(userId, id, projectId))); }
   addSeatAs(userId: number, id: string, app: string, label: string, job: string, sw: Switches, base: string) { return this.run(base, () => asResult(() => this.core.pageAddSeat(userId, id, app, label, job, sw))); }
+  saveTextsAs(userId: number, id: number, texts: Partial<SetupTexts>) { return asResult(() => this.core.pageSaveTexts(userId, id, texts)); }
+  saveSeatAs(userId: number, id: number, seatId: string, seat: SeatIn, base: string) { return this.run(base, () => asResult(() => this.core.pageSaveSeat(userId, id, seatId, seat))); }
+  dropSeatAs(userId: number, id: number, seatId: string, base: string) { return this.run(base, () => asResult(() => this.core.pageDropSeat(userId, id, seatId))); }
+  makeSeatKeyAs(userId: number, id: number, seatId: string, base: string) { return this.run(base, () => asResultAsync(() => this.core.makeSeatKey(userId, id, seatId))); }
+  removeSeatKeyAs(userId: number, id: number, seatId: string, base: string) { return this.run(base, () => asResult(() => this.core.pageRemoveSeatKey(userId, id, seatId))); }
+  saveFromSessionAs(userId: number, id: string, base: string) { return this.run(base, () => asResult(() => this.core.pageSaveFromSession(userId, id))); }
   makeRunnerKeyAs(userId: number, id: number) { return asResultAsync(() => this.core.makeRunnerKey(userId, id)); }
   removeRunnerAs(userId: number, id: number) { return asResult(() => this.core.pageRemoveRunner(userId, id)); }
   runnerNext(key: string, actions: unknown, base: string) { return this.run(base, () => this.core.runnerNext(key, actions)); }

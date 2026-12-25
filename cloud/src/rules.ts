@@ -413,6 +413,8 @@ export type Settings = {
   /** The most rounds of such a session (rounds.ts); only the user changes it. maxRounds then counts the tasks of one round.
    * Sessions opened before rounds have none and end with their last task. */
   rounds?: number;
+  /** A session started from a project's setup: the user's texts as they were then (setup.ts). */
+  setup?: { rules: string; test: string; publish: string; links: string };
 };
 
 /** Task sessions: the user's latest decision on the steps a result asked for, from the grants table (the

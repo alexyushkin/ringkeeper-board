@@ -109,7 +109,7 @@ if (password) {
   const gpt = await signIn("ChatGPT");
   const list = await rpc(claude, "tools/list");
   const names = (list.json.result?.tools ?? []).map((t) => t.name).sort().join(",");
-  check(names === "add_comment,add_seat,compare_versions,extend_debate,get_conclusion,get_status,join_debate,list_contexts,list_debates,list_files,open_debate,post_as_me,post_turn,read_context,read_file,save_context,set_my_job,set_seat_job,share_file,wait_for_turn", `lists the board tools (${names})`);
+  check(names === "add_comment,add_seat,compare_versions,extend_debate,get_conclusion,get_status,join_debate,list_contexts,list_debates,list_files,open_debate,post_as_me,post_turn,read_context,read_file,save_context,set_my_job,set_seat_job,share_file,start_round,wait_for_turn", `lists the board tools (${names})`);
 
   const thin = await call(claude, "open_debate", { title: "Thin", brief: { summary: "Too short.", goal: "x" } });
   check(thin.error && thin.text.includes("summary is too short") && thin.text.includes("constraints are missing"), "a thin brief is refused with a list of fixes");
@@ -318,6 +318,37 @@ All three priced; the spend is the user's call.
   check((await call(claude, "wait_for_turn", { debate_id: sid, handle: leads })).text.includes("The user allowed another round"), "the lead gives out its tasks");
   await page(`/d/${sid}/stop`, { method: "POST" });
   check((await ask(0, "next", { state: "idle", commands: [] })).state === "over", "Stop reaches the workers");
+
+  // A project's saved setup: one sentence in a chat starts a round, and a worker's key lasts from session to session.
+  const round = (words) => call(claude, "start_round", { project: "smoke site", users_words: words });
+  const made = (await page("/projects", form({ name: "Smoke site" }))).headers.get("location");
+  const nothing = await round("the Download link is broken");
+  check(nothing.error && nothing.text.includes("no seat that can do a task yet"), "a round needs a saved seat first");
+  await page(`${made}/seat`, form({ label: "Demo", app: "worker", job: "Work on the demo page.", folder: "demo site" }));
+  await page(`${made}/setup`, form({ rules: "Prices always have cents.", test: "Press Download on the demo page.", publish: "", links: "" }));
+  const demoKey = (await (await page(`${made}/seat/p1/worker`, { method: "POST" })).text()).match(/rbw_[0-9a-f]{64}/)?.[0];
+  const demo = async (path, body) => (await fetch(`${base}/worker/${path}`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${demoKey}` }, body: JSON.stringify({ instance: "pc-smoke", ...body }) })).json();
+  const idle = await demo("next", { state: "idle", commands: ["npm test"], knows: "" });
+  check(idle.state === "wait" && idle.lasting && idle.project === "Smoke site", "the worker connects before there is a session");
+  const agentKey = (await (await page("/me/agent-keys", form({ name: "Smoke agent", side: "claude" }))).text()).match(/rbk_[A-Za-z0-9_-]+/)?.[0];
+  const byAgent = await fetch(`${base}/agent/mcp`, { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${agentKey}`, "MCP-Protocol-Version": "2025-06-18" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "start_round", arguments: { project: "Smoke site", users_words: "go" } } }) });
+  check((await byAgent.text()).includes("not an agent key"), "an agent key can't start a round");
+  const steps = [];
+  for (const words of ["The Download link is broken", "Now the prices are wrong"]) {
+    const started = await round(words);
+    const rid = started.text.match(/Task session (d[0-9a-f]{8})/)?.[1];
+    const lead = started.text.match(/h-[0-9a-f]+/)?.[0];
+    check(!!rid && started.text.includes("Prices always have cents."), `one sentence starts a round (${rid})`);
+    check((await round("again")).text.includes(`already has a session that isn't over: ${rid}`), "a project has one session at a time");
+    await call(claude, "post_turn", { debate_id: rid, handle: lead, content: one("Fix what the user described", "Demo") });
+    const work = await demo("next", { state: "idle", commands: ["npm test"], knows: "" });
+    check(work.state === "work" && work.session === rid && work.context.includes("Press Download on the demo page."), "the same worker gets the task and what the user saved");
+    steps.push(work.step);
+    check((await demo("post", { step: work.step, content: answer })).status === "posted", "and answers it");
+    await page(`/d/${rid}/stop`, { method: "POST" });
+    check((await demo("next", { state: "idle", commands: ["npm test"], knows: rid })).state === "wait", "after the session it waits for the next one");
+  }
+  check(steps[0] !== steps[1] && (await demo("post", { step: steps[0], content: answer })).status === "already", "an answer sent twice counts once, also in a later session");
 
   // Grok holds a seat like the other two; an app the board doesn't know holds none.
   const grok = await signIn("Grok");

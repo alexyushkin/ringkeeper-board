@@ -26,7 +26,7 @@ class FakeBoard:
         self.seat, self.steps, self.over = seat, steps, over
         self.posts, self.states = [], []
 
-    def next(self, state, have="", until=None, commands=None):
+    def next(self, state, have="", until=None, commands=None, knows=""):
         self.states.append(state)
         base = {"session": "d00000000", "title": "Menu export", "seat": self.seat}
         if len(self.posts) < self.steps:
@@ -292,8 +292,8 @@ def test_a_question_is_posted_and_its_answer_goes_on_in_the_same_conversation(ho
 
         answer = ""
 
-        def next(self, state, have="", until=None, commands=None):
-            got = super().next(state, have, until, commands)
+        def next(self, state, have="", until=None, commands=None, knows=""):
+            got = super().next(state, have, until, commands, knows)
             if len(self.posts) == 1 and not self.answer:
                 return {"state": "wait", "session": "d00000000", "title": "Menu export", "seat": self.seat,
                         "reason": "Export asked a question."}

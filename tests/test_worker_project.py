@@ -21,7 +21,7 @@ class FakeBoard:
                     "context": "## Brief", "files": [], "project": "Harbor site", "commands": [], "approvals": []}
         self.offered, self.posts, self.later, self.started = [], [], None, lambda: False
 
-    def next(self, state, have="", until=None, commands=None):
+    def next(self, state, have="", until=None, commands=None, knows=""):
         self.offered.append(commands)
         if state == "working" and self.later is not None and self.started():
             self.got["commands"] = self.later
