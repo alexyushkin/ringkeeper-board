@@ -50,6 +50,8 @@ import { ROUNDS_DEFAULT, ROUNDS_MOST, TEST_FORMAT, canTest, isTest, lastTest, mo
 import type { Phase, Test } from "./rounds";
 import { canWork, jobOf, readSetup, textsBlock, whatChanged, withSeat, withTexts } from "./setup";
 import type { SavedSeat, SeatIn, Setup, SetupTexts } from "./setup";
+import { seatNow } from "./now";
+import type { SeatFacts, SeatNow, WorkerNow } from "./now";
 
 export type Value = string | number | null | ArrayBuffer | Uint8Array;
 export type Row = Record<string, Value>;
@@ -213,18 +215,31 @@ export type DebateView = {
   /** Who is looking, as what (team rooms), and the session's client. */
   role: Role; client: string;
   /** The session's project, the ones it can be put in (for the Owner), and its approvals of single actions. */
+  /** The page its buttons come back to, when that isn't the session's own. */
+  back?: string;
   project?: { id: number; name: string } | null; projects?: { id: number; name: string }[]; actions?: ActionCard[];
 };
 /** One approval of an action, as the page shows it. `problem`: why it can't be approved (or used) any more. */
-export type ActionCard = ActionGrant & { problem: string; words: string; title: string };
+export type ActionCard = ActionGrant & { problem: string; words: string; title: string; /** Its session is paused: it can't be decided or used until that goes on. */ paused?: boolean };
 export type ProjectView = {
   project: Project; client: string; actions: Action[]; changes: { at: number; by: string; what: string }[]; runner: string; hasRunner: boolean;
   sessions: { id: string; title: string; status: string }[]; approvals: ActionCard[];
-  setup: Setup;
+  setup: Setup; now: ProjectNow;
   /** What the worker of each saved seat is doing, by the seat's id; none for a seat without a key. */
   workers: Record<string, string>;
   /** Why no round can start right now, or "". */
   cantStart: string;
+};
+/** What goes on in a project right now. */
+export type ProjectNow = {
+  project: { id: number; name: string };
+  /** The session that goes on (or is stopped), what each of its seats does, and any others an older board left going. */
+  session: DebateView | null; seats: (SeatNow & { key: SeatKey; name: string; who: string })[]; others: { id: string; title: string; status: string }[];
+  /** With none going on, the newest one. */
+  last: { id: string; title: string; status: string } | null;
+  lastTest: (Test & { at: number; id: string; title: string }) | null;
+  /** Approved commands that run on the user's computer now. Stop doesn't stop these. */
+  running: string[];
 };
 /** What the lead chat passes on when the user starts a round of a project. */
 export type RoundArgs = { project: string; usersWords: string; title?: string; details?: string; chat?: string; chatProject?: string; session?: string };
@@ -525,6 +540,8 @@ const parsePlanSections = (text: string) => splitSections(text, TASK_SECTIONS);
 /** A task's text in one line, without its headings. */
 const gist = (text: string) => { const s = oneLine(text.replace(/^#+.*$/gm, " ")); return s.length > 200 ? `${s.slice(0, 200)}…` : s; };
 /** A session's own statuses while it goes on; paused and the ends count for every task in it. */
+/** Decisions wait too while a session is paused: an approval would start work again. */
+const PAUSED_FIRST = "This session is paused. Resume it, then decide.";
 const GOING: Status[] = ["open", "running", "in_review", "flagged", "waiting_approval"];
 const GOING_SQL = GOING.map((s) => `'${s}'`).join(", ");
 
@@ -1110,20 +1127,31 @@ export class BoardCore {
 
   /** What a seat's worker is doing, in words, for the page, get_status and the lead. */
   workerLine(debateId: string, seatKey: SeatKey): string {
-    const saved = this.seats(debateId).get(seatKey)?.savedSeat;
-    if (!saved) return this.workerWords(this.workerRow("debate_id = ? AND seat_key = ?", debateId, seatKey)) || "no worker";
-    const projectId = this.sql("SELECT project_id FROM debates WHERE id = ?", debateId)[0]?.project_id;
-    return this.workerWords(this.savedWorker(Number(projectId ?? 0), saved)) || "it has no worker yet: make its key on the project page";
+    return this.workerNow(debateId, this.seats(debateId).get(seatKey)?.savedSeat ?? "", seatKey).words;
+  }
+
+  private workerNow(debateId: string, saved: string, seatKey: SeatKey): WorkerNow {
+    const row = saved ? this.savedWorker(Number(this.sql("SELECT project_id FROM debates WHERE id = ?", debateId)[0]?.project_id ?? 0), saved)
+      : this.workerRow("debate_id = ? AND seat_key = ?", debateId, seatKey);
+    return { state: this.workerState(row), words: this.workerWords(row) || (saved ? "it has no worker yet: make its key on the project page" : "no worker") };
+  }
+
+  private workerState(w: WorkerRow | null): WorkerNow["state"] {
+    if (!w) return "none";
+    if (w.seenAt == null) return "new";
+    if (this.clock() - w.seenAt > WORKER_LEASE) return "away";
+    return w.state === "limit" || w.state === "failed" || w.state === "working" || w.state === "queued" ? w.state : "idle";
   }
 
   private workerWords(w: WorkerRow | null): string {
-    if (!w) return "";
-    if (w.seenAt == null) return "waiting for the worker to start on your computer";
-    if (this.clock() - w.seenAt > WORKER_LEASE) return `the worker isn't connected (last seen ${when(w.seenAt)}). Its computer may be off`;
-    if (w.state === "limit") return `the worker waits for the Claude usage limit${w.until ? `, next try ${when(w.until)}` : ""}`;
-    if (w.state === "failed") return "the worker needs you: Claude Code failed 3 times in a row. Look at the worker's window, then start it again";
-    if (w.state === "working") return "the worker is on it";
-    if (w.state === "queued") return "the worker does this next, once another seat's run on that computer is done";
+    const state = this.workerState(w);
+    if (!w || state === "none") return "";
+    if (state === "new") return "waiting for the worker to start on your computer";
+    if (state === "away") return `the worker isn't connected (last seen ${when(w.seenAt!)}). Its computer may be off`;
+    if (state === "limit") return `the worker waits for the Claude usage limit${w.until ? `, next try ${when(w.until)}` : ""}`;
+    if (state === "failed") return "the worker needs you: Claude Code failed 3 times in a row. Look at the worker's window, then start it again";
+    if (state === "working") return "the worker is on it";
+    if (state === "queued") return "the worker does this next, once another seat's run on that computer is done";
     return "the worker is connected and waiting";
   }
 
@@ -1357,7 +1385,7 @@ export class BoardCore {
   }
 
   /** How things stand now for an approval: what `whyNot` compares it with. */
-  private nowFor(g: ActionGrant): { action: Action | null; revision: string; waiting: boolean; at: number } {
+  private nowFor(g: ActionGrant): { action: Action | null; revision: string; waiting: boolean; paused: boolean; at: number } {
     const d = this.debate(g.debateId);
     const here = d && d.projectId === g.projectId ? this.threadWith(d, turnOf(g.source)) : undefined;
     // The latest result, and only if it is the very post the approval was asked for: the same text posted again gets the same version id.
@@ -1365,14 +1393,18 @@ export class BoardCore {
     return {
       action: here ? this.action(g.actionId) : null, revision: last && g.source === `turn:${last.id}` ? last.revision ?? "" : "",
       // A command runs only while its task waits for it; something done by hand is done by the seat's next turn.
-      waiting: !!here && (here.d.status === "waiting_approval" || (g.place === "hand" && here.d.status === "running")), at: this.clock(),
+      waiting: !!here && (here.d.status === "waiting_approval" || (g.place === "hand" && here.d.status === "running")), paused: here?.d.status === "paused", at: this.clock(),
     };
   }
 
   private actionCard(g: ActionGrant): ActionCard {
     const now = this.nowFor(g);
     const open = g.state === "pending" || (g.state === "granted" && g.usedAt == null && g.revokedAt == null);
-    return { ...g, words: outcomeWords(g), title: this.debate(g.debateId)?.title ?? g.debateId, problem: !open ? "" : g.state === "pending" ? changedSince(g, now) : whyNot(g, now) };
+    const paused = open && now.paused;
+    return {
+      ...g, paused, words: paused && g.state === "granted" ? "approved, and it waits until you resume the session" : outcomeWords(g), title: this.debate(g.debateId)?.title ?? g.debateId,
+      problem: !open ? "" : g.state === "pending" ? changedSince(g, now) : whyNot(g, { ...now, waiting: now.waiting || paused }),
+    };
   }
 
   private logChange(projectId: number, by: string, what: string): void {
@@ -1408,9 +1440,104 @@ export class BoardCore {
       changes: this.sql("SELECT at, by, what FROM project_changes WHERE project_id = ? ORDER BY id DESC LIMIT 50", id).map((r) => ({ at: Number(r.at), by: String(r.by), what: String(r.what) })),
       sessions: this.sql("SELECT id, title, status FROM debates WHERE project_id = ? ORDER BY created_at DESC LIMIT 50", id).map((r) => ({ id: String(r.id), title: String(r.title), status: r.status === "running" ? "Working" : STATUS_WORDS[r.status as Status] ?? String(r.status) })),
       approvals: this.actionGrants("project_id = ?", id).reverse().slice(0, 50).map((g) => this.actionCard(g)),
-      setup, cantStart: this.cantStart(setup),
+      setup, cantStart: this.cantStart(setup), now: this.projectNow(userId, id),
       workers: Object.fromEntries(setup.seats.filter((x) => x.worker).map((x) => [x.id, this.workerWords(this.savedWorker(id, x.id))]).filter(([, words]) => words)),
     };
+  }
+
+  /** What goes on in a project right now: what its page shows first, and refreshes by itself. */
+  projectNow(userId: number, id: number): ProjectNow {
+    const project = this.mustProject(userId, id);
+    const line = (r: Row) => ({ id: String(r.id), title: String(r.title), status: r.status === "running" ? "Working" : STATUS_WORDS[r.status as Status] ?? String(r.status) });
+    // One session at a time goes on in a project. An older board may have left more: they are listed, and Stop stops them too.
+    const going = this.goingAll(id);
+    const session = going.length ? this.debateView(String(going[0].id), userId) : null;
+    const over = session ? undefined : this.sql(`SELECT id, title, status FROM debates WHERE project_id = ? ORDER BY created_at DESC LIMIT 1`, id)[0];
+    return {
+      project: { id, name: project.name }, session, seats: session ? this.seatsNow(session, userId) : [], others: going.slice(1).map(line), last: over ? line(over) : null,
+      lastTest: this.lastTestIn(id, session),
+      running: this.actionGrants("project_id = ? AND used_at IS NOT NULL AND finished_at IS NULL AND command != ''", id).map((g) => g.action),
+    };
+  }
+
+  /** The project's sessions that still go on, the paused ones last. */
+  private goingAll(projectId: number): Row[] {
+    return this.sql(`SELECT id, title, status FROM debates WHERE project_id = ? AND status NOT IN (${ENDED_SQL}) ORDER BY status = 'paused', created_at DESC`, projectId);
+  }
+
+  /** The last test of the session that goes on, or before its first test the one from an earlier session. */
+  private lastTestIn(projectId: number, session: DebateView | null): ProjectNow["lastTest"] {
+    const of = (d: { id: string; title: string }, turns: Turn[]) => {
+      const test = lastTest(turns);
+      return test && { ...test, at: turns.find((x) => x.id === test.turnId)!.finishedAt, id: d.id, title: d.title };
+    };
+    const here = session && of(session.debate, session.turns);
+    if (here) return here;
+    const r = this.sql(`SELECT debate_id FROM turns WHERE kind = 'test' AND debate_id IN (SELECT id FROM debates WHERE project_id = ? ORDER BY created_at DESC LIMIT 10) ORDER BY id DESC LIMIT 1`, projectId)[0];
+    const d = r && this.debate(String(r.debate_id));
+    return d ? of(d, this.turns(d.id)) : null;
+  }
+
+  /** What each seat of the session does right now (now.ts has the rules and the words). */
+  private seatsNow(v: DebateView, userId: number): ProjectNow["seats"] {
+    const d = v.debate;
+    const turns = this.turns(d.id);
+    const threads = this.threads(d, turns);
+    const tasks = threads.flatMap((th) => (th.task ? [th.task] : []));
+    const open = this.openIn(d, turns, threads);
+    const asks = v.rounds?.asks ?? false;
+    return v.seats.map((s) => {
+      const mine = threads.filter((th) => (th.task?.seat ?? d.partner) === s.key && s.key !== d.origin);
+      const steps = open.filter((o) => o.st.author === s.key).map((o) => (o.st.kind === "task" ? "what to do next" : this.job(o.st)));
+      const at = mine.find((th) => th.task ? isStarted(th.task) : turns.length > 0);
+      const waits = mine.find((th) => th.task?.state === "open");
+      const app = s.app === "person" ? "" : DISPLAY[s.app];
+      const facts: SeatFacts = {
+        kind: s.kind === "worker" || s.kind === "person" ? s.kind : "chat", app, session: d.id, mine: s.userId === userId, joined: s.joinedAt != null,
+        silent: s.lastSeen == null ? null : Math.floor((this.clock() - s.lastSeen) / 60_000),
+        worker: s.kind === "worker" ? this.workerNow(d.id, s.savedSeat, s.key) : null,
+        step: steps.length > 1 ? `${steps[0]} (and ${steps.length - 1} more)` : steps[0] ?? "",
+        held: s.key === d.origin ? (asks ? { by: "you", words: "The round is tested. You choose: one more round, or finish." } : null) : at ? this.heldNow(at, tasks.length > 1) : null,
+        next: waits ? `task ${waits.task!.n} ${this.taskWords(waits, tasks)}` : "",
+        leads: s.key === d.origin, othersBusy: open.length > 0 || tasks.some(isOpen),
+      };
+      return { key: s.key, name: s.label || this.name(d.id, s.key), who: s.kind === "worker" ? "Claude Code on your computer" : s.kind === "person" ? (facts.mine ? "you" : "a person") : `${app} chat`, ...seatNow(facts, d.status === "paused") };
+    });
+  }
+
+  /** What a started task waits for when its own seat has nothing to write. */
+  private heldNow(th: Thread, several: boolean): SeatFacts["held"] {
+    const { d, turns } = th;
+    const name = several && th.task ? `Task ${th.task.n}: ` : "";
+    const ask = openAsk(th);
+    if (ask) return ask.passed ? { by: "you", words: `${name}It has a question for you.` } : { by: "other", words: `${name}It asked a question. ${this.name(d.id, d.origin)} answers it, or passes it to you.` };
+    if (d.status === "flagged") return { by: "you", words: `${name}${(d.waitReason || "A checker wants you to look at the result").replace(/\.$/, "")}.` };
+    if (d.status === "waiting_approval") {
+      const { pending } = this.waitsFor(th);
+      const words = `${name}${this.waitReasonFor(th)}.`;
+      return pending.length || d.projectId == null ? { by: "you", words } : { by: "other", words: `${words} Now: ${this.runnerLine(d.projectId)}.` };
+    }
+    if (d.status === "in_review") return { by: "other", words: `${name}Its result is being checked by ${pendingCheckers(d, turns).map((k) => this.name(d.id, k)).join(" and ") || "the checkers"}.` };
+    return { by: "other", words: `${name}${this.name(d.id, d.origin)} looks at its result.` };
+  }
+
+  /** Stop all seats: a pause, so the work stays and can go on. A command that already started still finishes. */
+  pageStopAll(userId: number, id: number): void {
+    this.mustProject(userId, id);
+    const going = this.goingAll(id);
+    if (!going.length) throw new BoardError("Nothing goes on in this project, so there is nothing to stop.");
+    this.run(() => { for (const r of going) if (r.status !== "paused") this.pause(String(r.id)); });
+  }
+
+  /** Go on with the session the page showed as stopped. */
+  pageGoOn(userId: number, id: number, debateId: string): void {
+    this.mustProject(userId, id);
+    const going = this.goingAll(id);
+    const r = going.find((x) => x.id === debateId);
+    if (!r) throw new BoardError("That session is over, so it can't go on.");
+    if (r.status !== "paused") return;
+    if (going.some((x) => x.status !== "paused")) throw new BoardError("Another session of this project goes on, and two would work in the same folders. Stop or finish that one first.");
+    this.resume(debateId);
   }
 
   // --- a project's saved setup (setup.ts), and rounds that start from it ------------------------------------
@@ -1716,6 +1843,7 @@ ${details}` : ""}`,
       const g = this.actionGrants("id = ?", grantId)[0];
       const d = g && this.debate(g.debateId);
       const th = d && this.threadWith(d, turnOf(g.source));
+      if (g?.state === "pending" && d?.status === "paused") throw new BoardError(PAUSED_FIRST);
       if (!g || g.state !== "pending" || !d || th?.d.status !== "waiting_approval") throw new BoardError("That action isn't waiting for your approval any more.");
       const problem = changedSince(g, this.nowFor(g));
       if (approve && problem) throw new BoardError(`${problem}, so this can't be approved. Decline it, and let the chats ask again.`);
@@ -1748,6 +1876,8 @@ ${details}` : ""}`,
 
   /** Ends what can't be used any more, gives up on a command that never reported back, and lets the session go on. */
   private settle(debateId: string): void {
+    // A pause ends nothing: resuming looks at the approvals again.
+    if (this.debate(debateId)?.status === "paused") return;
     for (const g of this.actionGrants("debate_id = ? AND state = 'granted' AND command != '' AND revoked_at IS NULL AND finished_at IS NULL", debateId)) {
       if (g.usedAt == null) {
         const why = whyNot(g, this.nowFor(g));
@@ -4267,6 +4397,7 @@ ${details}` : ""}`,
     const d = this.debate(debateId);
     const th = d && this.threads(d).find((x) => this.approvalOf(x) && (!task || x.task?.n === task));
     const pending = th ? waitingForApproval(th.d, th.turns) : null;
+    if (d?.status === "paused") throw new BoardError(PAUSED_FIRST);
     if (!d || !th || !pending) throw new BoardError("Nothing in this session is waiting for your approval.");
     this.run(() => {
       this.sql("UPDATE grants SET state = ?, granted_by = ?, granted_by_user = ?, granted_at = ?, note = ?, decided_turns = ? WHERE debate_id = ? AND source = ? AND state = 'pending'",
@@ -4316,6 +4447,17 @@ ${details}` : ""}`,
     }
     else if (latest(current(d, turns), "conclusion") || finishedDebating(d, turns, this.clock())) to = "finalizing";
     else to = debateTurns(turns).length ? "running" : "open";
+    const th: Thread = { d, turns, task: null };
+    const waits = this.waitsFor(th);
+    if (d.mode === "tasks" && to === "running" && (waits.pending.length || waits.running.length)) {
+      // It was paused while something waited for the user's approval, so it waits for that again.
+      this.run(() => {
+        this.transition(d.id, "user_resume", { to: "waiting_approval", waitReason: this.waitReasonFor(th) });
+        this.settle(d.id);
+      });
+      this.changed();
+      return;
+    }
     this.transition(d.id, "user_resume", { to, waitReason: "" });
     this.finishSigned(d.id);
     this.changed();

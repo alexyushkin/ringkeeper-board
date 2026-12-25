@@ -275,6 +275,78 @@ def test_it_ends_after_24_hours_and_the_session_goes_on(lab):
     assert lab.status() == "running" and "It wasn't used within 24 hours" in lab.lead_hears()
 
 
+@pytest.fixture(params=[False, True], ids=["tasks", "an older session"])
+def pausing(request, lab):
+    """A session that waits for an approval, also as one opened before tasks had their own lines."""
+    if request.param:
+        with lab.store.tx() as c:
+            c.execute("UPDATE debates SET settings_json = json_set(settings_json, '$.per_task', json('false'), '$.rounds', 0)")
+    return lab
+
+
+def _pause(lab):
+    debates.pause(lab.store, lab.id)
+    assert lab.status() == "paused"
+
+
+def _resume(lab, to="waiting_approval"):
+    debates.resume(lab.store, lab.id)
+    assert lab.status() == to
+
+
+def test_nothing_is_decided_while_paused_and_it_waits_for_the_same_decision_afterwards(pausing):
+    lab = pausing.asked()
+    g = lab.waiting()[0]
+    _pause(lab)
+    assert pb.card(lab.store, g)["paused"]
+    for yes in (True, False):
+        with pytest.raises(approvals.ApprovalError, match="This session is paused. Resume it, then decide."):
+            lab.decide(g, yes)
+    assert lab.offer()["state"] == "wait"
+    _resume(lab)
+    assert lab.store.get_debate(lab.id).wait_reason == "Waiting for your approval: push main"
+    lab.decide(g)
+    assert lab.start(lab.offer())["state"] == "go"
+
+
+def test_an_approved_command_waits_out_a_pause_and_then_runs_once(pausing):
+    lab = pausing.approved()
+    o = lab.offer()
+    _pause(lab)
+    assert lab.offer()["state"] == "wait"
+    assert lab.start(o) == {"state": "no", "reason": "The session is paused"}
+    pb.settle_all(lab.store)
+    x = pb.card(lab.store, lab.grants()[0])
+    assert x["problem"] == "" and x["words"] == "approved, and it waits until you resume the session"
+    _resume(lab)
+    assert lab.start(o)["state"] == "go" and lab.start(o)["state"] == "no"
+
+
+def test_a_command_that_started_before_the_pause_finishes_and_the_other_approval_isnt_lost(pausing):
+    lab = pausing.approved(f"- push main at commit {A}\n- publish at commit {A}")
+    o = lab.offer()
+    lab.start(o)
+    _pause(lab)
+    lab.done(o)
+    assert lab.status() == "paused" and lab.offer()["state"] == "wait"
+    _resume(lab)
+    o = lab.offer()
+    assert o["state"] == "run" and o["action"] == "publish"
+    lab.start(o)
+    lab.done(o)
+    assert lab.status() == "running"
+
+
+def test_a_pause_doesnt_make_the_24_hours_longer(pausing):
+    lab = pausing.approved()
+    o = lab.offer()
+    _pause(lab)
+    lab.env.clock.t += 25 * HOUR
+    pb.settle_all(lab.store)
+    _resume(lab, "running")
+    assert lab.start(o)["state"] == "no"
+
+
 def test_a_crash_halfway_is_never_run_again_and_the_user_is_told(lab):
     o = lab.approved().offer()
     lab.start(o)

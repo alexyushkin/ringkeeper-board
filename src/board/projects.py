@@ -93,12 +93,13 @@ class ActionGrant:
 @dataclass
 class Now:
     """How things stand now for an approval. revision: the session's current result version; action: the action as it
-    stands now; waiting: whether the session waits for approvals."""
+    stands now; waiting: whether the session waits for approvals; paused: whether the user paused it."""
 
     action: Action | None
     revision: str
     waiting: bool
     at: float
+    paused: bool = False
 
 
 def _one_line(s: str) -> str:
@@ -189,7 +190,7 @@ def why_not(g: ActionGrant, now: Now) -> str:
         return why
     if g.expires_at is not None and now.at >= g.expires_at:
         return "It wasn't used within 24 hours"
-    return "" if now.waiting else "The session isn't waiting for it"
+    return "" if now.waiting else "The session is paused" if now.paused else "The session isn't waiting for it"
 
 
 def changed(g: ActionGrant, now: Now) -> str:

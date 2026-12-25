@@ -74,7 +74,7 @@ def test_waiting_for_approval_only_moves_on_with_approve_or_decline(env):
     d = env.store.list_debates()[0]
     env.store.transition(d.id, "start_turn")
     env.store.transition(d.id, "needs_approval", wait_reason="Waiting for your approval: pay $200")
-    for fn in (debates.resume, debates.finalize_now, debates.pause):
+    for fn in (debates.resume, debates.finalize_now):
         with pytest.raises(TransitionRefused, match="waiting for your approval"):
             fn(env.store, d.id)
     with pytest.raises(debates.DebateError, match="Nothing in this session"):

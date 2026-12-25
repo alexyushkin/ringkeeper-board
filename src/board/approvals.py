@@ -59,7 +59,7 @@ def ask_for_steps(store: Store, debate_id: str, result: Turn, c) -> None:
                         request_text=ask)
 
 
-def _waits_for(store: Store, th: Thread, c) -> tuple[list, list]:
+def waits_for(store: Store, th: Thread, c) -> tuple[list, list]:
     """What a line of work waits for: the user's decisions, and (in a project) approved actions the runner hasn't
     finished. Its own steps, and blocked client writes when it is the only one going: Ringkeeper Connect names the
     session, not the seat, so with several tasks going a blocked write holds up none of them."""
@@ -74,8 +74,12 @@ def _waits_for(store: Store, th: Thread, c) -> tuple[list, list]:
             [g for g in of_debate(store, th.d.id, c) if unsettled(g) and mine(g.source)])
 
 
+# Decisions wait too while a session is paused: an approval would start work again.
+PAUSED_FIRST = "This session is paused. Resume it, then decide."
+
+
 def wait_reason_for(store: Store, th: Thread, c) -> str:
-    pending, running = _waits_for(store, th, c)
+    pending, running = waits_for(store, th, c)
     if not pending:
         return ("Approved. Waiting for the runner on your computer: " + "; ".join(g.action for g in running))[:430]
     parts = [f"{g.action} on {g.connection_name or g.connection} ({g.environment})" if g.connection else g.action
@@ -91,7 +95,7 @@ def after_decision(store: Store, debate_id: str, approved: bool, c) -> None:
     for th in threads(store, d, c=c):
         if th.state != "waiting_approval":
             continue
-        pending, running = _waits_for(store, th, c)
+        pending, running = waits_for(store, th, c)
         if pending or running:
             say(store, th, wait_reason_for(store, th, c), c)
         else:

@@ -430,8 +430,8 @@ describe("older boards, and the pages", () => {
     const p = core.pageAddProject(1, "Harbor site", null);
     const at = `/projects/${p}`;
     expect((await page(at)).text).toContain("no seat that can do a task yet");
-    expect((await page(`${at}/seat`, { label: "Demo <b>", app: "worker", job: "The demo page", folder: "demo site" })).to).toBe(at);
-    expect((await page(`${at}/setup`, { ...TEXTS })).to).toBe(at);
+    expect((await page(`${at}/seat`, { label: "Demo <b>", app: "worker", job: "The demo page", folder: "demo site" })).to).toBe(`${at}?open=setup#setup`);
+    expect((await page(`${at}/setup`, { ...TEXTS })).to).toBe(`${at}?open=setup#setup`);
     let text = (await page(at)).text;
     expect(text).toContain("Start a round on Harbor site");
     expect(text).toContain("Demo &#60;b&#62;");
@@ -441,11 +441,11 @@ describe("older boards, and the pages", () => {
     const key = shown.match(/rbw_[0-9a-f]{64}/)![0];
     expect(shown).toContain("you call it “demo site”");
     expect((await page(at)).text).not.toContain(key);
-    expect((await page(`${at}/seat/p1`, { label: "Demo", app: "worker", folder: "demo site" })).to).toBe(at);
+    expect((await page(`${at}/seat/p1`, { label: "Demo", app: "worker", folder: "demo site" })).to).toBe(`${at}?open=setup#setup`);
     expect((await new Pc(key).ask()).seat).toBe("Demo");
-    expect((await page(`${at}/seat/p1/worker/remove`, {})).to).toBe(at);
+    expect((await page(`${at}/seat/p1/worker/remove`, {})).to).toBe(`${at}?open=setup#setup`);
     expect(await new Pc(key).ask()).toBeNull();
-    expect((await page(`${at}/seat/p1/remove`, {})).to).toBe(at);
+    expect((await page(`${at}/seat/p1/remove`, {})).to).toBe(`${at}?open=setup#setup`);
     expect(setupOf(p).seats).toEqual([]);
     text = (await page(at)).text;
     expect(text).toContain("took out the seat &#34;Demo&#34;");

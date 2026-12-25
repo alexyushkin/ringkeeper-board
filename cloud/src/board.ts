@@ -259,6 +259,9 @@ export class Board extends DurableObject<Env> {
   // --- projects, and the runner on the user's computer (runner.ts) ---
   projectsAs(userId: number) { return asResult(() => this.core.pageProjects(userId)); }
   addProjectAs(userId: number, name: string, clientId: number | null) { return asResult(() => this.core.pageAddProject(userId, name, clientId)); }
+  projectNowAs(userId: number, id: number) { return asResult(() => this.core.projectNow(userId, id)); }
+  stopAllAs(userId: number, id: number, base: string) { return this.run(base, () => asResult(() => this.core.pageStopAll(userId, id))); }
+  goOnAs(userId: number, id: number, session: string, base: string) { return this.run(base, () => asResult(() => this.core.pageGoOn(userId, id, session))); }
   projectViewAs(userId: number, id: number) { return asResult(() => this.core.projectView(userId, id)); }
   setListAs(userId: number, id: number, actionId: number, list: string, base: string) { return this.run(base, () => asResult(() => this.core.pageSetList(userId, id, actionId, list))); }
   addHandAs(userId: number, id: number, name: string) { return asResult(() => this.core.pageAddHand(userId, id, name)); }
