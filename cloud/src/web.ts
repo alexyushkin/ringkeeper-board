@@ -5,6 +5,9 @@ import type { DebateView, SavedContext } from "./board";
 import type { ActionCard, ProjectView, SharedFile, TaskView } from "./core";
 import { LIST_WORDS, PLACE_WORDS, listsFor } from "./projects";
 import type { Listed } from "./projects";
+import { TEXTS, TEXT_WORDS } from "./setup";
+import type { SavedSeat, SetupTexts } from "./setup";
+import type { App } from "./rules";
 import { sizeText, typeWord } from "./files";
 import { envChanged, envLabel, envMismatch, person, scopeLabel, scopeMeans } from "./grants";
 import { CAN, COMMENT_HINT, ROLES } from "./team";
@@ -412,14 +415,65 @@ export function actionRow(g: ActionCard, back: string, title: string, owner: boo
 export function projectsPage(list: { id: number; name: string; client: string; sessions: number; runner: string }[], clients: { id: number; name: string }[], error = ""): Response {
   const rows = list.map((p) => `<li><a href="/projects/${p.id}"><strong>${escape(p.name)}</strong></a>${p.client ? ` <span class="muted">for ${escape(p.client)}</span>` : ""}<div class="muted">${p.sessions} session${p.sessions === 1 ? "" : "s"} · ${escape(p.runner)}</div></li>`).join("");
   return html("Projects", `<h1 style="font-size:1.4rem">Projects</h1>${error ? `<p class="error">${escape(error)}</p>` : ""}
-<p class="muted">A project says what an agent may do by itself, what waits for your approval, and what never happens. Put a task session in one on its page.</p>
+<p class="muted">A project keeps its seats, your rules, and what an agent may do by itself, what waits for your approval and what never happens. One sentence in a chat then starts a round.</p>
 <div class="card">${rows ? `<ul class="list">${rows}</ul>` : `<p class="muted">None yet.</p>`}</div>
 <div class="card"><h2 style="font-size:1.1rem;margin-top:0">New project</h2><form method="post" action="/projects"><p class="row"><input name="name" placeholder="Name" maxlength="80" required>
 <select name="client" aria-label="Client"><option value="">No client</option>${clients.map((c) => `<option value="${c.id}">${escape(c.name)}</option>`).join("")}</select><button>Add</button></p></form></div>`, { signedIn: true, status: error ? 400 : 200 });
 }
 
-/** One project: its three lists, the runner, its approvals and every change. */
-export function projectPage(v: ProjectView, error = "", top = ""): Response {
+const TEXT_HINTS: Record<(typeof TEXTS)[number], [string, string]> = {
+  rules: ["What every seat should keep to, and decisions already made. The lead answers questions from this.", "Prices are always shown with cents."],
+  test: ["How the lead tests the real product at the end of a round.", "Open the menu page, press Download, and check the file against the page."],
+  publish: ["How a finished change goes live, and who does it.", "The site: push main. The booking app: I publish it by hand."],
+  links: ["Where things are. One per line.", "Live site: https://harbor-bakery.example"],
+};
+
+/** What was typed when the board couldn't save it, so nothing has to be typed again. A new seat has no id. */
+export type Draft = { texts?: SetupTexts; seat?: SavedSeat };
+
+/** The saved setup: the seats, each with its worker, and the user's own texts. */
+function setupCard(v: ProjectView, draft: Draft = {}): string {
+  const at = `/projects/${v.project.id}`;
+  const form = (saved: SavedSeat | null) => {
+    const s = draft.seat && draft.seat.id === (saved?.id ?? "") ? draft.seat : saved;
+    const holder = s ? (s.worker ? "worker" : s.app) : "worker";
+    const pick = (value: string, words: string) => `<option value="${value}"${holder === value ? " selected" : ""}>${words}</option>`;
+    return `<form method="post" action="${at}/seat${saved ? `/${saved.id}` : ""}"><p><label>Name<input name="label" maxlength="60" required value="${escape(s?.label ?? "")}" placeholder="Site code" style="width:100%"></label></p>
+<p><label>Who holds it<br><select name="app" style="width:100%">${pick("worker", "Claude Code on my computer (the worker)")}${pick("claude", "A Claude chat")}${pick("gpt", "A ChatGPT chat")}${pick("grok", "A Grok chat")}${pick("person", "Me, on the board page")}</select></label></p>
+<p><label>Job, in your words<textarea name="job" maxlength="1400">${escape(s?.job ?? "")}</textarea></label></p>
+<p><label>What it may change<textarea name="may" maxlength="500" style="min-height:3rem" placeholder="Only the export package, on its own branch">${escape(s?.may ?? "")}</textarea></label></p>
+<p><label>Your name for its folder (only for the worker)<input name="folder" maxlength="60" value="${escape(s?.folder ?? "")}" placeholder="export package" style="width:100%"></label></p>
+<p style="font-size:.9rem"><label><input type="checkbox" name="must_pass" value="1"${s?.mustPass ? " checked" : ""}> Must pass results (it checks the others' work and gets no tasks)</label></p><p><button>${saved ? "Save" : "Add seat"}</button></p></form>`;
+  };
+  const rows = v.setup.seats.map((s) => {
+    const words = v.workers[s.id];
+    const key = !s.worker ? "" : `<div class="row" style="margin-top:.25rem"><form method="post" action="${at}/seat/${s.id}/worker"${words ? ` data-confirm="${escape(`Make a new worker key for ${s.label}? The one it uses now stops working at once.`)}"` : ""}><button${words ? ` class="secondary"` : ""}>${words ? "New worker key" : "Connect my computer"}</button></form>${words ? `<form method="post" action="${at}/seat/${s.id}/worker/remove" data-confirm="${escape(`End the worker key of ${s.label}? The worker on your computer stops working this seat at once.`)}"><button class="secondary">End its key</button></form>` : ""}</div>`;
+    const who = s.app === "person" ? "me, on the board page" : s.worker ? "Claude Code on my computer" : `${DISPLAY[s.app as App]} chat`;
+    return `<li><strong>${escape(s.label)}</strong> <span class="muted">(${escape(who)}${s.folder ? `, in “${escape(s.folder)}”` : ""}${s.mustPass ? ", must pass results" : ""})</span>
+<div>${s.job ? `Job: “${escape(s.job)}”` : `<span class="muted">No job set.</span>`}</div>${s.may ? `<div class="muted" style="font-size:.9rem">May change: ${escape(s.may)}</div>` : ""}${s.worker ? `<div style="font-size:.9rem">Now: ${escape(words ?? "not connected to your computer yet")}.</div>` : ""}${key}
+<details${draft.seat?.id === s.id ? " open" : ""}><summary style="padding:.4rem 0">Change</summary>${form(s)}<form method="post" action="${at}/seat/${s.id}/remove" data-confirm="${escape(`Take ${s.label} out of the setup?${s.worker ? " Its worker key stops working at once." : ""}`)}"><button class="secondary">Take it out</button></form></details></li>`;
+  }).join("");
+  const texts = TEXTS.map((n) => `<p><label><strong>${TEXT_WORDS[n]}</strong> <span class="muted">${TEXT_HINTS[n][0]}</span><textarea name="${n}" placeholder="${escape(TEXT_HINTS[n][1])}">${escape((draft.texts ?? v.setup)[n])}</textarea></label></p>`).join("");
+  const filled = TEXTS.filter((n) => v.setup[n]).map((n) => TEXT_WORDS[n].toLowerCase());
+  return `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Setup</h2>
+${v.cantStart ? `<p class="muted">Save the seats and your texts once. Then one sentence in a chat starts a round. ${escape(v.cantStart)}</p>` : `<p>To start a round, say in the chat that should lead it: <strong>“Start a round on ${escape(v.project.name)}: …”</strong> and what you want.</p>`}
+${rows ? `<ul class="list">${rows}</ul>` : ""}<details${rows && draft.seat?.id !== "" ? "" : " open"}><summary style="padding:.4rem 0">Add a seat</summary><p class="muted" style="font-size:.9rem">The chat that starts the round leads, so it needs no seat here. Neither does an app without agents, such as a website builder: add what is done there under “Add something done by hand”.</p>${form(null)}</details>
+<details${draft.texts ? " open" : ""}><summary style="padding:.4rem 0">What every round knows</summary><p class="muted" style="font-size:.9rem">${filled.length ? `Saved: ${escape(filled.join(", "))}.` : "Nothing saved yet."} Every seat reads this, so leave out passwords and keys. It guides the agents but doesn't stop them: the three lists do.</p>
+<form method="post" action="${at}/setup">${texts}<p><button>Save</button></p></form></details>
+<p class="muted" style="font-size:.85rem;margin-bottom:0">Only you can change this, here. A session that goes on keeps what it started with.</p></div>`;
+}
+
+/** A saved seat's new worker key, shown once, with what to do with it. */
+export function seatKeyCard(v: ProjectView, seatId: string, key: string, base: string): string {
+  const s = v.setup.seats.find((x) => x.id === seatId);
+  return `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">Connect your computer to ${escape(s?.label ?? "the seat")}</h2>
+<p>On the computer with the project, in the Ringkeeper Board folder, run <code>uv run board worker add</code>. It asks for these two, and for the folder the agent may work in${s?.folder ? ` (you call it “${escape(s.folder)}”)` : ""}:</p>
+<p>Board address: <code>${escape(base)}</code></p><p style="overflow-wrap:anywhere">Worker key (shown only now): <code>${escape(key)}</code></p>
+<p class="muted">Then start it with <code>uv run board worker run</code>. You do this once: the key runs this seat in every round of this project, and nothing else. It can't lead, approve or start a round.</p></div>`;
+}
+
+/** One project: its setup, its three lists, the runner, its approvals and every change. */
+export function projectPage(v: ProjectView, error = "", top = "", draft: Draft = {}): Response {
   const at = `/projects/${v.project.id}`;
   const card = (list: Listed, note: string) => {
     const rows = v.actions.filter((a) => a.list === list).map((a) => `<li><strong>${escape(a.name)}</strong> <span class="muted">${escape(PLACE_WORDS[a.place])}</span>${a.command && a.command !== a.name ? `<div><code>${escape(a.command)}</code></div>` : ""}
@@ -429,6 +483,7 @@ ${a.place === "agent" && list === "ask" ? `<div class="muted">The agent can't ru
   };
   const list = (xs: string[], none: string) => (xs.length ? `<ul class="list">${xs.join("")}</ul>` : `<p class="muted">${none}</p>`);
   return html(v.project.name, `<h1 style="font-size:1.4rem">${escape(v.project.name)}</h1>${v.client ? `<p class="muted">For ${escape(v.client)}</p>` : ""}${error ? `<p class="error">${escape(error)}</p>` : ""}${top}
+${setupCard(v, draft)}
 ${card("ahead", "The agent does these without asking, besides work on its own branch.")}
 ${card("ask", "Everything new starts here. Each approval is for one exact version and works once.")}
 ${card("never", "These can't be asked for or approved.")}
@@ -436,9 +491,9 @@ ${card("never", "These can't be asked for or approved.")}
 <form method="post" action="${at}/add"><p class="row"><input name="name" placeholder="publish the site" maxlength="60" required><button>Add</button></p></form></div>
 <div class="card"><h2 style="font-size:1.1rem;margin-top:0">The runner</h2><p>Now: ${escape(v.runner)}.</p><p class="muted">It runs the commands you approve, in your own account, where the agent can't reach it. Your computer has to be on.</p>
 <div class="row"><form method="post" action="${at}/runner"${v.hasRunner ? ` data-confirm="Make a new runner key? The one it uses now stops working at once."` : ""}><button class="secondary">${v.hasRunner ? "New runner key" : "Set up the runner"}</button></form>${v.hasRunner ? `<form method="post" action="${at}/runner/remove" data-confirm="Turn the runner off? Its key stops working at once."><button class="secondary">Turn it off</button></form>` : ""}</div></div>
-<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Sessions</h2>${list(v.sessions.map((s) => `<li><a href="/d/${escape(s.id)}">${escape(s.title)}</a> <span class="pill">${escape(s.status)}</span></li>`), "None yet. Open a task session and pick this project there.")}</div>
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Sessions</h2>${list(v.sessions.map((s) => `<li><a href="/d/${escape(s.id)}">${escape(s.title)}</a> <span class="pill">${escape(s.status)}</span></li>`), "None yet.")}</div>
 <div class="card"><h2 style="font-size:1.1rem;margin-top:0">Approvals</h2>${list(v.approvals.map((g) => g.state === "pending" ? `<li><span class="pill">Waiting for you</span> <a href="/d/${escape(g.debateId)}">${escape(g.action)}</a></li>` : actionRow(g, at, g.title, true)), "None yet.")}</div>
-<div class="card"><details><summary>Every change to the lists</summary>${list(v.changes.map((c) => `<li>${escape(c.what)} <span class="muted">· ${escape(c.by)}, ${time(c.at)}</span></li>`), "None yet.")}</details></div>`, { signedIn: true, status: error ? 400 : 200 });
+<div class="card"><details><summary>Every change to the setup and the lists</summary>${list(v.changes.map((c) => `<li>${escape(c.what)} <span class="muted">· ${escape(c.by)}, ${time(c.at)}</span></li>`), "None yet.")}</details></div>`, { signedIn: true, status: error ? 400 : 200 });
 }
 
 /** The runner's new key, shown once, with what to do with it. */
@@ -457,7 +512,9 @@ function projectForm(v: DebateView): string {
   const pick = v.role !== "Owner" || ENDED.includes(d.status) ? "" : (v.projects ?? []).length
     ? `<form method="post" action="/d/${escape(d.id)}/project"><p class="row"><select name="project" aria-label="Project"><option value="0">No project</option>${v.projects!.map((p) => `<option value="${p.id}"${p.id === v.project?.id ? " selected" : ""}>${escape(p.name)}</option>`).join("")}</select><button class="secondary">Save</button></p></form>`
     : `<p class="muted">Not in a project. <a href="/projects">Make one</a> to set what an agent may do by itself and what waits for you.</p>`;
-  return now || pick ? `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Project</h2>${now}${pick}</div>` : "";
+  const save = v.role === "Owner" && v.project && v.seats.length > 1
+    ? `<form method="post" action="/d/${escape(d.id)}/save-setup" data-confirm="Copy this session's seats and jobs into the project's setup? Seats there with the same name are changed."><button class="secondary">Save these seats to the project's setup</button></form>` : "";
+  return now || pick ? `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Project</h2>${now}${d.settings.setup ? "" : pick}${save}</div>` : "";
 }
 
 /** The Owner adds a seat on the page. */
@@ -511,6 +568,9 @@ const SWITCH_LABELS: [keyof Pick<DebateView["seats"][number], "givesWork" | "mus
 function workerForms(d: DebateView["debate"], s: DebateView["seats"][number]): string {
   if (d.mode !== "tasks" || s.app !== "claude" || s.key === d.origin || s.kind === "person" || s.kind === "headless") return "";
   const at = `/d/${escape(d.id)}/seat/${escape(s.key)}/worker`;
+  if (s.savedSeat) {
+    return `<form method="post" action="${at}/remove" data-confirm="${escape(`Take ${s.label} back from the worker for this session? The seat then waits for a chat.`)}" style="margin:.25rem 0"><button class="secondary">Take it back from the worker</button></form><p class="muted" style="font-size:.9rem">Its worker key is on the <a href="/projects/${d.projectId}">project page</a>.</p>`;
+  }
   if (s.kind === "worker") {
     return `<div class="row"><form method="post" action="${at}" data-confirm="${escape(`Make a new worker key for ${s.label}? The one it uses now stops working at once.`)}"><button class="secondary">New worker key</button></form>
 <form method="post" action="${at}/remove" data-confirm="${escape(`Take ${s.label} back from the worker? Its key stops working at once, and the seat waits for a chat.`)}"><button class="secondary">Take it back from the worker</button></form></div>`;

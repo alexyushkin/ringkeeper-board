@@ -4,7 +4,7 @@ import type { Sql } from "../src/core";
 
 export function beforeTasks(sql: Sql): void {
   for (const r of sql("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'count_%'")) sql(`DROP TRIGGER ${r.name}`);
-  sql("DROP INDEX IF EXISTS grants_runner");
+  for (const x of ["grants_runner", "debates_going"]) sql(`DROP INDEX IF EXISTS ${x}`);
   sql("DROP TABLE IF EXISTS session_tasks");
   sql("ALTER TABLE turns DROP COLUMN task_id");
   sql("ALTER TABLE debates DROP COLUMN changes");

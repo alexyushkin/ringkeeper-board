@@ -8,8 +8,9 @@ import { inviteEmail, signInEmail } from "./team";
 import type { PageResult } from "./result";
 import {
   agentsCard, approvalsPage, checkKeyCard, contextsPage, debatePage, html, linkPage, listPage, messagePage, settingsPage, signInPage, teamHome, teamPage, workerKeyCard,
-  projectPage, projectsPage, runnerKeyCard, teammateList, thread,
+  projectPage, projectsPage, runnerKeyCard, seatKeyCard, teammateList, thread,
 } from "./web";
+import type { Draft } from "./web";
 import { COOKIE, clearCookie, cookieValue, formOf, makeSession, makeTeammateSession, safeNext, samePassword, sessionUser, setCookie } from "./session";
 
 type Maybe<T> = T | Promise<T>;
@@ -20,7 +21,7 @@ export type BoardApi = {
     | "control" | "answerAs" | "setRoundsAs" | "decideRoundAs" | "decideSteps" | "person" | "clients" | "teamView" | "addClient" | "renameClient" | "invite" | "setRole" | "remove"
     | "signInFor" | "signInLink" | "linkInfo" | "useLink" | "updatePerson" | "email" | "fileForPage" | "shareFileFromForm" | "deleteDebateAs" | "setSeatAs" | "setDirectAs" | "sendOnAs" | "undoJobAs" | "acceptAnywayAs" | "makeWorkerKeyAs" | "removeWorkerAs" | "freeSeatAs" | "sendBackAs" | "checkAs"
     | "agentsView" | "makeAgentKey" | "projectsAs" | "addProjectAs" | "projectViewAs" | "setListAs" | "addHandAs" | "removeActionAs" | "setProjectAs" | "addSeatAs"
-    | "makeRunnerKeyAs" | "removeRunnerAs" | "revokeAgentKey"]: (...args: any[]) => Maybe<any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+    | "saveTextsAs" | "saveSeatAs" | "dropSeatAs" | "makeSeatKeyAs" | "removeSeatKeyAs" | "saveFromSessionAs" | "makeRunnerKeyAs" | "removeRunnerAs" | "revokeAgentKey"]: (...args: any[]) => Maybe<any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 };
 
 const redirect = (to: string, headers = new Headers()) => {
@@ -212,9 +213,15 @@ export async function boardPages(request: Request, b: BoardApi, password: string
     }
     return redirect(`/d/${id}`);
   }
-  const pm = path.match(/^\/d\/(d[0-9a-f]{8})\/(project|add-seat)$/);
+  const pm = path.match(/^\/d\/(d[0-9a-f]{8})\/(project|add-seat|save-setup)$/);
   if (pm && request.method === "POST") {
     const form = await formOf(request);
+    if (pm[2] === "save-setup") {
+      const saved: PageResult<number> = await b.saveFromSessionAs(uid, pm[1], base);
+      if (saved.ok) return redirect(`/projects/${saved.value}`);
+      const at = saved.kind === "invalid" ? await b.debateView(pm[1], uid) : null;
+      return at ? debatePage(at, saved.message) : failed(saved, owner, `/d/${pm[1]}`);
+    }
     const r: PageResult = pm[2] === "project" ? await b.setProjectAs(uid, pm[1], Number(form.get("project")) || 0, base)
       : await b.addSeatAs(uid, pm[1], String(form.get("app") ?? ""), String(form.get("label") ?? ""), String(form.get("job") ?? ""), { givesWork: form.get("gives_out_work") === "1", mustPass: form.get("must_pass") === "1" }, base);
     if (r.ok) return redirect(`/d/${pm[1]}`);
@@ -278,25 +285,39 @@ async function projectRoutes(request: Request, b: BoardApi, path: string, base: 
     const r: PageResult<number> = await b.addProjectAs(OWNER, String(form.get("name") ?? ""), Number(form.get("client")) || null);
     return r.ok ? redirect(`/projects/${r.value}`) : home(r.message);
   }
-  const m = path.match(/^\/projects\/(\d{1,12})(?:\/(add|runner|runner\/remove)|\/action\/(\d{1,12})(\/remove)?)?$/);
+  const m = path.match(/^\/projects\/(\d{1,12})(?:\/(add|runner|runner\/remove|setup|seat)|\/action\/(\d{1,12})(\/remove)?|\/seat\/(p\d{1,6})(\/remove|\/worker|\/worker\/remove)?)?$/);
   if (!m) return notFound(true);
   const id = Number(m[1]);
-  const show = async (error = "", top = "") => {
+  const show = async (error = "", top = "", draft: Draft = {}) => {
     const r: PageResult<never> = await b.projectViewAs(OWNER, id);
-    return r.ok ? projectPage(r.value, error, top) : notFound(true);
+    return r.ok ? projectPage(r.value, error, top, draft) : notFound(true);
   };
-  if (request.method !== "POST") return m[2] || m[3] ? notFound(true) : show();
+  if (request.method !== "POST") return m[2] || m[3] || m[5] ? notFound(true) : show();
   const form = await formOf(request);
   if (m[2] === "runner") {
     const made: PageResult<string> = await b.makeRunnerKeyAs(OWNER, id);
     return made.ok ? show("", runnerKeyCard(made.value, base)) : notFound(true);
   }
-  const r: PageResult = m[2] === "add" ? await b.addHandAs(OWNER, id, String(form.get("name") ?? ""))
+  if (m[6] === "/worker") {
+    const made: PageResult<string> = await b.makeSeatKeyAs(OWNER, id, m[5], base);
+    if (!made.ok) return made.kind === "invalid" ? show(made.message) : notFound(true);
+    const v: PageResult<Parameters<typeof projectPage>[0]> = await b.projectViewAs(OWNER, id);
+    return v.ok ? projectPage(v.value, "", seatKeyCard(v.value, m[5], made.value, base)) : notFound(true);
+  }
+  const text = (name: string) => String(form.get(name) ?? "");
+  const seat = () => ({ label: text("label"), app: text("app") === "worker" ? "claude" : text("app"), job: text("job"), may: text("may"), folder: text("folder"), mustPass: text("must_pass") === "1", worker: text("app") === "worker" });
+  const texts = () => ({ rules: text("rules"), test: text("test"), publish: text("publish"), links: text("links") });
+  const r: PageResult = m[2] === "setup" ? await b.saveTextsAs(OWNER, id, texts())
+    : m[2] === "seat" || (m[5] && !m[6]) ? await b.saveSeatAs(OWNER, id, m[5] ?? "", seat(), base)
+    : m[6] === "/remove" ? await b.dropSeatAs(OWNER, id, m[5], base)
+    : m[6] === "/worker/remove" ? await b.removeSeatKeyAs(OWNER, id, m[5], base)
+    : m[2] === "add" ? await b.addHandAs(OWNER, id, String(form.get("name") ?? ""))
     : m[2] === "runner/remove" ? await b.removeRunnerAs(OWNER, id)
       : m[4] ? await b.removeActionAs(OWNER, id, Number(m[3]), base)
         : await b.setListAs(OWNER, id, Number(m[3]), String(form.get("list") ?? ""), base);
   if (r.ok) return redirect(`/projects/${id}`);
-  return r.kind === "invalid" ? show(r.message) : failed(r, true, `/projects/${id}`);
+  const draft: Draft = m[2] === "setup" ? { texts: texts() } : m[2] === "seat" || (m[5] && !m[6]) ? { seat: { id: m[5] ?? "", ...seat() } as Draft["seat"] } : {};
+  return r.kind === "invalid" ? show(r.message, "", draft) : failed(r, true, `/projects/${id}`);
 }
 
 /** The Team pages: the Owner only. */
