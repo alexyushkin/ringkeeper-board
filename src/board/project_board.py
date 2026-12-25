@@ -190,8 +190,13 @@ def page_add_project(store: Store, user_id: int, name: str, client_id: int | Non
                          (clean, client_id, store.clock())).lastrowid
 
 
-def project_view(store: Store, user_id: int, project_id: int) -> dict:
+def project_view(store: Store, user_id: int, project_id: int, max_seats: int) -> dict:
+    from board.now import project_now
+    from board.project_setup import cant_start, setup_of
+    from board.worker_seats import saved_worker, words_of
+
     p = _must(store, user_id, project_id)
+    setup = setup_of(store, p.id)
     with store._conn() as c:
         changes = [dict(r) for r in c.execute("SELECT at, by, what FROM project_changes WHERE project_id = ? ORDER BY id "
                                               "DESC LIMIT 50", (p.id,)).fetchall()]
@@ -202,7 +207,10 @@ def project_view(store: Store, user_id: int, project_id: int) -> dict:
         approvals = [card(store, g, c) for g in reversed(action_grants(store, "project_id = ?", (p.id,), c)[-50:])]
     return {"project": p, "client": (store.client(p.client_id) or {}).get("name", ""), "actions": actions(store, p.id),
             "changes": changes, "runner": runner_line(store, p.id), "sessions": sessions, "approvals": approvals,
-            "has_runner": _runner_row(store, "project_id = ?", (p.id,)) is not None}
+            "has_runner": _runner_row(store, "project_id = ?", (p.id,)) is not None,
+            "setup": setup, "cant_start": cant_start(setup, max_seats), "now": project_now(store, user_id, p.id),
+            # What the worker of each saved seat is doing; "" for a seat without a key.
+            "workers": {x.id: words_of(store, saved_worker(store, p.id, x.id)) for x in setup.seats if x.worker}}
 
 
 def page_set_list(store: Store, user_id: int, project_id: int, action_id: int, to: str) -> None:
@@ -301,6 +309,8 @@ def sync_actions(store: Store, p: Project, place: str, offers: list[tuple[str, s
 
 def page_set_project(store: Store, user_id: int, debate_id: str, project_id: int) -> None:
     """The Owner puts a task session in a project, or takes it out (0). Not while something waits for approval."""
+    from board.project_setup import going_in
+
     if user_id != OWNER_ID:
         raise TeamError("Only the Owner can put a session in a project.")
     with store.tx() as c:
@@ -316,6 +326,12 @@ def page_set_project(store: Store, user_id: int, debate_id: str, project_id: int
         p = _must(store, user_id, project_id, c) if project_id else None
         if d.project_id == (p.id if p else None):
             return
+        if d.settings.setup is not None:
+            raise DebateError("This session was started from its project's setup, so it stays in that project.")
+        on = going_in(store, p.id, c) if p is not None else None
+        if on is not None:
+            raise DebateError(f"\"{p.name}\" already has a session that isn't over: \"{on['title']}\". A project has one at a "
+                              "time, because its seats work in the same folders. Finish or stop that one first.")
         if p is not None and p.client_id is not None and d.client_id is not None and p.client_id != d.client_id:
             raise DebateError(f"That project is for {store.client(p.client_id, c=c)['name']}, and this session is for "
                               f"{store.client(d.client_id, c=c)['name']}.")

@@ -16,6 +16,7 @@ TRIGGERS: dict[str, dict] = TABLE["triggers"]
 TASK_OUTCOMES: list[str] = TABLE["outcomes"]["tasks"]
 ACTIVE = ("open", "running", "waiting_limit", "waiting_approval", "in_review", "flagged", "paused", "finalizing")
 ENDED = ("done", "stopped", "failed")  # nothing more happens unless the user extends a done debate
+ENDED_SQL = ", ".join(f"'{x}'" for x in ENDED)
 
 # What the user is told when a button or tool can't do what was asked in the debate's current status.
 _REFUSALS = {

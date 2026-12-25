@@ -75,6 +75,8 @@ class DebateSettings:
     # The most rounds of such a session (rounds.py); only the user changes it. max_rounds then counts the tasks of one
     # round.
     rounds: int | None = None
+    # The project's saved texts (setup.py) as they were when the session started from them.
+    setup: dict[str, str] | None = None
 
     def to_dict(self) -> dict:
         return {k: v for k, v in self.__dict__.items() if v is not None}
@@ -164,6 +166,7 @@ class Seat:
     wait_reason: str = ""
     created_at: float = 0.0
     direct: Direct = field(default_factory=Direct)  # whose messages reach this seat (direct.py)
+    saved_seat: str = ""  # the seat of the project's saved setup it was made from (setup.py)
 
     def __post_init__(self):
         if not self.app:
