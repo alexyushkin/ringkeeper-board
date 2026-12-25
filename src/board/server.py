@@ -12,6 +12,7 @@ import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import quote, urlparse
@@ -855,11 +856,12 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
             a = team.debate_access(store, uid, request.path_params["debate_id"])
         except team.NotFound:
             return not_found(uid, "There is no such debate.")
-        st = a.store
-        d, text, status = _thread(a, request.path_params["debate_id"])
-        if d is None:
-            return not_found(uid, "There is no such debate.")
-        return thread_view(a, d, text, status)
+        with a.store.reading() as page:
+            a = replace(a, store=page)
+            d, text, status = _thread(a, request.path_params["debate_id"])
+            if d is None:
+                return not_found(uid, "There is no such debate.")
+            return thread_view(a, d, text, status)
 
     def thread_view(a: team.Access, d, text: str, status: str, error: str = "", code: int = 200,
                     top: str = "") -> Response:
@@ -896,10 +898,11 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
             a = team.debate_access(store, uid, request.path_params["debate_id"])
         except team.NotFound:
             return PlainTextResponse("not found", status_code=404)
-        d, text, status = _thread(a, request.path_params["debate_id"])
-        if d is None:
-            return PlainTextResponse("not found", status_code=404)
-        return HTMLResponse(web.thread_fragment(text, status, web.tasks_card(d, _views(a.store, d))))
+        with a.store.reading() as page:
+            d, text, status = _thread(replace(a, store=page), request.path_params["debate_id"])
+            if d is None:
+                return PlainTextResponse("not found", status_code=404)
+            return HTMLResponse(web.thread_fragment(text, status, web.tasks_card(d, _views(page, d))))
 
     # --- shared files ---------------------------------------------------------------------------------
 

@@ -200,6 +200,11 @@ def _last_test(store: Store, project_id: int, here: dict | None) -> dict | None:
 
 def project_now(store: Store, user_id: int, project_id: int) -> dict:
     """What the project page shows first, and refreshes by itself."""
+    with store.reading() as page:
+        return _read_now(page, user_id, project_id)
+
+
+def _read_now(store: Store, user_id: int, project_id: int) -> dict:
     p = _must(store, user_id, project_id)
     # One session at a time goes on in a project. An older board may have left more: they are listed, and Stop stops them
     # too.
