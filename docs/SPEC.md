@@ -408,3 +408,12 @@ Production deploys of the cloud board (`ringkeeper-board` on Cloudflare), newest
 - **Checks after the deploy:** `board_migrated` was logged from 9 to 10. The board had no sessions, so there was nothing to copy first. The smoke suite's 4 checks without sign-in passed; made-up keys were refused (401) by `/runner/next`, `/runner/start`, `/runner/done`, `/worker/next`, `/worker/post`, `/agent/mcp` and `/grants/check`; `list_debates` through the real connector answered. The four secrets are still set. The live log had no errors; the storage part took 32 ms at the first real request after the deploy, 15 ms at its first start and at most 5 ms otherwise.
 - **Not checked live:** a real task session with several workers.
 - **Roll back the code:** `npx wrangler rollback cfbdebb7-0e19-4326-8ab8-82dccf6806df` (in `cloud/`). The old code doesn't know several tasks at once, so stop any task session opened since first.
+
+### 2026-12-25: "Start anyway" says what isn't finished (PR 34), board version 10, unchanged (cloud)
+
+- **Live before:** Worker version `12eb1cb8-b41b-419c-adc9-9370142f8096`, board version 10.
+- **Deployed:** `main` at `4bf1e7a`, at 2026-12-25T01:58Z, after PR 34 was merged, as Worker version `1fce9050-2aac-4ff4-9812-e472264577e9`. The rest of PR 34 is the Python board, which isn't deployed from here.
+- **Checked first:** all four CI checks passed, and the merged `cloud/` and `shared/` were the same as the tested branch. The change is small and has no data change, so there was no temporary copy. The practice run (`scripts/round_practice.py`) passed on this code under a local `wrangler dev`.
+- **Checks after the deploy:** the smoke suite's 4 checks without sign-in passed; made-up keys were refused (401) by `/runner/next`, `/runner/start`, `/runner/done`, `/worker/next`, `/worker/post`, `/agent/mcp` and `/grants/check`; `list_debates` through the real connector answered. The four secrets are still set. The live log, recorded for a few requests a few minutes after the deploy, had no errors and at most 7 ms of computing time. The recording started before the deploy came out empty, so the first requests weren't seen.
+- **Not checked live:** a real task session with several workers.
+- **Roll back the code:** `npx wrangler rollback 12eb1cb8-b41b-419c-adc9-9370142f8096` (in `cloud/`).
