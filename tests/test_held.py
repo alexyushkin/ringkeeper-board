@@ -15,6 +15,7 @@ from board import debates, files, live, seats, tasks, team, tools, web
 from board.direct import Direct
 from board.store import OWNER_ID, SCHEMA_VERSION, Store
 from conftest import GOOD_BRIEF
+from older import before_tasks
 
 TEXTS = json.loads((Path(__file__).parent.parent / "shared" / "scenarios.json").read_text(encoding="utf-8"))["texts"]
 
@@ -314,6 +315,7 @@ def test_the_move_to_version_10_keeps_a_copy_and_leaves_old_seats_open_to_everyo
         for col in cols:
             conn.execute(f"ALTER TABLE {table} DROP COLUMN {col}")
     conn.execute("UPDATE meta SET value = '9' WHERE key = 'schema_version'")
+    before_tasks(conn)
     conn.commit()
     conn.close()
     store = Store(path, clock=room.env.clock)

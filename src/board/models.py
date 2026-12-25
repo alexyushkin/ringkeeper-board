@@ -11,7 +11,8 @@ from board.direct import Direct
 Author = str  # a seat key: "claude", "gpt" or "grok" for a session's first seat of each app, "s2"... for more
 Status = Literal["open", "running", "waiting_limit", "waiting_approval", "in_review", "flagged", "paused", "finalizing",
                  "done", "stopped", "failed"]
-TurnKind = Literal["turn", "conclusion", "signoff", "task", "result", "review", "check"]
+TurnKind = Literal["turn", "conclusion", "signoff", "task", "result", "review", "check", "question", "answer", "passed",
+                   "test"]
 SeatKind = Literal["chat", "code", "agent", "headless", "person"]
 
 AUTHORS: tuple[str, ...] = ("claude", "gpt", "grok")
@@ -68,6 +69,12 @@ class DebateSettings:
     turn_timeout: int = 20 * 60
     claude_effort: str | None = None  # None = use the service default
     codex_effort: str | None = None
+    # A task session whose tasks each have their own results, checks and approvals (threads.py). Sessions opened before that
+    # have neither of these and go on in one line.
+    per_task: bool | None = None
+    # The most rounds of such a session (rounds.py); only the user changes it. max_rounds then counts the tasks of one
+    # round.
+    rounds: int | None = None
 
     def to_dict(self) -> dict:
         return {k: v for k, v in self.__dict__.items() if v is not None}
@@ -199,6 +206,7 @@ class Turn:
     revision: str = ""  # a result: its version id; a check: the version it checked
     files: list = field(default_factory=list)  # a result: the files its version covers (FileRef), as posted
     stale: bool = False  # a check on a version that was no longer current: kept and shown, never counted
+    task_id: int | None = None  # the task it belongs to, in a session with a line of work per task
 
     @property
     def who(self) -> str:

@@ -17,14 +17,17 @@ import asyncio
 import secrets
 import time
 
-from board import debates, tasks
+from board import debates, task_flow, tasks
 from board.agents import AgentResult
 from board.comments import check_replies, live_block, must_answer, reply_format, unread, visible_to, waiting_block
 from board.config import Settings
 from board.context import CONCLUSION_FORMAT, SIGNOFF_FORMAT, TURN_FORMAT
-from board.engine import Step, open_steps
+from board.engine import Step, current_result, open_steps, pending_checkers
 from board.models import AUTHORS, BACKGROUND_APPS, DISPLAY, Debate, Seat, Turn, key_name, opposite, other, partner_of
+from board.revision import short_rev
 from board.store import Store
+from board.threads import Open, Thread, now_line, open_in, tasks_in, threads, version_lines
+from board.several import is_open
 from board.transitions import STATUS_WORDS, TransitionRefused
 from board.turnfmt import FormatError, parse_conclusion, parse_signoff, parse_turn
 
@@ -315,18 +318,22 @@ def _since_my_last(turns: list[Turn], me: str) -> list[Turn]:
 def _label(t: Turn) -> str:
     return {"turn": f"round {t.round}, {t.role}", "conclusion": "the conclusion", "signoff": "the sign-off",
             "task": f"task {t.round}", "result": f"result for task {t.round}",
-            "review": f"review of task {t.round}",
+            "review": f"review of task {t.round}", "question": f"question in task {t.round}",
+            "answer": f"answer in task {t.round}", "passed": f"question in task {t.round} passed to the user",
+            "test": f"test of round {t.round}",
             "check": f"check of task {t.round}: {t.sections.get('Verdict', '')}"}[t.kind]
 
 
-def task(store: Store, d: Debate, st: Step, turns: list[Turn], me: str) -> str:
-    """What the seat whose turn it is reads: its job first (every time), then the turn itself."""
+def task(store: Store, th: Thread, st: Step, every: list[Turn], me: str) -> str:
+    """What the seat whose turn it is reads: its job first (every time), then the turn itself. `every`: the whole
+    session's posts; the step itself is about its own line of work."""
+    d = th.d
     job = job_block(store.seats(d.id).get(me))
     if d.mode == "tasks":
-        text = (tasks.check_text(store, d, st, turns, me) if st.kind == "check"
-                else tasks.task_text(store, d, st, turns, me))
+        text = (tasks.check_text(store, th, st, me) if st.kind == "check"
+                else tasks.task_text(store, th, st, every, me))
     else:
-        text = _live_text(store, d, st, turns, me)
+        text = _live_text(store, d, st, th.turns, me)
     return f"{job}\n\n{text}" if job else text
 
 
@@ -427,17 +434,22 @@ async def wait_for_turn(store: Store, s: Settings, caller_app: str | None, debat
             deliver_outcome(store, d, seat, text)
             return text + tail
         if awaiting and time.time() >= deadline:
-            return tasks.approval_wait_text(d) + tail
-        steps = open_steps(d, turns, now=now)
-        st = next((x for x in steps if x.author == me), steps[0] if steps else None)
-        if st is not None and st.author == me:
+            return tasks.approval_wait_text(store, d) + tail
+        every = threads(store, d, turns)
+        steps = open_in(store, d, turns, every, now=now)
+        o = next((x for x in steps if x.st.author == me), steps[0] if steps else None)
+        st = o.st if o is not None else None
+        if o is not None and st.author == me:
             # A stand-in copy may be writing this turn right now (it holds the lease); then keep waiting.
             if store.acquire_lease(d.id, f"live:{me}", 1):
                 store.release_lease(d.id, f"live:{me}")
-                text = task(store, d, st, turns, me)
-                if d.mode == "tasks" and st.kind == "review" and turns and turns[-1].kind in ("result", "check") \
+                text = task(store, o.th, st, turns, me)
+                if d.settings.per_task:  # what its next post is for, however much else has moved on by then
+                    store.set_handed_step(d.id, me, o.id)
+                mine = o.th.turns
+                if d.mode == "tasks" and st.kind == "review" and mine and mine[-1].kind in ("result", "check") \
                         and seat.handle:
-                    last = next(t for t in reversed(turns) if t.kind == "result")
+                    last = next(t for t in reversed(mine) if t.kind == "result")
                     store.record_delivery(d.id, f"result:{last.id}", seat.handle, last.content)
                 return text + tail
         if time.time() >= deadline:
@@ -447,10 +459,12 @@ async def wait_for_turn(store: Store, s: Settings, caller_app: str | None, debat
             with store.tx() as c:
                 news, ids = waiting_block(d, me, store.comments(d.id, c=c))
                 store.mark_shown(d.id, me, ids, c=c)
-            versions = ("\n" + tasks.version_line(d, store.turns(d.id))) if d.mode == "tasks" and d.status == "in_review" else ""
+            versions = version_lines(every, ("in_review",)) if d.mode == "tasks" else ""
+            several = d.mode == "tasks" and sum(is_open(t) for t in tasks_in(every)) > 1
             return (f"Still {who}'s turn in debate {d.id}. Call wait_for_turn again now with debate_id "
                     f"\"{d.id}\"; keep the loop going without asking the user."
-                    + versions + (f"\n\n{news}" if news else "") + tail)
+                    + (f"\n{now_line(store, d, turns)}" if several else "") + (f"\n{versions}" if versions else "")
+                    + (f"\n\n{news}" if news else "") + tail)
         await asyncio.sleep(poll)
 
 
@@ -473,7 +487,8 @@ def parse_for(store: Store, st: Step, content: str, turns: list[Turn], d: Debate
 
 
 def post_turn(store: Store, s: Settings, runner, caller_app: str | None, debate_id: str, content: str,
-              handle: str = "", session: str = "") -> str:
+              handle: str = "", session: str = "", doing: str = "") -> str:
+    """`doing`: the step the worker's answer is for; a chat's is the one it was last handed."""
     me_app = _me(caller_app)
     d = _debate(store, debate_id)
     seat = resolve_seat(store, d, me_app, handle, session)
@@ -487,14 +502,22 @@ def post_turn(store: Store, s: Settings, runner, caller_app: str | None, debate_
         runner.flush_outbox()
         runner.safe_transcript(d.id)
         return message + tail
-    if _awaiting(d):
-        return "Nothing was posted. " + tasks.approval_wait_text(d) + tail
+    if _awaiting(d) and not d.settings.per_task:
+        return "Nothing was posted. " + tasks.approval_wait_text(store, d) + tail
     if d.status in ("done", "stopped", "failed", "paused"):
         text = _over(store, d)
         deliver_outcome(store, d, seat, text)
         return text + tail
     now = store.clock()
     store.set_seat(d.id, me, last_seen=now, stand_in=False)
+    if d.settings.per_task:
+        message = task_flow.post_task(store, s, d.id, seat, content or "", doing or store.handed_step(d.id, me))
+        runner.flush_outbox()
+        runner.safe_transcript(d.id)
+        d = store.get_debate(d.id)
+        if d.status == "done":
+            deliver_outcome(store, d, seat, message)
+        return message + tail
     turns = store.turns(d.id)
     st = next((x for x in open_steps(d, turns, now=now) if x.author == me), None)
     if st is None:
@@ -567,8 +590,9 @@ def check(store: Store, s: Settings, notifier, debate_id: str, now: float | None
         return False
     turns = store.turns(d.id)
     seats = store.seats(d.id)
-    due = False
-    for st in open_steps(d, turns, now=now):
+    due, reminded = False, set()
+    for o in open_in(store, d, turns, now=now):
+        st = o.st
         seat = seats.get(st.author) or Seat(d.id, st.author)
         if seat.kind == "person":
             continue
@@ -576,17 +600,22 @@ def check(store: Store, s: Settings, notifier, debate_id: str, now: float | None
             # Live debates: the runner takes its turns like a stand-in. Task sessions have a loop of their own.
             due = due or (d.mode == "live" and not s.live_only)
             continue
-        due = _check_seat(store, s, notifier, d, st, seat, turns, now) or due
+        if d.settings.per_task and st.author in reminded:
+            continue  # one reminder per seat, for the oldest thing that waits for it
+        reminded.add(st.author)
+        due = _check_seat(store, s, notifier, d, o, seat, now) or due
     return due
 
 
-def _check_seat(store: Store, s: Settings, notifier, d: Debate, st: Step, seat: Seat, turns: list[Turn],
-                now: float) -> bool:
+def _check_seat(store: Store, s: Settings, notifier, d: Debate, o: Open, seat: Seat, now: float) -> bool:
+    st, th, turns = o.st, o.th, o.th.turns
+    # What it was reminded about: the post before its turn, and in a session with tasks also which task.
+    at = th.last_id() * 1000 + (th.task.n if th.task else 0) if d.settings.per_task else len(turns)
     # Never for a task worker, on a live-only board, or for a Grok chat.
     stand_ins = d.mode == "live" and can_stand_in(s, seat.app or st.author)
     if seat.stand_in and stand_ins:
         return True
-    ready = _turn_ready_at(d, turns)
+    ready = _turn_ready_at(d, th.posts)
     seen = seat.last_seen or 0.0
     # Awake time only: while the board's PC was asleep nobody could reach it, so that time is no one's silence.
     since = max(seen, ready)
@@ -602,14 +631,14 @@ def _check_seat(store: Store, s: Settings, notifier, d: Debate, st: Step, seat: 
                 f"its turns. To bring your chat back, open it and say: continue the board debate {d.id}.",
                 s, d.id)
         return True
-    if seat.joined and seat.nudged_for != len(turns) and away >= s.live_nudge and silent >= s.live_nudge:
-        store.set_seat(d.id, st.author, nudged_for=len(turns))
+    if seat.joined and seat.nudged_for != at and away >= s.live_nudge and silent >= s.live_nudge:
+        store.set_seat(d.id, st.author, nudged_for=at)
         if seat.kind == "worker":
-            _notify(store, notifier, f"nudge:{d.id}:{st.author}:{len(turns)}", f"The worker isn't running: {d.title}",
+            _notify(store, notifier, f"nudge:{d.id}:{st.author}:{at}", f"The worker isn't running: {d.title}",
                     f"{name} has work, but its worker hasn't asked the board for {s.live_nudge // 60} minutes. Turn that "
                     "computer on, or start the worker there.", s, d.id)
             return False
-        _notify(store, notifier, f"nudge:{d.id}:{st.author}:{len(turns)}", f"Your {name} chat stopped: {d.title}",
+        _notify(store, notifier, f"nudge:{d.id}:{st.author}:{at}", f"Your {name} chat stopped: {d.title}",
                 f"It's your {name} chat's turn, but it stopped checking the board. Open it and say: continue the "
                 f"board debate {d.id}."
                 + (f" Otherwise a fresh {app} copy takes over in {max(1, int((s.live_wait - silent) // 60))} "
@@ -632,11 +661,13 @@ def _notify(store: Store, notifier, key: str, subject: str, body: str, s: Settin
 def step_job(st: Step) -> str:
     return {"turn": f"the round {st.round} {st.role} turn", "conclusion": "the conclusion",
             "signoff": "the sign-off", "task": f"task {st.round}", "result": f"the result for task {st.round}",
-            "review": f"the review of task {st.round}", "check": f"the check of task {st.round}'s result"}[st.kind]
+            "review": f"the review of task {st.round}",
+            "answer": f"the answer to a question in task {st.round}",
+            "test": f"the test of the real product for round {st.round}", "check": f"the check of task {st.round}'s result"}[st.kind]
 
 
-def status_line(store: Store, d: Debate, st: Step | None) -> str | None:
-    """For live debates and task sessions: who holds the turn, in plain words."""
+def status_line(store: Store, d: Debate, st: Step | None, turns: list[Turn] | None = None) -> str | None:
+    """For live debates and task sessions: who holds the turn, in plain words. `turns`: the posts of one line of work."""
     if d.mode not in ("live", "tasks"):
         return None
     if d.status == "flagged":
@@ -644,12 +675,7 @@ def status_line(store: Store, d: Debate, st: Step | None) -> str | None:
         return f"Waiting for you: {reason}. Accept it anyway, send it back, or stop."
     seats = store.seats(d.id)
     if d.mode == "tasks" and d.status == "in_review":
-        from board.engine import pending_checkers
-
-        from board.engine import current_result
-        from board.revision import short_rev
-
-        turns = store.turns(d.id)
+        turns = store.turns(d.id) if turns is None else turns
         left = pending_checkers(d, turns)
         res = current_result(turns)
         which = f" version {short_rev(res.revision)} ({res.revision})" if res is not None and res.revision else ""

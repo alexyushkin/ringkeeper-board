@@ -256,3 +256,20 @@ def test_connects_check_is_blocked_approved_and_revoked_over_http(board):
         assert "'yes, but only in staging'" in after["message"] and "Revoked" in after["message"]
     assert "Revoked" in c.get(f"{base}/approvals").text
     assert httpx2.post(f"{base}/grants/{gid}/revoke").headers["location"] == "/login"  # signed out: nothing changes
+
+
+def test_html_from_a_chat_is_shown_as_text_and_never_run():
+    """A chat may repeat a web page or a file; a script on this page could press Approve."""
+    from board import web
+
+    kept = web.Kept()
+    evil = ("<script>fetch('/d/x/approve',{method:'POST'})</script>\n\n<img src=x onerror=alert(1)> <b onclick=x>hi</b>\n\n"
+            "[a](javascript:alert(1)) [b](JaVaScript&#58;alert(1)) [c]( data:text/html,x) <javascript:alert(1)>\n\n"
+            "[ref]\n\n[ref]: javascript:alert(1)\n\n<details><summary>s</summary>\n\n```\n<script>1 < 2</script>\n```\n\n"
+            "[fine](https://example.test/a?b=1&c=2) and [here](/d/d1)\n\nkept0123n0")
+    out = kept.back(web.to_html(evil + kept("<details><summary>Tools used</summary>") + "- one" + kept("</details>")))
+    for bad in ("<script", "<img", "<b ", "javascript:alert(1)\"", "href=\"java", "href=\"JaVa", "href=\"data", "href=\" data"):
+        assert bad.lower() not in out.lower(), (bad, out)
+    assert out.count("<details>") == 1 and out.count("</details>") == 1  # the board's own
+    assert "&lt;script&gt;1 &lt; 2&lt;/script&gt;" in out  # code reads as it was written
+    assert 'href="https://example.test/a?b=1&amp;c=2"' in out and 'href="/d/d1"' in out

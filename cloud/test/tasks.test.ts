@@ -181,7 +181,10 @@ describe("a task that waits for another", () => {
     expect(ask).toContain("ended without finishing");
     expect(lead(s, "## Start anyway\n- task 1")).toContain("Not posted");
     expect(lead(s, "## Start anyway\n- task 2")).toContain("Task 2, for Demo site: started.");
-    expect((await next(s.demo)).state).toBe("work");
+    // It is told that what it builds on isn't finished, with what there is.
+    const { turn } = await next(s.demo);
+    expect(turn).toContain("ended without finishing; the lead started this one anyway");
+    expect(turn).toContain("Export 2.0.");
   });
 
   it("an approval that waits stops only its own task", async () => {

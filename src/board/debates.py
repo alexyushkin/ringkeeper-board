@@ -6,7 +6,9 @@ from board.brief import Brief, validate
 from board.config import Settings
 from board.engine import current, debate_turns, finished_debating, latest
 from board.models import AUTHORS, BACKGROUND_APPS, Debate, DebateSettings, Document, other
+from board.rounds import ROUNDS_DEFAULT
 from board.store import Store, new_id
+from board.threads import MAX_TASKS_CAP
 from board.transitions import ENDED, BoardError
 
 
@@ -30,11 +32,11 @@ def start_debate(store: Store, settings: Settings, *, title: str, brief: Brief |
     b = brief if isinstance(brief, Brief) else Brief.from_dict(brief)
     validate(b)
     if mode == "tasks":  # here "rounds" counts tasks
-        rounds = min(max_rounds or 5, 10)
+        rounds = min(max_rounds or 5, MAX_TASKS_CAP)
     else:
         rounds = min(max_rounds or settings.max_rounds, settings.rounds_cap)
-    if not 1 <= rounds <= 20:
-        raise DebateError("max rounds must be between 1 and 20.")
+    if not 1 <= rounds <= (MAX_TASKS_CAP if mode == "tasks" else 20):
+        raise DebateError(f"max rounds must be between 1 and {MAX_TASKS_CAP if mode == 'tasks' else 20}.")
     debate = Debate(
         id=new_id(), title=title.strip(), status="open", origin=origin, mode=mode, brief=b.to_dict(),
         focus=focus.strip(), client=(client or None),
@@ -42,7 +44,8 @@ def start_debate(store: Store, settings: Settings, *, title: str, brief: Brief |
             max_rounds=rounds, time_limit_hours=settings.debate_hours or None,
             turn_interval=settings.turn_interval if turn_interval is None else turn_interval,
             turn_timeout=turn_timeout or settings.turn_timeout,
-            claude_effort=claude_effort, codex_effort=codex_effort),
+            claude_effort=claude_effort, codex_effort=codex_effort,
+            **({"per_task": True, "rounds": ROUNDS_DEFAULT} if mode == "tasks" else {})),
         next_run_at=store.clock(), partner=partner or other(origin),
     )
     return store.create_debate(debate, documents)
@@ -75,6 +78,17 @@ def pause(store: Store, debate_id: str) -> None:
 def resume(store: Store, debate_id: str) -> None:
     d = _get(store, debate_id)
     turns = store.turns(debate_id)
+    if d.settings.per_task:
+        from board.project_board import settle
+        from board.threads import standing, sync
+
+        with store.tx() as c:
+            every = store.tasks_of(d.id, c=c)
+            to, reason = standing(store, d, every, c) if every else ("open", "")
+            store.transition(d.id, "user_resume", to, c=c, wait_reason=reason)
+            sync(store, d.id, c)
+            settle(store, d.id, c)
+        return
     if d.mode == "tasks":
         from board.engine import MAX_FIX_ROUNDS, fix_rounds, review_state
 

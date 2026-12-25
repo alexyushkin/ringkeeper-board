@@ -495,17 +495,24 @@ def _images(store: Store, text: str, files: list[SharedFile]) -> FileRead:
     return out
 
 
-def _under_check(store: Store, owner) -> dict:
+def _under_check(store: Store, owner, handle: str = "") -> dict:
     """While a result version is being checked, the file versions it covers (by key): reads default to those."""
     from board.engine import current_result
+    from board.threads import threads
 
     if owner.kind != "debate":
         return {}
     d = store.get_debate(owner.id)
-    if d is None or d.mode != "tasks" or d.status not in ("in_review", "flagged"):
+    if d is None or d.mode != "tasks":
         return {}
-    res = current_result(store.turns(owner.id))
-    return {f.key: f for f in res.files} if res is not None else {}
+    checked = [th for th in threads(store, d) if th.d.status in ("in_review", "flagged")]
+    if len(checked) > 1 and (handle or "").strip():
+        # With several results being checked at once, a checker gets the files of the one it was given.
+        key = next((k for k, x in store.seats(d.id).items() if x.handle == handle.strip()), "")
+        given = store.handed_revision(d.id, key) if key else ""
+        checked = [th for th in checked if th.revision == given] or checked
+    results = [r for r in (current_result(th.turns) for th in checked) if r is not None]
+    return {f.key: f for r in results for f in r.files}
 
 
 def read_file(store: Store, debate_id: str = "", context: str = "", name: str = "", version: int = 0,
@@ -513,7 +520,7 @@ def read_file(store: Store, debate_id: str = "", context: str = "", name: str = 
     """One file (text in parts, an image as an image, a link as its address), or all the images, 4 at a time."""
     owner = owner_of(store, debate_id, context)
     held = _held_from(store, owner, handle)
-    pinned = _under_check(store, owner)
+    pinned = _under_check(store, owner, handle)
     if not version and (name or "").strip() and _key(name) in pinned:
         version = pinned[_key(name)].version
     note = (f"{DATA_NOTE} While the result is being checked, a file it covers opens at the version it covers; pass "

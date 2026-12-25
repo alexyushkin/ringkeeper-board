@@ -39,6 +39,7 @@ from board.runner import Runner
 from board.auth import Sessions
 from board.store import DELIVERY_NOTIFY, OWNER_ID, Store
 from conftest import FAKE, GOOD_BRIEF, Clock
+from older import WORKS, before_tasks, change_settings
 
 ROOT = Path(__file__).resolve().parent.parent
 SHARED = json.loads((ROOT / "shared" / "scenarios.json").read_text(encoding="utf-8"))
@@ -100,8 +101,9 @@ def gateway_with_a_write():
 class Board:
     """One board on a fresh database, driven the way the chats, the web page and the runner loop drive it."""
 
-    def __init__(self, tmp: Path, seed: int):
-        self.tmp, self.rng = tmp, random.Random(seed)
+    def __init__(self, tmp: Path, seed: int, rounds: bool = True):
+        """rounds: without them a task session here is one from before rounds, and must end with its last task."""
+        self.tmp, self.rng, self.rounds = tmp, random.Random(seed), rounds
         self.clock = TickingClock()
         self.script_file, self.calls = tmp / "script.json", tmp / "calls.jsonl"
         self.script_file.write_text(json.dumps({"claude": [], "codex": []}))
@@ -359,6 +361,9 @@ class Board:
             debate_id = re.search(r"(d[0-9a-f]{8}) started", text).group(1)
             self.debates[label] = debate_id
             self.seats[label] = {"debate": debate_id, "app": step["app"], "handle": self.handle_in(text)}
+            if not self.rounds:
+                with store.tx() as c:
+                    change_settings(c, rounds=None)
             return text
         if "join" in step:
             label = step["join"]
@@ -372,8 +377,12 @@ class Board:
             seat = self.seats[label]
             debate_id = self.debates[step["debate"]] if "debate" in step else seat["debate"]
             if "post" in step:
-                return live.post_turn(store, s, self.runner, seat["app"], debate_id, TEXTS[step["text"]],
-                                      handle=seat["handle"])
+                def post(text):
+                    return live.post_turn(store, s, self.runner, seat["app"], debate_id, text, handle=seat["handle"])
+
+                said = post(TEXTS[step["text"]])
+                # With rounds, the lead's test follows the last task and finds nothing wrong (test_rounds.py has the rest).
+                return post(WORKS) if "next you test the real product" in said else said
             if "wait" in step:
                 return asyncio.run(live.wait_for_turn(store, s, seat["app"], debate_id, wait=step.get("wait_seconds", 0),
                                                       poll=0.01, handle=seat["handle"]))
@@ -542,6 +551,7 @@ class Board:
             UPDATE turns SET seat_id = NULL; UPDATE debates SET partner = '';
             UPDATE meta SET value = '7' WHERE key = 'schema_version';
         """)
+        before_tasks(conn)
         conn.commit()
         conn.close()
         self.start()
@@ -586,7 +596,7 @@ class Board:
         if "superseded" in want:
             assert sum(t.superseded for t in turns) == want["superseded"], (want, [(t.kind, t.superseded) for t in turns])
         if "turns" in want:
-            assert len(turns) == want["turns"], (want, [t.kind for t in turns])
+            assert sum(t.kind != "test" for t in turns) == want["turns"], (want, [t.kind for t in turns])
         for kind in ("conclusions", "signoffs"):
             if kind in want:
                 assert sum(t.kind == kind[:-1] for t in turns) == want[kind], (want, [t.kind for t in turns])
@@ -761,7 +771,9 @@ def check_grants(grants, checks) -> None:
 
 @pytest.mark.parametrize("scenario,run", CASES, ids=[f"{sc['name'][:60]}#{run}" for sc, run in CASES])
 def test_scenario(tmp_path, monkeypatch, scenario, run):
-    board = Board(tmp_path, seed=run)
+    # Half of the runs have rounds. Ending at the task limit is only for sessions without them.
+    at_limit = any("task_limit" in json.dumps(x.get("expect", "")) for x in scenario["steps"])
+    board = Board(tmp_path, seed=run, rounds=run % 2 == 0 and not at_limit)
     monkeypatch.setenv("FAKE_SCRIPT", str(board.script_file))
     monkeypatch.setenv("FAKE_CALLS", str(board.calls))
     for i, step in enumerate(scenario["steps"]):

@@ -26,7 +26,22 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 
-from board import approvals, debates, files, live, notify, project_board, tasks, team, tools, vault, web, worker_seats
+from board import (
+    approvals,
+    debates,
+    files,
+    live,
+    notify,
+    project_board,
+    task_flow,
+    tasks,
+    team,
+    threads,
+    tools,
+    vault,
+    web,
+    worker_seats,
+)
 from board import seats as seats_mod
 from board.checklist import CHECKLIST
 from board.auth import AGENT_SIDES, BoardOAuth, Sessions, agent_side, check_password, signed_in_app, user_of
@@ -248,7 +263,10 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
         "and chat in other_chat if the user said. Afterwards call wait_for_turn and "
         "keep the loop going. mode \"tasks\": use when the user wants this chat to give the other app's chat "
         "work to do (not a debate): this chat leads (writes tasks, reviews results, assigns the next task) and "
-        "the other chat does the work with its own access; max_rounds then counts tasks (default 5, at most 10)."
+        "the other chat does the work with its own access; max_rounds then counts the tasks of a round. When a round's tasks are "
+        "finished, this chat tests the real product, and what fails becomes the next round. Several seats can work at the "
+        "same time: add one for each with add_seat, then give each its own task; a task can wait for another. Each seat "
+        "needs its own chat, or its own folder on the user's computer."
         + ("" if s.live_only else " mode \"handoff\": fresh copies of Claude and ChatGPT debate in the background.")
         + "\n\n"
         "Write a thorough brief: the other side sees the brief, documents, saved contexts and notes (a live "
@@ -270,9 +288,11 @@ def build_mcp(store: Store, s: Settings, oauth: BoardOAuth, runner: Runner | Non
         invite: Annotated[Literal["chatgpt", "claude"] | None, Field(
             description="Handoff mode only: the model to bring in. Leave empty to bring in the other one.")] = None,
         focus: Annotated[str, Field(description="Optional: what to concentrate on.")] = "",
-        max_rounds: Annotated[int | None, Field(ge=1, le=10, description=(
-            "Most rounds before the conclusion; see the tool description for how to choose. Leave empty for "
-            "the board's default."))] = None,
+        max_rounds: Annotated[int | None, Field(ge=1, le=30, description=(
+            "Debates: most rounds before the conclusion; see the tool description for how to choose. Tasks: most tasks "
+            "in one round (default 5; at most 30 in the whole session); set it higher for a big project or several "
+            "workers. The number of rounds is the user's: they change it on the board page. Leave empty for the "
+            "board's default."))] = None,
         mode: Annotated[Literal["live", "tasks", "handoff"], Field(
             description="live: this chat and one of the user's chats in the other app debate. tasks: this chat "
                         "assigns work to one of the user's chats in the other app and reviews the results. "
@@ -770,6 +790,13 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
             result = "failed"
         return RedirectResponse(f"/?test={result}", status_code=303)
 
+    def _views(st: Store, d, turns=None) -> list:
+        """A task session's lines of work, as the page shows them."""
+        if d.mode != "tasks":
+            return []
+        every = threads.threads(st, d, turns)
+        return [threads.view_of(st, th, threads.tasks_in(every)) for th in every]
+
     def _thread(a: team.Access, debate_id: str):
         st = a.store
         d = st.get_debate(debate_id)
@@ -778,10 +805,15 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         # The page shows every verdict, also those on versions that were no longer current.
         comments = st.comments(d.id)
         held = team.held_lines(a, d, comments)
+        kept = web.Kept()
         text = render(d, st.all_turns(d.id), comments, st.tool_calls(d.id), st.checks(d.id), st.sleep_notes(d.id),
-                      page={k: ("not sent" if x["nowhere"] else "", web.held_under(d.id, k, x)) for k, x in held.items()})
-        text = web.held_count(sum(1 for x in held.values() if x["held"])) + text
+                      page={k: ("not sent" if x["nowhere"] else "", web.held_under(d.id, k, x)) for k, x in held.items()},
+                      tasks=st.tasks_of(d.id), keep=kept)
+        count = web.held_count(sum(1 for x in held.values() if x["held"]))
+        text = kept.back(web.to_html((kept(count) if count else "") + text))
         status = tools.now_line(st, d, st.turns(d.id), time.time())
+        if status.count("\n"):
+            status = "Where each task stands is below."
         return d, text, status
 
     @mcp.custom_route("/d/{debate_id}", methods=["GET"])
@@ -801,24 +833,21 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
 
     def thread_view(a: team.Access, d, text: str, status: str, error: str = "", code: int = 200,
                     top: str = "") -> Response:
-        from board.engine import current_result, pending_checkers
-
         st = a.store
         writes = st.grants(d.id, writes=True)
         turns = st.turns(d.id)
+        views = _views(st, d, turns)
         seats = list((st.seats(d.id) if d.mode in ("live", "tasks") else st.bot_seats(d.id)).values())
         crew, owner = team.direct_team(st, d), st.owner_name()
         words = {k: direct_words(x.direct, owner, team.picked_names(x.direct, crew)) for k, x in st.bot_seats(d.id).items()}
-        return HTMLResponse(web.thread_page(d, text, status, s.rounds_cap, turns, direct=words, crew=crew,
+        return HTMLResponse(web.thread_page(d, text, status, s.rounds_cap, direct=words, crew=crew,
                                             requests=[g for g in writes if g.state == "pending"],
                                             grants=[g for g in writes if g.state == "granted"], role=a.role,
                                             files=st.files_of("debate", d.id), image_mb=s.max_image_mb, error=error,
                                             seats=seats, viewer_id=a.user_id,
-                                            pending_checks=pending_checkers(d, turns) if d.status == "in_review" else [],
-                                            headless_reason=seats_mod.headless_reason(s),
-                                            revision=(current_result(turns).revision if d.mode == "tasks"
-                                                      and current_result(turns) else ""),
-                                            version_lines=tasks.version_lines(d, turns), top=top,
+                                            headless_reason=seats_mod.headless_reason(s), views=views,
+                                            rounds=threads.rounds_view(st, d, st.tasks_of(d.id), turns),
+                                            may_answer={x.key for x in seats if team.may_send_on(a, x)}, top=top,
                                             workers={x.key: worker_seats.line(st, d.id, x.key) for x in seats
                                                      if x.kind == "worker"},
                                             project=project_board.project(store, d.project_id),
@@ -840,7 +869,7 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         d, text, status = _thread(a, request.path_params["debate_id"])
         if d is None:
             return PlainTextResponse("not found", status_code=404)
-        return HTMLResponse(web.thread_fragment(text, status))
+        return HTMLResponse(web.thread_fragment(text, status, web.tasks_card(d, _views(a.store, d))))
 
     # --- shared files ---------------------------------------------------------------------------------
 
@@ -1260,7 +1289,23 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
             elif action in ("approve", "decline"):
                 a.need("approve")
                 form = await request.form()
-                tasks.decide(st, debate_id, action == "approve", str(form.get("text", "")), by=uid)
+                tasks.decide(st, debate_id, action == "approve", str(form.get("text", "")), by=uid,
+                             task=number(form.get("task")))
+                runner.flush_outbox()
+            elif action == "answer":
+                form = await request.form()
+                task_flow.page_answer(a, debate_id, number(form.get("task")), number(form.get("question")),
+                                      str(form.get("text", "")))
+            elif action == "rounds":
+                form = await request.form()
+                task_flow.page_set_rounds(a, debate_id, number(form.get("rounds")))
+            elif action == "round":
+                form = await request.form()
+                choice = str(form.get("choice", ""))
+                if choice not in ("more", "finish"):
+                    raise debates.DebateError("Choose one more round or finish.")
+                task_flow.page_decide_round(s, a, debate_id, choice == "more", number(form.get("round")))
+                runner.flush_outbox()
             elif action == "extend":
                 a.need("control")
                 form = await request.form()
@@ -1283,6 +1328,8 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
                 actions[action](st, debate_id)
             else:
                 return PlainTextResponse("unknown action", status_code=404)
+        except team.NotFound as e:
+            return not_found(uid, str(e))
         except team.TeamError as e:
             return refused(uid, e, f"/d/{debate_id}")
         except (debates.DebateError, NotYours) as e:

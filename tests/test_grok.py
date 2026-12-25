@@ -155,7 +155,7 @@ def test_a_grok_seat_cant_run_on_its_own(env):
     d, lead, _, _ = session(env)
     seat = next(x for x in env.store.seats(d.id).values() if x.app == "grok")
     with pytest.raises(debates.DebateError, match="a Grok seat stays a chat"):
-        seats.check_switches(env.settings, d, seat, {"runs_headless": True})
+        seats.check_switches(env.store, env.settings, d, seat, {"runs_headless": True})
     page = web.seats_panel(d, list(env.store.seats(d.id).values()), True)
     assert "Grok chat" in page and "a Grok seat stays a chat" in page
 

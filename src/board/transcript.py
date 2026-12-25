@@ -36,25 +36,33 @@ def blocked(store, debate_id: str) -> set[int]:
 
 
 def render(debate: Debate, turns: list[Turn], comments: list[Comment], calls: list[ToolCall], checks=(),
-           notes=(), left_out=(), page=None) -> str:
+           notes=(), left_out=(), page=None, tasks=(), keep=str) -> str:
     """`notes` are the board's own lines, as (time, text): for now, "Paused while the PC was asleep". `left_out`:
     comments (by id) a file on disk doesn't repeat, see blocked(). `page`: for the board page, what comes under a
-    comment (by id): its status, if not the usual one, and its HTML."""
+    comment (by id): its status, if not the usual one, and its HTML. `tasks`: the session's tasks, when each has its own line
+    of work. `keep`: gets each piece of the board's own HTML, because the page shows all other HTML as plain text."""
     brief = Brief.from_dict(debate.brief)
     out = [f"# {debate.title}\n",
            f"- Status: {summary_line(debate)}",
            f"- Started from: {debate.name(debate.origin)}",
            f"- Client: {debate.client or 'none'}",
-           f"- Rounds: up to {debate.settings.max_rounds}",
+           f"- Rounds: up to {debate.settings.max_rounds}" if debate.mode != "tasks" else
+           f"- Tasks: up to {debate.settings.max_rounds}"
+           + (f" a round, at most {debate.settings.rounds} rounds" if debate.settings.rounds else ""),
            f"- Created: {_when(debate.created_at)}\n"]
     if debate.focus:
         out.append(f"**Focus:** {debate.focus}\n")
     out.append("## Brief\n\n" + brief.to_markdown())
 
     events: list[tuple[float, str]] = []
-    res = current_result([t for t in turns if not t.stale]) if debate.mode == "tasks" else None
-    current = res.revision if res is not None else ""
+    # A result or check is "not current" when its own task has a newer version.
+    newest: dict[int | None, str] = {}
+    for own in {t.task_id for t in turns} if debate.mode == "tasks" else ():
+        res = current_result([t for t in turns if not t.stale and t.task_id == own])
+        newest[own] = res.revision if res is not None else ""
     for t in turns:
+        current = newest.get(t.task_id, "")
+        given = [x.n for x in tasks if x.turn_id == t.id]
         if t.kind == "turn":
             head = f"## Round {t.round}: {t.who} ({t.role})"
         elif t.kind == "conclusion":
@@ -62,7 +70,18 @@ def render(debate: Debate, turns: list[Turn], comments: list[Comment], calls: li
         elif t.kind == "signoff":
             head = f"## {t.who}'s sign-off"
         elif t.kind == "task":
-            head = f"## Task {t.round}, from {t.who}"
+            many = f"Tasks {', '.join(map(str, given))}" if given else "A change to the tasks"
+            head = f"## {many if debate.settings.per_task and tasks and len(given) != 1 else f'Task {t.round}'}, from {t.who}"
+        elif t.kind == "question":
+            head = f"## {t.who}'s question in task {t.round}"
+        elif t.kind == "answer":
+            by = t.sections.get("By") or "You"
+            head = (f"## {by} answered the question in task {t.round}" if t.author == USER_KEY
+                    else f"## {t.who}'s answer in task {t.round}")
+        elif t.kind == "passed":
+            head = f"## {t.who} passed the question in task {t.round} to you"
+        elif t.kind == "test":
+            head = f"## {t.who} tested round {t.round}"
         elif t.kind == "result":
             head = (f"## {t.who}'s result for task {t.round}" + (f", version {short_rev(t.revision)}" if t.revision else "")
                     + (" (not current)" if t.revision and current and t.revision != current else ""))
@@ -83,13 +102,13 @@ def render(debate: Debate, turns: list[Turn], comments: list[Comment], calls: li
                 and t.started_at <= c.created_at <= t.finished_at + 1]
         uses = [u for u in t.tool_log if not str(u.get("tool", "")).startswith("mcp__")]
         if mine or uses:
-            body.append("\n<details><summary>Tools used</summary>\n")
+            body.append(keep("\n<details><summary>Tools used</summary>\n"))
             for c in mine:
                 flag = "" if c.allowed else " (blocked)"
                 body.append(f"- {c.client} / {c.tool}{flag}: {c.args_summary} → {c.result_summary}")
             for u in uses:
                 body.append(f"- {u.get('tool')}: {u.get('input', '')}")
-            body.append("\n</details>")
+            body.append(keep("\n</details>"))
         events.append((t.finished_at, "\n".join(body) + "\n"))
     from board.team import comment_label, comment_status
 
@@ -103,7 +122,7 @@ def render(debate: Debate, turns: list[Turn], comments: list[Comment], calls: li
         else:
             head = f"{comment_label(c)} · {status or comment_status(c, by_id, debate.name)}"
         text = html.escape(" ".join(c.text.split()))
-        events.append((c.created_at, f"> **{html.escape(head)}**: {text}\n" + (f"\n{under}\n" if under else "")))
+        events.append((c.created_at, f"> **{html.escape(head)}**: {text}\n" + (f"\n{keep(under)}\n" if under else "")))
     for x in checks:  # every write check, allowed or blocked, with the grant it used (escaped: it quotes chats)
         head = (f"{'Write allowed' if x.allowed else 'Write blocked'}: {x.action} on {x.connection} ({x.environment})"
                 + (f", approval #{x.grant_id}" if x.grant_id is not None else ""))

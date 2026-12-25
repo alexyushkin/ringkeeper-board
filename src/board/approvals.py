@@ -12,7 +12,9 @@ from board.grants import (Check, Grant, allow_message, block_message, env_change
                           matching, scope_of)
 from board.models import Debate, Turn
 from board.notify import status_text
+from board.several import is_started
 from board.store import OWNER_ID, Store
+from board.threads import Thread, move, say, threads, turn_of
 
 
 class ApprovalError(ValueError):
@@ -57,33 +59,43 @@ def ask_for_steps(store: Store, debate_id: str, result: Turn, c) -> None:
                         request_text=ask)
 
 
-def wait_reason_for(store: Store, debate_id: str, c) -> str:
-    pending = [g for g in store.grants(debate_id, c=c) if g.state == "pending"]
+def _waits_for(store: Store, th: Thread, c) -> tuple[list, list]:
+    """What a line of work waits for: the user's decisions, and (in a project) approved actions the runner hasn't
+    finished. Its own steps, and blocked client writes when it is the only one going: Ringkeeper Connect names the
+    session, not the seat, so with several tasks going a blocked write holds up none of them."""
+    from board.project_board import of_debate
+    from board.projects import unsettled
+
+    def mine(source: str) -> bool:
+        return th.task is None or any(t.id == turn_of(source) for t in th.turns)
+
+    alone = th.task is None or sum(is_started(t) for t in store.tasks_of(th.d.id, c=c)) < 2
+    return ([g for g in store.grants(th.d.id, c=c) if g.state == "pending" and (alone if g.connection else mine(g.source))],
+            [g for g in of_debate(store, th.d.id, c) if unsettled(g) and mine(g.source)])
+
+
+def wait_reason_for(store: Store, th: Thread, c) -> str:
+    pending, running = _waits_for(store, th, c)
     if not pending:
-        left = [g.action for g in _actions_left(store, debate_id, c)]
-        return ("Approved. Waiting for the runner on your computer: " + "; ".join(left))[:430]
+        return ("Approved. Waiting for the runner on your computer: " + "; ".join(g.action for g in running))[:430]
     parts = [f"{g.action} on {g.connection_name or g.connection} ({g.environment})" if g.connection else g.action
              for g in pending]
     return ("Waiting for your approval: " + "; ".join(parts))[:430]
 
 
-def _actions_left(store: Store, debate_id: str, c) -> list:
-    """In a project: the actions this session still waits for, the user's decision or the runner."""
-    from board.project_board import of_debate
-    from board.projects import unsettled
-
-    return [g for g in of_debate(store, debate_id, c) if unsettled(g)]
-
-
 def after_decision(store: Store, debate_id: str, approved: bool, c) -> None:
-    """Once nothing in a waiting session is left to decide, it goes back to work."""
+    """Once nothing is left to decide for a task (or a session with one line of work), it goes back to work."""
     d = store.get_debate(debate_id, c=c) if debate_id else None
-    if d is None or d.status != "waiting_approval":
+    if d is None or d.mode != "tasks":
         return
-    if any(g.state == "pending" for g in store.grants(debate_id, c=c)) or _actions_left(store, debate_id, c):
-        store.update_debate(debate_id, c=c, wait_reason=wait_reason_for(store, debate_id, c))
-    else:
-        store.transition(debate_id, "approved" if approved else "declined", c=c, wait_reason="")
+    for th in threads(store, d, c=c):
+        if th.state != "waiting_approval":
+            continue
+        pending, running = _waits_for(store, th, c)
+        if pending or running:
+            say(store, th, wait_reason_for(store, th, c), c)
+        else:
+            move(store, th, "approved" if approved else "declined", c)
 
 
 # --- Ringkeeper Connect's check ------------------------------------------------------------------------
@@ -177,10 +189,12 @@ def _ask_for_write(store: Store, public_url: str, d: Debate | None, w: _Write, a
     # Title, status and the board link only: what the chat said stays on the board page.
     subject = f"Approval needed: {d.title}" if d else "Approval needed: a write outside any session"
     body = status_text("a write is waiting for approval", "Approve or decline on the board page.")
-    if d is not None and d.mode == "tasks" and d.status == "running":
-        store.transition(d.id, "needs_approval", c=c, wait_reason=wait_reason_for(store, d.id, c))
-    elif d is not None and d.status == "waiting_approval":
-        store.update_debate(d.id, c=c, wait_reason=wait_reason_for(store, d.id, c))
+    going = ([th for th in threads(store, d, c=c) if th.task is None or is_started(th.task)]
+             if d is not None and d.mode == "tasks" else [])
+    if len(going) == 1 and going[0].d.status == "running":
+        move(store, going[0], "needs_approval", c, wait_reason_for(store, going[0], c))
+    elif len(going) == 1 and going[0].d.status == "waiting_approval":
+        say(store, going[0], wait_reason_for(store, going[0], c), c)
     if d is None:
         return link, {"subject": subject, "body": body, "link": link}
     store.enqueue(d.id, f"write:{gid}", subject, body, link=link, urgent=True, c=c)

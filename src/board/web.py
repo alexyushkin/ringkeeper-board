@@ -6,9 +6,11 @@ from __future__ import annotations
 import html
 import json
 import re
+import secrets
 from datetime import datetime
 
 import markdown as md
+from markdown.treeprocessors import Treeprocessor
 
 from board.grants import env_changed, env_label, env_mismatch, person, scope_label, scope_means, stamp
 from board.projects import LIST_WORDS, PLACE_WORDS, lists_for
@@ -56,7 +58,7 @@ def page(title: str, body: str, *, signed_in: bool = True, refresh_url: str | No
     script = ""
     if refresh_url:
         script = f"""<script>
-setInterval(async()=>{{try{{const r=await fetch("{refresh_url}",{{credentials:"same-origin"}});
+setInterval(async()=>{{const live=document.getElementById("live");if(live&&live.contains(document.activeElement))return;try{{const r=await fetch("{refresh_url}",{{credentials:"same-origin"}});
 if(r.ok){{const el=document.getElementById("live");const t=await r.text();if(el.innerHTML!==t)el.innerHTML=t;}}}}catch(e){{}}}},15000);
 </script>"""
     script += "".join(f'<script src="{html.escape(src)}" defer></script>' for src in scripts)
@@ -134,28 +136,60 @@ def contexts_page(items, owner: bool = True) -> str:
     return page("Saved contexts", f"<h1>Saved contexts</h1>{intro}{rows}", owner=owner)
 
 
+class Kept:
+    """The board's own HTML inside a session's text. It goes through the Markdown as a word nobody else can know, so HTML
+    that a chat, a person or a file wrote is never taken for the board's."""
+
+    def __init__(self) -> None:
+        self.word, self.pieces = f"kept{secrets.token_hex(12)}n", []
+
+    def __call__(self, piece: str) -> str:
+        self.pieces.append(piece)
+        return f"\n\n{self.word}{len(self.pieces) - 1}\n\n"
+
+    def back(self, page_html: str) -> str:
+        return re.sub(rf"<p>{self.word}(\d+)</p>", lambda m: self.pieces[int(m.group(1))], page_html)
+
+
+class _SafeLinks(Treeprocessor):
+    """A link only opens a web page, an email or a place on this board; anything else, such as javascript:, is dropped."""
+
+    def run(self, root) -> None:
+        for el in root.iter("a"):
+            if not re.match(r"(https?://|mailto:|/(?!/)|#)", el.get("href", ""), re.I):
+                el.attrib.pop("href", None)
+
+
+def to_html(text: str) -> str:
+    """Markdown from the chats, as HTML. HTML in it is shown as text and never run: it may come from a web page or a file
+    that a chat read, and a script on this page could press the owner's buttons."""
+    m = md.Markdown(extensions=["tables", "fenced_code"])
+    m.preprocessors.deregister("html_block")
+    m.inlinePatterns.deregister("html")
+    m.treeprocessors.register(_SafeLinks(m), "safe_links", 5)
+    return m.convert(text)
+
+
 def context_page(c, owner: bool = True) -> str:
     from board.contexts import to_markdown
 
-    body = md.markdown(to_markdown(c, "#"), extensions=["tables", "fenced_code"])
+    body = to_html(to_markdown(c, "#"))
     delete = (f'<form method="post" action="/contexts/{c.id}/delete" '
               f'onsubmit="return confirm(\'Delete this saved context for good? Debates that already used it '
               f'keep their copy.\')"><button class="secondary">Delete</button></form>') if owner else ""
     return page(c.name, f'<div class="card thread">{body}</div>{delete}', owner=owner)
 
 
-def thread_fragment(transcript_md: str, status_line: str) -> str:
-    body = md.markdown(transcript_md, extensions=["tables", "fenced_code", "md_in_html"])
-    return f'<p class="pill">{html.escape(status_line)}</p><div class="thread">{body}</div>'
+def thread_fragment(transcript: str, status_line: str, tasks_html: str = "") -> str:
+    """`transcript`: the session's text as HTML (to_html)."""
+    return f'<p class="pill" style="white-space:pre-line">{html.escape(status_line)}</p>{tasks_html}<div class="thread">{transcript}</div>'
 
 
-def review_note(turns) -> str:
+def review_note(who: str, notes: str) -> str:
     """The lead's assessment, shown with an approval request."""
-    last = turns[-1] if turns else None
-    if last is None or last.kind != "review":
+    if not notes.strip():
         return ""
-    who = last.who
-    notes = html.escape(" ".join(last.sections.get("Notes", "").split()))
+    who, notes = html.escape(who), html.escape(" ".join(notes.split()))
     return f'<p class="muted">Your {who} chat reviewed the result and accepted it: {notes}</p>'
 
 
@@ -304,7 +338,7 @@ def _action_target(g) -> str:
     return f"<ul style=\"overflow-wrap:anywhere\">{rows}<li>Result version: <code>{e(g.revision)}</code></li></ul>"
 
 
-def action_card(x: dict, back: str, owner: bool, result: str = "") -> str:
+def action_card(x: dict, back: str, owner: bool, result: str = "", title: str = "") -> str:
     """One action waiting for the Owner, with exactly what it is for."""
     e, g = html.escape, x["g"]
     if owner:
@@ -321,7 +355,7 @@ def action_card(x: dict, back: str, owner: bool, result: str = "") -> str:
     where = f'<p>In <a href="/d/{e(g.debate_id)}">{e(x["title"])}</a></p>' if back == "/approvals" else ""
     problem = (f'<p class="error"><strong>{e(x["problem"])}.</strong> Approve is off. Decline it, and let the chats ask '
                'again.</p>' if x["problem"] else "")
-    return (f'<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">{head}: '
+    return (f'<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">{e(title)}{head}: '
             f'{e(g.action)}</h2>{where}{_action_target(g)}{problem}{full_report(result) if result else ""}{buttons}</div>')
 
 
@@ -523,36 +557,42 @@ maxlength="120"><input name="note" placeholder="Note (optional)" maxlength="500"
     return f'<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Files</h2>{shown}{add}</div>'
 
 
-def thread_page(d, transcript_md: str, status_line: str, rounds_cap: int = 4, turns=None, requests=(),
+def thread_page(d, transcript: str, status_line: str, rounds_cap: int = 4, requests=(),
                 grants=(), role: str = "Owner", files=(), image_mb: float = 5, error: str = "", seats=(),
-                pending_checks=(), viewer_id: int | None = None, headless_reason: str = "", revision: str = "",
-                version_lines=(), top: str = "", workers: dict | None = None, direct: dict | None = None,
+                viewer_id: int | None = None, headless_reason: str = "", views=(), rounds=None, may_answer=(),
+                top: str = "", workers: dict | None = None, direct: dict | None = None,
                 crew=(), project=None, projects=(), actions=()) -> str:
-    from board.engine import waiting_for_approval
+    """`views`: a task session's lines of work (threads.view_of); `may_answer`: the seats whose questions this person may
+    answer."""
     from board.team import CAN, COMMENT_HINT
 
     ended = d.status in ("done", "stopped", "failed")
     back = f"/d/{d.id}"
     owner = role == "Owner"
     can_approve, can_control, can_comment = role in CAN["approve"], role in CAN["control"], role in CAN["comment"]
-    controls = "".join(request_card(g, back, can_approve) for g in requests)
-    if d.mode == "tasks" and d.status in ("in_review", "flagged"):
-        controls += review_card(d, list(seats), list(pending_checks), viewer_id, can_approve, revision, list(version_lines))
-    pending = waiting_for_approval(d, turns or []) if d.mode == "tasks" and d.status == "waiting_approval" else None
-    controls += "".join(action_card(x, back, owner, pending.content if pending is not None else "") for x in actions
-                        if x["g"].state == "pending")
+    several = len(views) > 1
+    controls = round_card(d, rounds, owner) + "".join(request_card(g, back, can_approve) for g in requests)
+    controls += "".join(question_card(d, v, v.seat in may_answer) for v in
+                        sorted((v for v in views if v.question), key=lambda v: v.question.passed is None))
+    controls += "".join(review_card(d, v, list(seats), viewer_id, can_approve, v.title if several else "") for v in views
+                        if v.status in ("in_review", "flagged") and v.question is None)
+    for x in actions:
+        if x["g"].state == "pending":
+            v = next((v for v in views if v.approval and f"turn:{v.approval.turn_id}" == x["g"].source), None)
+            controls += action_card(x, back, owner, v.approval.result if v else "", v.title if v and several else "")
     decided = "".join(action_row(x, back, "", owner) for x in actions if x["g"].state != "pending")
-    if project is not None:
-        pending = None  # in a project each action is approved by itself, above
-    if pending is not None and not can_approve:
-        items = "".join(f"<li>{html.escape(x)}</li>" for x in pending.open_issues)
-        controls += (f'<div class="card"><strong>Waiting for approval</strong><ul>{items}</ul>{full_report(pending.content)}'
-                     f'{WAIT_FOR_APPROVER}</div>')
-    elif pending is not None:
-        items = "".join(f"<li>{html.escape(x)}</li>" for x in pending.open_issues)
-        controls += f"""<div class="card"><strong>Your approval is needed</strong>
-<p>Your {html.escape(pending.who)} chat wants to:</p>
-<ul>{items}</ul>{review_note(turns)}{full_report(pending.content)}<form method="post" action="/d/{d.id}/approve"><label>Note (optional)
+    for v in views if project is None else ():  # in a project each action is approved by itself, above
+        if v.approval is None:
+            continue
+        title, items = v.title if several else "", "".join(f"<li>{html.escape(x)}</li>" for x in v.approval.asks)
+        if not can_approve:
+            controls += (f'<div class="card"><strong>{title}Waiting for approval</strong><ul>{items}</ul>'
+                         f'{full_report(v.approval.result)}{WAIT_FOR_APPROVER}</div>')
+            continue
+        about = f'<input type="hidden" name="task" value="{v.n}">' if v.n else ""
+        controls += f"""<div class="card"><strong>{title}Your approval is needed</strong>
+<p>Your {html.escape(d.name(v.approval.by))} chat wants to:</p>
+<ul>{items}</ul>{review_note(d.name(d.origin), v.approval.lead_notes)}{full_report(v.approval.result)}<form method="post" action="/d/{d.id}/approve">{about}<label>Note (optional)
 <textarea name="text"></textarea></label><div class="row"><button>Approve</button>
 <button class="secondary" formaction="/d/{d.id}/decline">Decline</button></div></form>
 <p class="muted">Only the Owner or this client's Approver can approve these. The chats cannot, and a comment
@@ -589,12 +629,13 @@ conclusion.</p><form method="post" action="/d/{d.id}/extend"><div class="row">
         btns = "".join(f'<form method="post" action="/d/{d.id}/{a}"><button class="{c}">{label}</button></form>'
                        for a, label, c in buttons)
         controls += f"""<div class="card"><div class="row">{btns}</div>{comment_form(d.id, COMMENT_HINT)}</div>"""
-    live = thread_fragment(transcript_md, status_line)
+    live = thread_fragment(transcript, status_line, tasks_card(d, views))
     err = f'<p class="error">{html.escape(error)}</p>' if error else ""
     panel = files_panel(d.id, list(files), can_comment, image_mb)
     if seats:
-        panel = seats_panel(d, list(seats), owner, headless_reason, workers, direct, crew, project is not None) + panel
-    panel = _project_card(d, project, projects, owner) + panel
+        panel = seats_panel(d, list(seats), owner, headless_reason, workers, direct, crew, project is not None,
+                            {v.seat for v in views if v.n}) + panel
+    panel = rounds_panel(d, rounds, owner) + _project_card(d, project, projects, owner) + panel
     delete = (f'<form method="post" action="/d/{d.id}/delete" onsubmit="return confirm(\'Delete this session for good, '
               f'with its files? Approvals stay on record.\')"><p><button class="secondary">Delete this session</button> '
               f'<span class="muted">Deletes its turns, comments, documents and files. Approvals stay on record.</span>'
@@ -608,22 +649,119 @@ SWITCH_LABELS = [("gives_work", "gives_out_work", "Gives out work"), ("must_pass
                  ("runs_headless", "runs_on_its_own", "Runs on its own")]
 
 
-def review_card(d, seats, pending: list[str], viewer_id: int | None, can_approve: bool, revision: str = "",
-                version_lines: list[str] | None = None) -> str:
+def _said(text: str) -> str:
+    """What a chat wrote, escaped, with its headings in bold."""
+    body = re.sub(r"^#{1,4}\s+(.+)$", r"<strong>\1</strong>", html.escape(text), flags=re.M)
+    return ('<div style="white-space:pre-wrap;overflow-wrap:anywhere;border-left:3px solid var(--line);'
+            f'padding-left:.75rem">{body}</div>')
+
+
+def tasks_card(d, views) -> str:
+    """The session's tasks, each with who does it and where it stands."""
+    from board.revision import short_rev
+
+    if len(views) < 2:
+        return ""
+    e, rows, later, before = html.escape, [], any(v.round > 1 for v in views), 0
+    for v in views:
+        if later and v.round != before:
+            rows.append(f"<li><strong>Round {v.round}</strong></li>")
+        before = v.round
+        text = v.thread.task.text
+        what = " ".join(re.split(r"^#", re.sub(r"^#.*$", "", text, count=1, flags=re.M), flags=re.M)[0].split())
+        name = d.name(v.seat)
+        words = v.words.removeprefix(f"{name}: ")
+        rows.append(f"<li><details><summary><strong>Task {v.n}</strong>: {e(what[:100])}{'…' if len(what) > 100 else ''}<br>"
+                    f'<span class="muted">{e(name)}{f" · {e(short_rev(v.revision))}" if v.revision else ""} · {e(words)}</span>'
+                    f"</summary>{_said(text)}</details></li>")
+    return (f'<div class="card"><strong>Tasks</strong><ul style="overflow-wrap:anywhere">{"".join(rows)}</ul></div>')
+
+
+def round_card(d, r, owner: bool) -> str:
+    """After the last round something still failed: the Owner decides."""
+    from board.rounds import things
+
+    if r is None or not r.asks or r.test is None:
+        return ""
+
+    def listed(xs) -> str:
+        return ('<ul style="overflow-wrap:anywhere">' + "".join(f"<li>{html.escape(x)}</li>" for x in xs) + "</ul>")
+
+    def button(choice: str, label: str, attrs: str = "", cls: str = "") -> str:
+        return (f'<form method="post" action="/d/{d.id}/round"{attrs}><input type="hidden" name="round" value="{r.now}">'
+                f'<input type="hidden" name="choice" value="{choice}"><button class="{cls}">{label}</button></form>')
+
+    n = len(r.test.failed)
+    left = (f'<p class="muted" style="margin-bottom:.25rem">Not tested:</p>{listed(r.test.not_tested)}'
+            if r.test.not_tested else "")
+    if owner:
+        sure = _ask_first(f"Finish now, although {things(n)} still {'fails' if n == 1 else 'fail'}? A finished session can't be "
+                          "opened again.")
+        end = (f'<div class="row">{button("more", "One more round") if r.can_add else ""}'
+               f'{button("finish", "Finish", sure, "secondary")}</div><p class="muted" style="font-size:.85rem">'
+               + ("In one more round the lead gives out tasks for what failed, and tests again." if r.can_add else
+                  "This session has had all the rounds or tasks it can. Finish it, and open a new one for the rest.") + "</p>")
+    else:
+        end = '<p class="muted">The Owner decides: one more round, or finish.</p>'
+    return (f'<div class="card" style="border-color:var(--accent)"><strong>Round {r.now} is done, and {things(n)} still '
+            f'failed</strong>{listed(r.test.failed)}{left}{end}</div>')
+
+
+def rounds_panel(d, r, owner: bool) -> str:
+    """Which round it is, what the last test found, and the number of rounds, which only the Owner changes."""
+    if r is None or d.status in ("done", "stopped", "failed"):
+        return ""
+    last = ("Once every task of a round is finished, the lead tests the real product. What fails becomes the next round."
+            if r.test is None else f"The test of round {r.test.round}: "
+            + (f"{len(r.test.failed)} failed." if r.test.failed else "nothing failed."))
+    form = ""
+    if owner:
+        options = "".join(f'<option value="{n}"{" selected" if n == r.most else ""}>{n}</option>'
+                          for n in range(r.now, r.max + 1))
+        form = (f'<form method="post" action="/d/{d.id}/rounds" class="row"><label>Most rounds <select name="rounds">{options}'
+                '</select></label><button class="secondary">Save</button></form><p class="muted" style="font-size:.85rem;'
+                'margin-bottom:0">The session ends sooner when nothing fails. Only you can change this number.</p>')
+    return f'<div class="card"><strong>Round {r.now} of at most {r.most}</strong><p class="muted">{last}</p>{form}</div>'
+
+
+def question_card(d, v, may: bool) -> str:
+    """A question a task waits for. The user can answer it at any time: it needs them only once the lead passed it on."""
+    e, q = html.escape, v.question
+    who, lead, mine = e(d.name(v.seat)), e(d.name(d.origin)), q.passed is not None
+    head = (f"{who} asked a question" if not mine else f"{who} has a question for you" if may
+            else f"{who}'s question waits for an answer")
+    has_it = ("" if mine else f'<p class="muted">{lead} has it now and answers it, or passes it to you.'
+              + (" You can also answer it here." if may else "") + "</p>")
+    passed = (f'<p class="muted" style="margin-bottom:.25rem">{lead} couldn\'t answer it:</p>{_said(q.passed)}'
+              if q.passed else "")
+    if may:
+        form = (f'<form method="post" action="/d/{d.id}/answer"><input type="hidden" name="task" value="{v.n}"><input '
+                f'type="hidden" name="question" value="{q.n}"><label style="display:block;margin-top:1rem">Your answer'
+                '<textarea name="text" required maxlength="4000"></textarea></label><p><button>Send the answer</button></p>'
+                '</form><p class="muted" style="font-size:.85rem">Only this task waits for it. An answer approves nothing: '
+                "approvals have their own buttons. Don't write passwords or keys here.</p>")
+    else:
+        form = f'<p class="muted">Only the Owner, or an Approver who can direct {who}, can answer it.</p>'
+    accent = ' style="border-color:var(--accent)"' if mine else ""
+    return (f'<div class="card"{accent}><strong>Task {v.n}: {head}</strong>{has_it}{_said(q.text)}<p class="muted" '
+            f'style="margin-bottom:.25rem">Why it matters:</p>{_said(q.why)}{passed}{form}</div>')
+
+
+def review_card(d, v, seats, viewer_id: int | None, can_approve: bool, title: str = "") -> str:
     """A result being checked, or flagged for the user: Accept anyway, Send back, and a person seat's own check. Each
     button names the version it was pressed on; the board refuses it if a newer version arrived meanwhile."""
     from board.revision import short_rev
 
-    e = html.escape
+    e, pending, revision, version_lines = html.escape, v.pending_checks, v.revision, v.version_lines
     which = f" · version {e(short_rev(revision))}" if revision else ""
     rev = f'<input type="hidden" name="revision" value="{e(revision)}">'
     lines = ('<ul class="muted" style="font-size:.9rem">' + "".join(f"<li>{e(x)}</li>" for x in version_lines)
              + "</ul>") if version_lines else ""
-    flagged = d.status == "flagged"
+    flagged = v.status == "flagged"
     mine = next((x for x in seats if x.kind == "person" and x.user_id == viewer_id and x.key in pending), None)
     names = " and ".join(d.name(k) for k in pending) or "the checkers"
-    head = (f"Waiting for you: {e((d.wait_reason or 'a checker wants you to look at the latest result').rstrip('.'))}"
-            if flagged else f"Being checked by {e(names)}") + which
+    head = title + (f"Waiting for you: {e((v.reason or 'a checker wants you to look at the latest result').rstrip('.'))}"
+                    if flagged else f"Being checked by {e(names)}") + which
     buttons = ""
     if can_approve:
         back = (f' <button class="secondary" formaction="/d/{d.id}/send-back">Send back</button>' if flagged else "")
@@ -720,8 +858,9 @@ def _direct_form(d, x, crew) -> str:
 
 
 def seats_panel(d, seats, owner: bool, headless_reason: str = "", workers: dict | None = None,
-                direct: dict | None = None, crew=(), in_project: bool = False) -> str:
-    """Each seat with its job and switches; the Owner can change them, and undo a change another seat made."""
+                direct: dict | None = None, crew=(), in_project: bool = False, working=()) -> str:
+    """Each seat with its job and switches; the Owner can change them, and undo a change another seat made. `working`: the
+    seats that have or had a task."""
     from board.models import DISPLAY, partner_of
     from board.seats import NO_HEADLESS_GROK
 
@@ -734,7 +873,8 @@ def seats_panel(d, seats, owner: bool, headless_reason: str = "", workers: dict 
                 else "Claude Code" if x.kind == "code" else "Claude Code, run by the worker on your computer"
                 if x.kind == "worker" else f"{DISPLAY.get(x.app, 'Claude')} chat")
         role = ("lead" if d.mode == "tasks" else "opened it") if x.key == d.origin else (
-            ("does the work" if d.mode == "tasks" else "other side") if x.key == partner_of(d) else "")
+            ("does the work" if d.mode == "tasks" else "other side") if x.key == partner_of(d) else "does the work" if x.key in working
+            else "")
         on = ", ".join(label for k, _, label in SWITCH_LABELS if getattr(x, k))
         when = f", {datetime.fromtimestamp(x.job_at):%b %d %H:%M}" if x.job_at else ""
         view = (f'<strong>{e(x.label)}</strong> <span class="muted">({e(kind)}{", " + role if role else ""})</span>'

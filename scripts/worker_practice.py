@@ -37,6 +37,7 @@ FIRST = "## Task\nWrite the spring menu page: six items with prices and allergy 
 SECOND = ("## Verdict\naccept\n\n## Notes\nGood.\n\n## Task\nWrite the summer menu page the same way: six items with prices "
           "and allergy notes." + CRITERIA)
 ACCEPT = "## Verdict\naccept\n\n## Notes\nMeets the criteria.\n"
+WORKS = "## Tested\n- Read both menus as a customer would.\n\n## Failed\nnone\n\n## Not tested\nnone\n"
 
 
 def free_port() -> int:
@@ -203,8 +204,9 @@ class Practice:
         self.line.mode = "lose-receipt"
         self.wait("the connection is back, and the answer arrives once although its receipt got lost",
                   lambda: self.posted() == 2)
-        print("4. The lead accepts, and the worker stops by itself.")
+        print("4. The lead accepts, tests the real thing, finds nothing wrong, and the worker stops by itself.")
         self.give(ACCEPT)
+        self.give(WORKS)
         self.wait("the worker ends when the session is over", lambda: self.worker.poll() == 0)
         page = self.page(f"/d/{self.id}")
         calls = [json.loads(x)["args"] for x in (self.cc / "calls.jsonl").read_text("utf-8").splitlines()]

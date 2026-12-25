@@ -13,6 +13,7 @@ from board.debates import DebateError
 from board.engine import current_result
 from board.tasks import check_format
 from test_jobs import FIX, FLAG, PASS, Board, handle_of, id_of
+from older import before_tasks
 
 LIMITS = Limits(5 * 1024 * 1024, 1024 * 1024 * 1024)
 TASK = ("## Task\nWrite the spring menu page: six items with prices and allergy notes, in plain English.\n\n"
@@ -193,6 +194,7 @@ def test_the_move_to_version_9_keeps_a_copy_and_gives_old_turns_their_ids(v, env
     conn = sqlite3.connect(path)
     conn.executescript("UPDATE turns SET revision = '', files_json = '[]'; "
                        "UPDATE meta SET value = '8' WHERE key = 'schema_version';")
+    before_tasks(conn)
     conn.commit()
     conn.close()
     store = Store(path, clock=env.clock)

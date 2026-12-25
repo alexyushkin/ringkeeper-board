@@ -8,13 +8,15 @@ import asyncio
 import time
 from datetime import datetime
 
-from board import contexts, debates, files, live, vault
+from board import contexts, debates, files, live, tasks, threads, vault
 from board.brief import BriefError
 from board.config import Settings
 from board.engine import latest, next_step
 from board.models import APP_LABELS, AUTHORS, BACKGROUND_APPS, DISPLAY, Debate, Document, Turn, is_grok, or_list, other
+from board.several import is_open
 from board.store import Store
 from board.transcript import summary_line
+from board.transitions import ENDED
 
 APP_NAMES = {"claude": "claude", "anthropic": "claude", "chatgpt": "gpt", "gpt": "gpt", "openai": "gpt",
              "codex": "gpt", "grok": "grok", "xai": "grok"}
@@ -61,7 +63,9 @@ def _get(store: Store, debate_id: str) -> Debate:
 
 
 def now_line(store: Store, d: Debate, turns: list[Turn], now: float) -> str:
-    """One sentence on what is happening right now."""
+    """What is happening right now: a sentence, or one for each task when several go on."""
+    if d.settings.per_task:
+        return threads.now_line(store, d, turns)
     if d.status == "flagged" or (d.mode == "tasks" and d.status == "in_review"):
         return live.status_line(store, d, None)
     if d.status in ("done", "stopped", "failed", "paused", "waiting_approval", "waiting_limit"):
@@ -146,7 +150,8 @@ def open_debate(store: Store, s: Settings, *, title: str, brief: dict, documents
         extra = ""
         if docs:
             extra += "Both sides can also read: " + "; ".join(f'"{x.name}"' for x in docs) + ".\n\n"
-        size = (f"Up to {d.settings.max_rounds} task(s)." if mode == "tasks" else
+        size = (f"Up to {d.settings.max_rounds} task(s) a round and {d.settings.rounds} rounds; only the user can change the "
+                "number of rounds, on the board page." if mode == "tasks" else
                 f"Up to {d.settings.max_rounds} round(s); it stops sooner if both sides agree.")
         kind = "Task session" if mode == "tasks" else "Live debate"
         return f"{kind} {d.id} started: {d.title}. {size}\n\n{extra}{seats}\n\nBoard page: {board_link(s, d.id)}"
@@ -181,14 +186,21 @@ def get_status(store: Store, s: Settings, debate_id: str, now: float | None = No
     d = _get(store, debate_id)
     turns = store.turns(d.id)
     ts = [t for t in turns if t.kind == "turn"]
-    lines = [f"Debate {d.id}: {d.title}", f"Status: {summary_line(d)}",
+    is_tasks = d.mode == "tasks"
+    lines = [f"{'Task session' if is_tasks else 'Debate'} {d.id}: {d.title}", f"Status: {summary_line(d)}",
+             f"Posts: {len(turns)}. {tasks.session_summary(store, d, turns)}" if is_tasks else
              f"Turns posted: {len(turns)} (debate turns {len(ts)} of at most {2 * d.settings.max_rounds})",
              now_line(store, d, turns, now)]
-    from board.tasks import version_line
-
-    versions = version_line(d, turns)
-    if versions and (d.status in ("in_review", "flagged") or d.checkers):
-        lines.append(versions)
+    if is_tasks:
+        every = threads.threads(store, d, turns)
+        own = threads.tasks_in(every)
+        if len(own) > 1 and d.status not in ENDED:  # the ones still going are in the line above
+            lines += ["Tasks:"] + [f"- Task {th.task.n} ({d.name(th.task.seat)}): {threads.task_words(store, th, own)}"
+                                   for th in every if not is_open(th.task)]
+        versions = threads.version_lines(every, (*threads.GOING, "paused", "done", "stopped") if d.checkers
+                                         else ("in_review", "flagged"))
+        if versions:
+            lines.append(versions)
     if ts:
         last = ts[-1]
         pos = " ".join(last.sections.get("Position", last.content).split())
@@ -253,17 +265,30 @@ def get_conclusion(store: Store, s: Settings, debate_id: str, handle: str = "") 
     return text
 
 
+def _task_result(store: Store, th, every: list) -> str:
+    """One task's last result, for a session with several."""
+    res = next((t.content.strip() for t in reversed(th.turns) if t.kind == "result"), "No result.")
+    cut = f"{res[:3000]}\n\n[cut here; the rest is on the board page]" if len(res) > 3000 else res
+    return (f"## Task {th.task.n} ({th.d.name(th.task.seat)}): {threads.task_words(store, th, every)}\n\n"
+            f"{tasks.gist(th.task.text)}\n\n{cut}")
+
+
 def _conclusion_text(store: Store, s: Settings, d: Debate) -> str:
     debate_id = d.id
     turns = store.turns(d.id)
     if d.mode == "tasks":
-        from board import tasks
-
         if d.status != "done":
             return "The task session is still going.\n\n" + get_status(store, s, debate_id)
-        last = next((t for t in reversed(turns) if t.kind == "result"), None)
-        return (f"# Task session: {d.title}\n\n{tasks.summary(turns)}\n\n## Last result\n\n"
-                f"{last.content.strip() if last else 'none'}\n\nFull record: {board_link(s, d.id)}")
+        every = [th for th in threads.threads(store, d, turns) if th.task is not None]
+        if len(every) < 2:
+            last = next((t for t in reversed(turns) if t.kind == "result"), None)
+            results = f"## Last result\n\n{last.content.strip() if last else 'none'}"
+        else:
+            results = "\n\n".join(_task_result(store, th, threads.tasks_in(every)) for th in every)
+        test = next((t for t in reversed(turns) if t.kind == "test"), None)
+        return (f"# Task session: {d.title}\n\n{tasks.session_summary(store, d, turns)}\n\n{results}"
+                + (f"\n\n## The lead's last test\n\n{test.content.strip()}" if test is not None else "")
+                + f"\n\nFull record: {board_link(s, d.id)}")
     current_turns = [t for t in turns if not t.superseded]
     conclusion = latest(current_turns, "conclusion")
     signoff = latest(current_turns, "signoff")

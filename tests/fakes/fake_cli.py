@@ -12,6 +12,7 @@ Actions: {"do": "turn", "agree": true, "issues": [], "points": 2}
          {"do": "hang", "seconds": 5}
          {"do": "apikey"}   -> Claude reports it is using an API key
          {"do": "check", "verdict": "pass" | "fix" | "flag"}  -> a checker's verdict (a seat that runs on its own)
+         {"do": "say", "text": "..."}  -> exactly this answer
 Check steps (CONTEXT.md asks for "pass, fix or flag") are answered with a pass unless the action says otherwise;
 task steps are answered with a task, a result or an accepting review.
 Conclusion and sign-off steps are detected from CONTEXT.md and answered correctly unless the
@@ -79,6 +80,8 @@ TASK_RESULT = ("## Result\nVersion from the board's own seat: six items with pri
 def base_answer(action: dict, context: str) -> str:
     if action.get("do") == "bad":
         return "Looks good to me."
+    if action.get("do") == "say":
+        return action["text"]
     if action.get("do") == "check" or "pass, fix or flag" in context:
         return CHECKS[action.get("verdict", "pass")]
     if "Report in exactly this format" in context:
