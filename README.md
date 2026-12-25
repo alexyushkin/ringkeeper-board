@@ -208,6 +208,10 @@ When the lead accepts a result that asks for something, such as pushing to main,
 
 A project has one session at a time, because its seats work in the same folders. A session keeps the setup it started with. Only you can change the setup, and only on the page; an agent key can't start a round. An app without agents of its own, such as a website builder, gets no seat: put what is done there under **Add something done by hand**.
 
+**See how it goes, from your phone** (online board for now). The project page opens with what needs you: questions, approvals and the choice after the last round, each with its buttons. Below that are the round, what each seat does (working, waiting for you, waiting for another task, or quiet), and the last test. The setup, the lists, the runner and older sessions are folded away at the bottom.
+
+**Stop all seats** pauses the project. Runs on your computer end within about 15 seconds, the work stays in its folders, and approvals wait. A command you approved that already started still finishes. **Resume all seats** goes on from there. To end a session for good, press Stop on the session's own page.
+
 **The runner** runs what you approved. It is a second small program, in your own account, with your sign-ins. The agent's worker belongs in a separate account without them, so the agent can't push or publish whatever it tries.
 
 1. **Make a separate account for the agent.** Windows: Settings › Accounts › Other users › Add account, and leave it a standard user, not an administrator. Mac: System Settings › Users & Groups › Add User, type Standard. Sign in to it once. Install Git, uv, Claude Code and this folder there, and sign in to Claude, but not to GitHub or anything you publish with.

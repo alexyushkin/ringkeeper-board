@@ -311,6 +311,86 @@ describe("ways to get past it", () => {
     expect(await core.waitForTurn("claude", s.id, 0, s.lead)).toContain("It wasn't used within 24 hours");
   });
 
+  /** The session as one opened before tasks had their own lines, and the same with tasks. */
+  for (const old of [false, true]) describe(`a pause keeps approvals as they are${old ? ", in an older session" : ""}`, () => {
+    const lab = async (asks?: string) => {
+      const s = await setup();
+      if (old) sql("UPDATE debates SET settings_json = json_remove(settings_json, '$.perTask', '$.rounds') WHERE id = ?", s.id);
+      core.postTurn("claude", s.id, task(), s.lead);
+      await answer(s, result(asks ?? `- push main at commit ${A}`));
+      core.postTurn("claude", s.id, ACCEPT, s.lead);
+      expect(view(s.id).debate.status).toBe("waiting_approval");
+      return s;
+    };
+    const cards = (s: Lab) => core.projectView(1, s.project).approvals;
+
+    it("nothing can be decided while it is paused, and it waits for the same decision afterwards", async () => {
+      const s = await lab();
+      const g = waiting(s.id)[0];
+      core.pageControl(1, s.id, "pause");
+      expect(cards(s)[0]).toMatchObject({ state: "pending", paused: true });
+      for (const yes of [true, false]) expect(() => core.pageDecideWrite(1, g.id, yes, "once", "")).toThrow("This session is paused. Resume it, then decide.");
+      expect((await offer(s)).state).toBe("wait");
+      core.pageControl(1, s.id, "resume");
+      expect(view(s.id).debate).toMatchObject({ status: "waiting_approval", waitReason: "Waiting for your approval: push main" });
+      core.pageDecideWrite(1, g.id, true, "once", "");
+      expect((await start(s, await offer(s)))!.state).toBe("go");
+    });
+    it("an approved command that hasn't started waits, and runs once after resuming", async () => {
+      const s = await lab();
+      core.pageDecideWrite(1, waiting(s.id)[0].id, true, "once", "");
+      const o = await offer(s);
+      core.pageControl(1, s.id, "pause");
+      expect((await offer(s)).state).toBe("wait");
+      expect(await start(s, o)).toMatchObject({ state: "no", reason: "The session is paused" });
+      core.check();
+      core.projectView(1, s.project);
+      expect(cards(s)[0]).toMatchObject({ problem: "", revokedAt: null, words: "approved, and it waits until you resume the session" });
+      core.pageControl(1, s.id, "resume");
+      expect(view(s.id).debate.status).toBe("waiting_approval");
+      expect((await start(s, o))!.state).toBe("go");
+      expect((await start(s, o))!.state).toBe("no");
+    });
+    it("a command that already started finishes, and the other approval isn't lost", async () => {
+      const s = await lab(`- push main at commit ${A}\n- publish at commit ${A}`);
+      for (const g of waiting(s.id)) core.pageDecideWrite(1, g.id, true, "once", "");
+      const o = await offer(s);
+      await start(s, o);
+      core.pageControl(1, s.id, "pause");
+      expect(await core.runnerDone(s.runner, o.id!, "ok", 0, "")).toEqual({ state: "recorded" });
+      expect(view(s.id).debate.status).toBe("paused");
+      expect((await offer(s)).state).toBe("wait");
+      core.pageControl(1, s.id, "resume");
+      expect(view(s.id).debate.status).toBe("waiting_approval");
+      const next = await offer(s);
+      expect(next).toMatchObject({ state: "run", action: "publish" });
+      await start(s, next);
+      await core.runnerDone(s.runner, next.id!, "ok", 0, "");
+      expect(view(s.id).debate.status).toBe("running");
+    });
+    it("a pause doesn't make the 24 hours longer", async () => {
+      const s = await lab();
+      core.pageDecideWrite(1, waiting(s.id)[0].id, true, "once", "");
+      const o = await offer(s);
+      core.pageControl(1, s.id, "pause");
+      t += 25 * HOUR;
+      core.check();
+      core.pageControl(1, s.id, "resume");
+      expect((await start(s, o))!.state).toBe("no");
+      expect(view(s.id).debate.status).toBe("running");
+    });
+    it("an approval can be taken back while it is paused", async () => {
+      const b = await lab();
+      core.pageDecideWrite(1, waiting(b.id)[0].id, true, "once", "");
+      const p = await offer(b);
+      core.pageControl(1, b.id, "pause");
+      core.pageRevoke(1, p.id!);
+      core.pageControl(1, b.id, "resume");
+      expect(await start(b, p)).toMatchObject({ state: "no", reason: "You took it back" });
+      expect(view(b.id).debate.status).toBe("running");
+    });
+  });
+
   it("a crash halfway is never run again: the board says it isn't sure, and tells the user", async () => {
     const s = await approved();
     const o = await offer(s);
@@ -535,7 +615,7 @@ describe("the runner's calls and the pages", () => {
     expect(text).not.toContain(key);
     const push = actionOf(Number(made.to.split("/")[2]), "push main").id;
     expect((await page(`${made.to}/action/${push}`, { list: "ahead" })).status).toBe(400);
-    expect((await page(`${made.to}/action/${push}`, { list: "never" })).to).toBe(made.to);
+    expect((await page(`${made.to}/action/${push}`, { list: "never" })).to).toBe(`${made.to}?open=lists#lists`);
   });
 
   it("the session page and the approvals page show exactly what is approved, and Approve works from there", async () => {

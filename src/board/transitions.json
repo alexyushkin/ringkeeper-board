@@ -296,6 +296,7 @@
         "running",
         "finalizing",
         "waiting_limit",
+        "waiting_approval",
         "in_review",
         "flagged"
       ],

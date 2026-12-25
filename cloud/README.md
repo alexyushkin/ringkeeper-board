@@ -52,6 +52,8 @@ A small program on your own computer can work a Claude seat of a task session by
 
 A project keeps its seats, your rules, how to test and how to publish, so one sentence in a chat starts a round: "Start a round on Harbor site: the Download link is broken." Save them once under **Setup** on the project page; the steps are in [the main README](../README.md#projects-what-an-agent-may-do-and-what-waits-for-you).
 
+The project page is made for a phone: what needs you comes first, with its buttons, then what each seat does, the last test and **Stop all seats**, which pauses the project until you press **Resume all seats**. While it is open it refreshes itself every few seconds.
+
 Open **Projects** on the board page to set what an agent may do by itself, what waits for your approval and what never happens. The runner, a program in your own account, runs the commands you approve, each once and for one exact commit. Setting it up, with a separate account for the agent, is in [the main README](../README.md#projects-what-an-agent-may-do-and-what-waits-for-you). The worker and the runner each ask the board every 15 seconds, about 5,800 requests a day each, of the 100,000 the free plan allows.
 
 ## Always-on agents (OpenClaw)

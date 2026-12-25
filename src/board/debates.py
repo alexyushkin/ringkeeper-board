@@ -99,12 +99,30 @@ def resume(store: Store, debate_id: str) -> None:
             if state == "fix" and turns[-1].kind == "check" and fix_rounds(turns) >= MAX_FIX_ROUNDS:
                 state = "flag"
             target = {"pending": "in_review", "flag": "flagged"}.get(state, target)
+        if target == "running" and _waits_again(store, d, turns):
+            return
     elif latest(current(d, turns), "conclusion") or finished_debating(d, turns, store.clock()):
         target = "finalizing"
     else:
         target = "running" if debate_turns(turns) else "open"
     store.transition(debate_id, "user_resume", target, failures=0, limit_waits=0, last_error="", wait_reason="",
                      next_run_at=store.clock())
+
+
+def _waits_again(store: Store, d: Debate, turns: list) -> bool:
+    """A session paused while something waited for the user's approval waits for that again."""
+    from board.approvals import waits_for, wait_reason_for
+    from board.project_board import settle
+    from board.threads import Thread
+
+    th = Thread(d, turns)
+    with store.tx() as c:
+        if not any(waits_for(store, th, c)):
+            return False
+        store.transition(d.id, "user_resume", "waiting_approval", c=c, failures=0, limit_waits=0, last_error="",
+                         wait_reason=wait_reason_for(store, th, c), next_run_at=store.clock())
+        settle(store, d.id, c)
+    return True
 
 
 def stop(store: Store, debate_id: str) -> None:

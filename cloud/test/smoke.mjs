@@ -344,6 +344,14 @@ All three priced; the spend is the user's call.
     const work = await demo("next", { state: "idle", commands: ["npm test"], knows: "" });
     check(work.state === "work" && work.session === rid && work.context.includes("Press Download on the demo page."), "the same worker gets the task and what the user saved");
     steps.push(work.step);
+    // The project page: what goes on, and Stop all seats, which keeps the work and can be resumed.
+    const now = await (await page(`${made}/live`)).text();
+    check(now.includes("Stop all seats") && now.includes("round 1 of at most") && now.includes("the result for task 1") && !now.includes("<html"), "the project page says what each seat does");
+    check((await page(`${made}/stop`, form({}))).headers.get("location") === made, "Stop all seats stops the project");
+    check((await demo("next", { state: "working", have: work.step, commands: ["npm test"], knows: rid })).state === "wait", "the worker hears it and ends its run");
+    check((await (await page(made)).text()).includes("Resume all seats"), "the page offers to resume");
+    check((await page(`${made}/go`, form({ session: rid }))).status === 303, "the user resumes");
+    check((await demo("next", { state: "idle", commands: ["npm test"], knows: rid })).step === work.step, "the worker gets the same work again");
     check((await demo("post", { step: work.step, content: answer })).status === "posted", "and answers it");
     await page(`/d/${rid}/stop`, { method: "POST" });
     check((await demo("next", { state: "idle", commands: ["npm test"], knows: rid })).state === "wait", "after the session it waits for the next one");

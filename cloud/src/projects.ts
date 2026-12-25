@@ -108,12 +108,12 @@ export function checkAsks(lines: string[], actions: Action[]): { asks: string[];
 
 /** Why an approval can't be used right now, in plain words, or "" when it can. `revision` is the session's current
  * result version, `action` the action as it stands now, `waiting` whether the session waits for approvals. */
-export function whyNot(g: ActionGrant, now: { action: Action | null; revision: string; waiting: boolean; at: number }): string {
+export function whyNot(g: ActionGrant, now: { action: Action | null; revision: string; waiting: boolean; paused?: boolean; at: number }): string {
   if (g.state === "pending") return "It waits for your approval";
   if (g.state === "declined") return "It was declined";
   if (g.revokedAt != null) return g.revokeReason || "It was taken back";
   if (g.usedAt != null) return "It was already used";
-  return changed(g, now) || (g.expiresAt != null && now.at >= g.expiresAt ? "It wasn't used within 24 hours" : "") || (now.waiting ? "" : "The session isn't waiting for it");
+  return changed(g, now) || (g.expiresAt != null && now.at >= g.expiresAt ? "It wasn't used within 24 hours" : "") || (now.waiting ? "" : now.paused ? "The session is paused" : "The session isn't waiting for it");
 }
 
 /** What changed since it was asked for: the action, its list, its command or the result. "" when nothing did. */

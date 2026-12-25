@@ -341,7 +341,9 @@ def _action_target(g) -> str:
 def action_card(x: dict, back: str, owner: bool, result: str = "", title: str = "") -> str:
     """One action waiting for the Owner, with exactly what it is for."""
     e, g = html.escape, x["g"]
-    if owner:
+    if x["paused"]:
+        buttons = '<p class="muted">Its session is paused, so this waits too. Resume the session, then decide.</p>'
+    elif owner:
         runs = (" The runner runs it in your own account, with your sign-ins, and so does any code in that commit it "
                 "starts." if g.command else "")
         buttons = (f'<form method="post" action="/grants/{g.id}/approve"><input type="hidden" name="back" value="{e(back)}">'
@@ -351,10 +353,10 @@ def action_card(x: dict, back: str, owner: bool, result: str = "", title: str = 
                    f'version only, and ends after 24 hours.{runs}</p>')
     else:
         buttons = ('<p class="muted">Only the Owner can approve this. A comment saying "approved" doesn\'t count.</p>')
-    head = "Your approval is needed" if owner else "Waiting for approval"
+    head = "Your approval is needed" if owner and not x["paused"] else "Waiting for approval"
     where = f'<p>In <a href="/d/{e(g.debate_id)}">{e(x["title"])}</a></p>' if back == "/approvals" else ""
     problem = (f'<p class="error"><strong>{e(x["problem"])}.</strong> Approve is off. Decline it, and let the chats ask '
-               'again.</p>' if x["problem"] else "")
+               'again.</p>' if x["problem"] and not x["paused"] else "")
     return (f'<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">{e(title)}{head}: '
             f'{e(g.action)}</h2>{where}{_action_target(g)}{problem}{full_report(result) if result else ""}{buttons}</div>')
 

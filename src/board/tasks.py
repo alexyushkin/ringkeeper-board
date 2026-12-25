@@ -802,6 +802,8 @@ def decide(store: Store, debate_id: str, approve: bool, note: str = "", by: int 
         d = store.get_debate(debate_id, c=c)
         if d.project_id is not None:
             raise DebateError("In a project you approve each action by itself.")
+        if d.status == "paused":
+            raise DebateError(approvals.PAUSED_FIRST)
         th = (next((x for x in threads(store, d, c=c) if approval_of(x) and task in (0, x.task.n if x.task else 0)), None)
               if d.mode == "tasks" else None)
         pending = waiting_for_approval(th.d, th.turns) if th is not None else None

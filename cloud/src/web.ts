@@ -2,7 +2,8 @@ import { DISPLAY, isApp } from "./rules";
 import { shortRev } from "./revision";
 import { ENDED, STATUS_WORDS, offered } from "./transitions";
 import type { DebateView, SavedContext } from "./board";
-import type { ActionCard, ProjectView, SharedFile, TaskView } from "./core";
+import type { ActionCard, ProjectNow, ProjectView, SharedFile, TaskView } from "./core";
+import { STATE_WORDS } from "./now";
 import { LIST_WORDS, PLACE_WORDS, listsFor } from "./projects";
 import type { Listed } from "./projects";
 import { TEXTS, TEXT_WORDS } from "./setup";
@@ -19,7 +20,7 @@ import type { Check, Grant } from "./grants";
 export const escape = (value: string) => String(value).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 const STYLE = `:root{--bg:#0b1020;--card:#141a2e;--text:#e8ecf7;--muted:#9aa4bf;--accent:#7c5cff;--cyan:#22d3ee;--line:#26304d;--bad:#f87171}
-@media (prefers-color-scheme: light){:root{--bg:#f6f7fb;--card:#fff;--text:#141a2e;--muted:#5b647d;--line:#e3e6ef;--bad:#b42318}}
+@media (prefers-color-scheme: light){:root{--bg:#f6f7fb;--card:#fff;--text:#141a2e;--muted:#5b647d;--line:#e3e6ef;--bad:#b42318;--cyan:#0e7490}}
 *{box-sizing:border-box}body{margin:0;font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif;background:var(--bg);color:var(--text)}
 header{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem 1rem;padding:1rem 1.5rem;border-bottom:1px solid var(--line)}
 header a{color:var(--text);text-decoration:none;font-weight:600}header .sp{flex:1}
@@ -29,9 +30,10 @@ main{max-width:56rem;margin:0 auto;padding:1.5rem}
 .error{color:var(--bad)}a{color:var(--cyan)}code{word-break:break-all}
 input,select,textarea,button{font:inherit;border-radius:8px;border:1px solid var(--line);padding:.5rem .7rem;background:var(--bg);color:var(--text)}
 button{background:var(--accent);border:0;color:#fff;cursor:pointer}button.secondary{background:var(--line);color:var(--text)}input[type=file]::file-selector-button{font:inherit;background:var(--line);color:var(--text);border:0;border-radius:6px;padding:.3rem .7rem;margin-right:.6rem;cursor:pointer}
-textarea{width:100%;min-height:4.5rem}.row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}
+textarea{width:100%;min-height:4.5rem}h2{font-size:1.1rem;margin-top:0}details.card>summary{cursor:pointer;font-weight:600}details.card[open]>summary{margin-bottom:.75rem}
+.st{font-weight:600;font-size:.85rem;padding:.1rem .6rem;border-radius:99px;border:1px solid var(--line);white-space:nowrap}.st.you{background:var(--accent);border-color:var(--accent);color:#fff}.st.working{border-color:var(--cyan)}.st.other,.st.quiet,.st.stopped,.st.stopping{color:var(--muted)}.row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}
 .what{display:grid;grid-template-columns:max-content 1fr;gap:.2rem 1rem;margin:.5rem 0}.what dt{color:var(--muted)}.what dd{margin:0}
-button[disabled]{opacity:.45;cursor:not-allowed}
+button.stop{background:var(--bad);color:var(--bg)}button[disabled]{opacity:.45;cursor:not-allowed}
 .turn{white-space:pre-wrap;overflow-wrap:anywhere}
 .files{display:grid;grid-template-columns:repeat(auto-fill,minmax(11rem,1fr));gap:.75rem;margin:.5rem 0}.file{border:1px solid var(--line);border-radius:10px;padding:.5rem}
 .file img{display:block;width:100%;height:9rem;object-fit:contain;background:#fff;border-radius:6px}.drop{border:2px dashed var(--line);border-radius:10px;padding:.75rem;margin:.5rem 0}.drop.over{border-color:var(--accent)}ul.list{list-style:none;padding:0;margin:0}ul.list li{padding:.6rem 0;border-bottom:1px solid var(--line)}`;
@@ -66,7 +68,7 @@ drop.addEventListener("drop",function(ev){put(ev.dataTransfer&&ev.dataTransfer.f
 document.addEventListener("paste",function(ev){var t=ev.target;if(t&&(t.tagName==="TEXTAREA"||t.tagName==="INPUT"))return;var f=ev.clipboardData&&ev.clipboardData.files;if(f&&f.length){ev.preventDefault();put(f);}});}
 document.querySelectorAll("time[datetime]").forEach(function(t){t.textContent=new Date(t.getAttribute("datetime")).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"});});
 var live=document.getElementById("live");
-if(live&&live.dataset.src){setInterval(function(){if(live.contains(document.activeElement)||[].some.call(live.querySelectorAll("textarea"),function(x){return x.value!==x.defaultValue}))return;fetch(live.dataset.src,{credentials:"same-origin"}).then(function(r){return r.ok?r.text():null}).then(function(t){if(t!==null&&t!==live.innerHTML){live.innerHTML=t;live.querySelectorAll("time[datetime]").forEach(function(x){x.textContent=new Date(x.getAttribute("datetime")).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"});});}}).catch(function(){});},10000);}`;
+if(live&&live.dataset.src){setInterval(function(){if(document.hidden||live.contains(document.activeElement)||[].some.call(live.querySelectorAll("textarea"),function(x){return x.value!==x.defaultValue}))return;fetch(live.dataset.src,{credentials:"same-origin"}).then(function(r){return r.ok?r.text():null}).then(function(t){if(t!==null&&t!==live.innerHTML){live.innerHTML=t;live.querySelectorAll("time[datetime]").forEach(function(x){x.textContent=new Date(x.getAttribute("datetime")).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"});});}}).catch(function(){});},10000);}`;
 
 /** A turn's text, escaped, with its markdown headings shown in bold. */
 const body = (text: string) => escape(text).replace(/^#{1,4}\s+(.+)$/gm, "<strong>$1</strong>");
@@ -238,6 +240,9 @@ function tasksCard(v: DebateView, name: (k: string) => string): string {
   return `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Tasks</h2><ul class="list" style="overflow-wrap:anywhere">${rows}</ul></div>`;
 }
 
+/** A button pressed on the project page comes back to it. */
+const backTo = (v: DebateView) => (v.back ? `<input type="hidden" name="back" value="${escape(v.back)}">` : "");
+
 /** After the last round something still failed: the Owner decides. */
 function roundCard(v: DebateView): string {
   const r = v.rounds;
@@ -247,7 +252,7 @@ function roundCard(v: DebateView): string {
   const n = r.test.failed.length;
   return `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">Round ${r.now} is done, and ${n === 1 ? "1 thing" : `${n} things`} still failed</h2>
 ${list(r.test.failed)}${r.test.notTested.length ? `<p class="muted" style="margin-bottom:.25rem">Not tested:</p>${list(r.test.notTested)}` : ""}
-${v.role === "Owner" ? `<div class="row">${r.canAdd ? `<form method="post" action="/d/${id}/round" style="margin:0"><input type="hidden" name="round" value="${r.now}"><input type="hidden" name="choice" value="more"><button>One more round</button></form>` : ""}<form method="post" action="/d/${id}/round" style="margin:0" data-confirm="${escape(`Finish now, although ${n === 1 ? "1 thing still fails" : `${n} things still fail`}? A finished session can't be opened again.`)}"><input type="hidden" name="round" value="${r.now}"><input type="hidden" name="choice" value="finish"><button class="secondary">Finish</button></form></div>
+${v.role === "Owner" ? `<div class="row">${r.canAdd ? `<form method="post" action="/d/${id}/round" style="margin:0">${backTo(v)}<input type="hidden" name="round" value="${r.now}"><input type="hidden" name="choice" value="more"><button>One more round</button></form>` : ""}<form method="post" action="/d/${id}/round" style="margin:0" data-confirm="${escape(`Finish now, although ${n === 1 ? "1 thing still fails" : `${n} things still fail`}? A finished session can't be opened again.`)}">${backTo(v)}<input type="hidden" name="round" value="${r.now}"><input type="hidden" name="choice" value="finish"><button class="secondary">Finish</button></form></div>
 <p class="muted" style="font-size:.85rem">${r.canAdd ? "In one more round the lead gives out tasks for what failed, and tests again." : "This session has had all the rounds or tasks it can. Finish it, and open a new one for the rest."}</p>` : `<p class="muted">The Owner decides: one more round, or finish.</p>`}</div>`;
 }
 
@@ -273,7 +278,7 @@ function questionCard(v: DebateView, t: TaskView, name: (k: string) => string): 
 ${mine ? "" : `<p class="muted">${escape(name(v.debate.origin))} has it now and answers it, or passes it to you.${may ? " You can also answer it here." : ""}</p>`}${quote(q.text)}
 <p class="muted" style="margin-bottom:.25rem">Why it matters:</p>${quote(q.why)}
 ${q.passed ? `<p class="muted" style="margin-bottom:.25rem">${escape(name(v.debate.origin))} couldn't answer it:</p>${quote(q.passed)}` : ""}
-${may ? `<form method="post" action="/d/${escape(v.debate.id)}/answer"><input type="hidden" name="task" value="${t.n}"><input type="hidden" name="question" value="${q.n}"><label style="display:block;margin-top:1rem">Your answer<textarea name="text" required maxlength="4000"></textarea></label><p><button>Send the answer</button></p></form>
+${may ? `<form method="post" action="/d/${escape(v.debate.id)}/answer">${backTo(v)}<input type="hidden" name="task" value="${t.n}"><input type="hidden" name="question" value="${q.n}"><label style="display:block;margin-top:1rem">Your answer<textarea name="text" required maxlength="4000"></textarea></label><p><button>Send the answer</button></p></form>
 <p class="muted" style="font-size:.85rem">Only this task waits for it. An answer approves nothing: approvals have their own buttons. Don't write passwords or keys here.</p>` : `<p class="muted">Only the Owner, or an Approver who can direct ${who}, can answer it.</p>`}</div>`;
 }
 
@@ -286,10 +291,10 @@ function reviewCard(v: DebateView, p: Piece, name: (k: string) => string, canApp
   const head = p.title + (flagged ? `Waiting for you: ${escape(p.reason || "a checker wants you to look at the latest result")}` : `Being checked by ${escape(p.pendingChecks.map(name).join(" and ") || "the checkers")}`) + which;
   const lines = p.versionLines.length ? `<ul class="muted" style="font-size:.9rem">${p.versionLines.map((l) => `<li>${escape(l)}</li>`).join("")}</ul>` : "";
   // Each button names the version it was pressed on; the board refuses it if a newer version arrived meanwhile.
-  const rev = `<input type="hidden" name="revision" value="${escape(p.revision)}">`;
+  const rev = `${backTo(v)}<input type="hidden" name="revision" value="${escape(p.revision)}">`;
   const buttons = canApprove ? `<form method="post" action="/d/${id}/accept-anyway">${rev}<label>Optional note<textarea name="note" maxlength="1000"></textarea></label>
 <p class="row"><button>Accept anyway</button>${flagged ? ` <button class="secondary" formaction="/d/${id}/send-back">Send back</button>` : ""}</p></form>
-<p class="muted" style="font-size:.85rem">Accept anyway gives the result to the lead now and is logged. Send back returns it to the worker with your note. Stop is below.</p>` : "";
+<p class="muted" style="font-size:.85rem">Accept anyway gives the result to the lead now and is logged. Send back returns it to the worker with your note.${v.back ? "" : " Stop is below."}</p>` : "";
   const check = mine ? `<form method="post" action="/d/${id}/check">${rev}<h3 style="font-size:1rem">Your check, as ${escape(mine.label)}${which}</h3>
 <p class="row"><label><input type="radio" name="verdict" value="pass" required> Pass</label><label><input type="radio" name="verdict" value="fix"> Fix</label><label><input type="radio" name="verdict" value="flag"> Flag for me later</label></p>
 <label>Notes<textarea name="notes" required maxlength="4000"></textarea></label><label>Changes (for fix, one per line)<textarea name="changes" maxlength="4000"></textarea></label><p><button>Post my check</button></p></form>` : "";
@@ -392,13 +397,13 @@ function actionTarget(g: ActionCard): string {
 
 /** One action waiting for the Owner, with exactly what it is for. */
 export function actionCard(g: ActionCard, back: string, owner: boolean, result = "", title = ""): string {
-  const buttons = owner ? `<form method="post" action="/grants/${g.id}/approve"><input type="hidden" name="back" value="${escape(back)}">
+  const buttons = g.paused ? `<p class="muted">Its session is paused, so this waits too. Resume the session, then decide.</p>` : owner ? `<form method="post" action="/grants/${g.id}/approve"><input type="hidden" name="back" value="${escape(back)}">
 <label>Optional note for the agent<textarea name="note" maxlength="1000"></textarea></label>
 <p class="row"><button${g.problem ? " disabled" : ""}>Approve</button> <button class="secondary" formaction="/grants/${g.id}/decline">Decline</button></p></form>
 <p class="muted">It works once, for this version only, and ends after 24 hours.${g.command ? " The runner runs it in your own account, with your sign-ins, and so does any code in that commit it starts." : ""}</p>` : `<p class="muted">Only the Owner can approve this. A comment saying "approved" doesn't count.</p>`;
-  return `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">${title}${owner ? "Your approval is needed" : "Waiting for approval"}: ${escape(g.action)}</h2>
+  return `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">${title}${owner && !g.paused ? "Your approval is needed" : "Waiting for approval"}: ${escape(g.action)}</h2>
 ${back === "/approvals" ? `<p>In <a href="/d/${escape(g.debateId)}">${escape(g.title)}</a></p>` : ""}${actionTarget(g)}
-${g.problem ? `<p class="error"><strong>${escape(g.problem)}.</strong> Approve is off. Decline it, and let the chats ask again.</p>` : ""}
+${g.problem && !g.paused ? `<p class="error"><strong>${escape(g.problem)}.</strong> Approve is off. Decline it, and let the chats ask again.</p>` : ""}
 ${result ? `<details><summary><strong>The result it is for</strong> <span class="muted">(the full report)</span></summary><div class="turn" style="border-left:3px solid var(--line);padding-left:.75rem">${body(result)}</div></details>` : ""}${buttons}</div>`;
 }
 
@@ -429,7 +434,7 @@ const TEXT_HINTS: Record<(typeof TEXTS)[number], [string, string]> = {
 };
 
 /** What was typed when the board couldn't save it, so nothing has to be typed again. A new seat has no id. */
-export type Draft = { texts?: SetupTexts; seat?: SavedSeat };
+export type Draft = { texts?: SetupTexts; seat?: SavedSeat; /** The folded part to show open. */ open?: string };
 
 /** The saved setup: the seats, each with its worker, and the user's own texts. */
 function setupCard(v: ProjectView, draft: Draft = {}): string {
@@ -455,12 +460,11 @@ function setupCard(v: ProjectView, draft: Draft = {}): string {
   }).join("");
   const texts = TEXTS.map((n) => `<p><label><strong>${TEXT_WORDS[n]}</strong> <span class="muted">${TEXT_HINTS[n][0]}</span><textarea name="${n}" placeholder="${escape(TEXT_HINTS[n][1])}">${escape((draft.texts ?? v.setup)[n])}</textarea></label></p>`).join("");
   const filled = TEXTS.filter((n) => v.setup[n]).map((n) => TEXT_WORDS[n].toLowerCase());
-  return `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Setup</h2>
-${v.cantStart ? `<p class="muted">Save the seats and your texts once. Then one sentence in a chat starts a round. ${escape(v.cantStart)}</p>` : `<p>To start a round, say in the chat that should lead it: <strong>“Start a round on ${escape(v.project.name)}: …”</strong> and what you want.</p>`}
+  return `${v.cantStart ? `<p class="muted">Save the seats and your texts once. Then one sentence in a chat starts a round. ${escape(v.cantStart)}</p>` : `<p>To start a round, say in the chat that should lead it: <strong>“Start a round on ${escape(v.project.name)}: …”</strong> and what you want.</p>`}
 ${rows ? `<ul class="list">${rows}</ul>` : ""}<details${rows && draft.seat?.id !== "" ? "" : " open"}><summary style="padding:.4rem 0">Add a seat</summary><p class="muted" style="font-size:.9rem">The chat that starts the round leads, so it needs no seat here. Neither does an app without agents, such as a website builder: add what is done there under “Add something done by hand”.</p>${form(null)}</details>
 <details${draft.texts ? " open" : ""}><summary style="padding:.4rem 0">What every round knows</summary><p class="muted" style="font-size:.9rem">${filled.length ? `Saved: ${escape(filled.join(", "))}.` : "Nothing saved yet."} Every seat reads this, so leave out passwords and keys. It guides the agents but doesn't stop them: the three lists do.</p>
 <form method="post" action="${at}/setup">${texts}<p><button>Save</button></p></form></details>
-<p class="muted" style="font-size:.85rem;margin-bottom:0">Only you can change this, here. A session that goes on keeps what it started with.</p></div>`;
+<p class="muted" style="font-size:.85rem;margin-bottom:0">Only you can change this, here. A session that goes on keeps what it started with.</p>`;
 }
 
 /** A saved seat's new worker key, shown once, with what to do with it. */
@@ -479,21 +483,75 @@ export function projectPage(v: ProjectView, error = "", top = "", draft: Draft =
     const rows = v.actions.filter((a) => a.list === list).map((a) => `<li><strong>${escape(a.name)}</strong> <span class="muted">${escape(PLACE_WORDS[a.place])}</span>${a.command && a.command !== a.name ? `<div><code>${escape(a.command)}</code></div>` : ""}
 ${a.place === "agent" && list === "ask" ? `<div class="muted">The agent can't run it until you move it to "${LIST_WORDS.ahead}".</div>` : ""}<div class="muted" style="font-size:.85rem">Set by ${escape(a.changedBy)}, ${time(a.changedAt)}</div>
 <div class="row" style="margin-top:.25rem">${listsFor(a.place).filter((l) => l !== list).map((l) => `<form method="post" action="${at}/action/${a.id}"><input type="hidden" name="list" value="${l}"><button class="secondary">Move to “${LIST_WORDS[l]}”</button></form>`).join("")}${a.place === "runner" ? "" : `<form method="post" action="${at}/action/${a.id}/remove" data-confirm="${escape(`Take "${a.name}" off the lists?`)}"><button class="secondary">Take out</button></form>`}</div></li>`).join("");
-    return `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">${LIST_WORDS[list]}</h2><p class="muted">${note}</p>${rows ? `<ul class="list">${rows}</ul>` : `<p class="muted">Nothing here.</p>`}</div>`;
+    return `<h3 style="font-size:1rem">${LIST_WORDS[list]}</h3><p class="muted">${note}</p>${rows ? `<ul class="list">${rows}</ul>` : `<p class="muted">Nothing here.</p>`}`;
   };
   const list = (xs: string[], none: string) => (xs.length ? `<ul class="list">${xs.join("")}</ul>` : `<p class="muted">${none}</p>`);
+  // What is set once and rarely looked at stays folded, with one line on how it stands.
+  const fold = (name: string, title: string, hint: string, inner: string, open = false) =>
+    `<details class="card" id="${name}"${open || draft.open === name ? " open" : ""}><summary>${title} <span class="muted" style="font-weight:normal">${escape(hint)}</span></summary>${inner}</details>`;
+  const count = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const open = v.approvals.filter((g) => g.state === "pending").length;
   return html(v.project.name, `<h1 style="font-size:1.4rem">${escape(v.project.name)}</h1>${v.client ? `<p class="muted">For ${escape(v.client)}</p>` : ""}${error ? `<p class="error">${escape(error)}</p>` : ""}${top}
-${setupCard(v, draft)}
-${card("ahead", "The agent does these without asking, besides work on its own branch.")}
+<div id="live" data-src="${at}/live">${projectLive(v.now)}</div>
+${!v.now.session && !v.cantStart ? `<div class="card"><p style="margin:0">To start a round, say in the chat that should lead it: <strong>“Start a round on ${escape(v.project.name)}: …”</strong> and what you want.</p></div>` : ""}
+${fold("setup", "Setup", v.setup.seats.length ? count(v.setup.seats.length, "seat") : "nothing saved yet", setupCard(v, draft), !!v.cantStart || !!draft.seat || !!draft.texts)}
+${fold("lists", "What agents may do", `${count(v.actions.filter((a) => a.list === "ask").length, "action")} waiting for your approval each time`, `${card("ahead", "The agent does these without asking, besides work on its own branch.")}
 ${card("ask", "Everything new starts here. Each approval is for one exact version and works once.")}
 ${card("never", "These can't be asked for or approved.")}
-<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Add something done by hand</h2><p class="muted">For what a person or a chat does itself, such as publishing on a website. The board records your approval but can't stop a click there. Commands are typed on your computer, not here.</p>
-<form method="post" action="${at}/add"><p class="row"><input name="name" placeholder="publish the site" maxlength="60" required><button>Add</button></p></form></div>
-<div class="card"><h2 style="font-size:1.1rem;margin-top:0">The runner</h2><p>Now: ${escape(v.runner)}.</p><p class="muted">It runs the commands you approve, in your own account, where the agent can't reach it. Your computer has to be on.</p>
-<div class="row"><form method="post" action="${at}/runner"${v.hasRunner ? ` data-confirm="Make a new runner key? The one it uses now stops working at once."` : ""}><button class="secondary">${v.hasRunner ? "New runner key" : "Set up the runner"}</button></form>${v.hasRunner ? `<form method="post" action="${at}/runner/remove" data-confirm="Turn the runner off? Its key stops working at once."><button class="secondary">Turn it off</button></form>` : ""}</div></div>
-<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Sessions</h2>${list(v.sessions.map((s) => `<li><a href="/d/${escape(s.id)}">${escape(s.title)}</a> <span class="pill">${escape(s.status)}</span></li>`), "None yet.")}</div>
-<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Approvals</h2>${list(v.approvals.map((g) => g.state === "pending" ? `<li><span class="pill">Waiting for you</span> <a href="/d/${escape(g.debateId)}">${escape(g.action)}</a></li>` : actionRow(g, at, g.title, true)), "None yet.")}</div>
-<div class="card"><details><summary>Every change to the setup and the lists</summary>${list(v.changes.map((c) => `<li>${escape(c.what)} <span class="muted">· ${escape(c.by)}, ${time(c.at)}</span></li>`), "None yet.")}</details></div>`, { signedIn: true, status: error ? 400 : 200 });
+<h3 style="font-size:1rem">Add something done by hand</h3><p class="muted">For what a person or a chat does itself, such as publishing on a website. The board records your approval but can't stop a click there. Commands are typed on your computer, not here.</p>
+<form method="post" action="${at}/add"><p class="row"><input name="name" placeholder="publish the site" maxlength="60" required><button>Add</button></p></form>`)}
+${fold("runner", "The runner", v.runner, `<p>Now: ${escape(v.runner)}.</p><p class="muted">It runs the commands you approve, in your own account, where the agent can't reach it. Your computer has to be on.</p>
+<div class="row"><form method="post" action="${at}/runner"${v.hasRunner ? ` data-confirm="Make a new runner key? The one it uses now stops working at once."` : ""}><button class="secondary">${v.hasRunner ? "New runner key" : "Set up the runner"}</button></form>${v.hasRunner ? `<form method="post" action="${at}/runner/remove" data-confirm="Turn the runner off? Its key stops working at once."><button class="secondary">Turn it off</button></form>` : ""}</div>`)}
+${fold("sessions", "Sessions", count(v.sessions.length, "session"), list(v.sessions.map((s) => `<li><a href="/d/${escape(s.id)}">${escape(s.title)}</a> <span class="pill">${escape(s.status)}</span></li>`), "None yet."))}
+${fold("approvals", "Approvals", open ? `${open} waiting for you` : count(v.approvals.length, "approval"), list(v.approvals.map((g) => g.state === "pending" ? `<li><span class="pill">Waiting for you</span> <a href="/d/${escape(g.debateId)}">${escape(g.action)}</a></li>` : actionRow(g, at, g.title, true)), "None yet."))}
+${fold("changes", "Changes", "to the setup and the lists", list(v.changes.map((c) => `<li>${escape(c.what)} <span class="muted">· ${escape(c.by)}, ${time(c.at)}</span></li>`), "None yet."))}`, { signedIn: true, status: error ? 400 : 200 });
+}
+
+/** The part of the project page that says how things stand, for a phone first: what needs the user, what each seat does,
+ * the last test, and Stop. It refreshes by itself. */
+export function projectLive(p: ProjectNow): string {
+  const at = `/projects/${p.project.id}`;
+  const v = p.session && { ...p.session, back: at };
+  const names = new Map(p.seats.map((s) => [s.key, s.name]));
+  const name = (k: string) => names.get(k) || (DISPLAY as Record<string, string>)[k] || k;
+  const list = (xs: string[]) => `<ul style="overflow-wrap:anywhere">${xs.map((x) => `<li>${escape(x)}</li>`).join("")}</ul>`;
+  const asked = (v?.tasks ?? []).filter((t) => t.question);
+  const needs: string[] = [];
+  if (v) {
+    const cards = pieces(v);
+    const asks = new Set(asked.map((t) => t.n));
+    needs.push(roundCard(v));
+    needs.push(...asked.filter((t) => t.question!.passed !== null).map((t) => questionCard(v, t, name)));
+    needs.push(...(v.actions ?? []).filter((g) => g.state === "pending").map((g) => {
+      const from = cards.find((c) => c.approval && `turn:${c.approval.turnId}` === g.source);
+      return actionCard(g, at, true, from?.approval?.result ?? "", from?.title);
+    }));
+    needs.push(...v.requests.map((g) => requestCard(g, at, true)));
+    // A result other seats still check needs nobody yet; one that was flagged, or that the user checks, does.
+    const mine = new Set(v.seats.filter((s) => s.kind === "person" && s.userId === v.viewerId).map((s) => s.key));
+    needs.push(...cards.filter((c) => !asks.has(c.n) && !v.rounds?.asks && (c.status === "flagged" || (c.status === "in_review" && c.pendingChecks.some((k) => mine.has(k))))).map((c) => reviewCard(v, c, name, true)));
+    const start = p.seats.filter((s) => s.ask);
+    if (start.length) needs.push(`<div class="card" style="border-color:var(--accent)"><h2>${start.length === 1 ? "A seat needs a hand" : `${start.length} seats need a hand`}</h2><ul class="list" style="overflow-wrap:anywhere">${start.map((s) => `<li><strong>${escape(s.name)}</strong> <span class="muted">(${escape(s.who)})</span>: ${escape(s.words)}</li>`).join("")}</ul></div>`);
+  }
+  const waiting = needs.filter(Boolean);
+  const paused = v?.debate.status === "paused";
+  const top = !v ? "" : `<h2 id="needs-you">${waiting.length ? `Needs you (${waiting.length})` : paused ? "Everything is stopped" : "Nothing needs you right now"}</h2>${waiting.join("")}`;
+  const link = (s: { id: string; title: string }, words = s.title) => `<a href="/d/${escape(s.id)}">${escape(words)}</a>`;
+  const seats = p.seats.map((s) => `<li><div class="row"><strong>${escape(s.name)}</strong><span class="st ${s.state}">${STATE_WORDS[s.state]}</span></div><div class="muted" style="font-size:.9rem;overflow-wrap:anywhere">${escape(s.words)}</div></li>`).join("");
+  const lead = asked.filter((t) => t.question!.passed === null);
+  const others = p.others.length ? `<p>Also not finished: ${p.others.map((s) => `${link(s)} (${escape(s.status)})`).join(", ")}.</p>` : "";
+  const now = !v ? `<div class="card"><h2>Now</h2><p style="margin-bottom:0">Nothing is going on.${p.last ? ` The last session: ${link(p.last)} <span class="pill">${escape(p.last.status)}</span>` : ""}</p></div>`
+    : `<div class="card"><h2>${paused ? "Stopped" : "Now"}${v.rounds ? `: round ${v.rounds.now} of at most ${v.rounds.most}` : ""}</h2><p style="overflow-wrap:anywhere">${link({ id: v.debate.id, title: v.debate.title })}</p><ul class="list">${seats}</ul>
+${lead.length ? `<details><summary style="padding:.4rem 0">${lead.length === 1 ? "1 question" : `${lead.length} questions`} the lead is looking at</summary>${lead.map((t) => questionCard(v, t, name)).join("")}</details>` : ""}${others}</div>`;
+  const t = p.lastTest;
+  const test = `<div class="card"><h2>Last test</h2>${!t ? `<p class="muted" style="margin-bottom:0">Nothing was tested yet. The lead tests the real product once a round's tasks are done.</p>`
+    : `<p><strong>${t.failed.length ? `${t.failed.length} failed` : "Nothing failed"}</strong> <span class="muted">· round ${t.round}, ${time(t.at)}${v?.debate.id === t.id ? "" : `, in ${link(t)}`}</span></p>
+${t.failed.length ? list(t.failed) : ""}${t.notTested.length ? `<p class="muted" style="margin-bottom:.25rem">Not tested:</p>${list(t.notTested)}` : ""}${t.tested ? `<details><summary style="padding:.4rem 0">What was tested</summary><div class="turn">${body(t.tested)}</div></details>` : ""}`}</div>`;
+  const running = p.running.length ? `<p><strong>Still running on your computer:</strong> ${escape(p.running.join(", "))}. You approved it and it already started, so Stop doesn't end it.</p>` : "";
+  const working = !!v && (!paused || p.others.some((s) => s.status !== STATUS_WORDS.paused));
+  const stop = !v ? running && `<div class="card">${running}</div>` : `<div class="card">${running}${paused ? `<form method="post" action="${at}/go" style="margin:0"><input type="hidden" name="session" value="${escape(v.debate.id)}"><button style="width:100%;padding:.8rem">Resume all seats</button></form><p class="muted" style="font-size:.85rem;margin-bottom:0">Everything goes on where it stopped. To end the session for good, press Stop on ${link(v.debate, "its own page")}.</p>` : ""}
+${working ? `<form method="post" action="${at}/stop" style="margin:0" data-confirm="Stop all seats? Runs on your computer end within about 15 seconds. The work stays in its folders, and you can go on later."><button class="stop" style="width:100%;padding:.8rem">Stop all seats</button></form><p class="muted" style="font-size:.85rem;margin-bottom:0">Runs on your computer end within about 15 seconds, and chats get no more work. The work stays, and you can go on later. A command you approved that already started still finishes.</p>` : ""}</div>`;
+  return `${top}${now}${test}${stop}`;
 }
 
 /** The runner's new key, shown once, with what to do with it. */

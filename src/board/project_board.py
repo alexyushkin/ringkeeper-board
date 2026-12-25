@@ -125,7 +125,7 @@ def _now_for(store: Store, g: ActionGrant, c=None) -> Now:
                    # next turn.
                    waiting=here is not None and (here.status == "waiting_approval"
                                                  or (g.place == "hand" and here.status == "running")),
-                   at=store.clock())
+                   at=store.clock(), paused=here is not None and here.status == "paused")
 
 
 def card(store: Store, g: ActionGrant, c=None) -> dict:
@@ -134,8 +134,11 @@ def card(store: Store, g: ActionGrant, c=None) -> dict:
         d = store.get_debate(g.debate_id, c=c)
         now = _now_for(store, g, c)
     is_open = g.state == "pending" or (g.state == "granted" and g.used_at is None and g.revoked_at is None)
+    paused = is_open and now.paused
+    now.waiting = now.waiting or paused
     problem = "" if not is_open else changed(g, now) if g.state == "pending" else why_not(g, now)
-    return {"g": g, "words": outcome_words(g), "title": d.title if d else g.debate_id, "problem": problem}
+    words = "approved, and it waits until you resume the session" if paused and g.state == "granted" else outcome_words(g)
+    return {"g": g, "words": words, "title": d.title if d else g.debate_id, "problem": problem, "paused": paused}
 
 
 def cards(store: Store, debate_id: str) -> list[dict]:
@@ -389,7 +392,7 @@ def ask_for_actions(store: Store, d: Debate, result: Turn, c) -> None:
 
 def decide_action(store: Store, user_id: int, grant_id: int, approve: bool, note: str) -> None:
     """The Owner's Approve or Decline on one action. Approving checks that nothing changed since the page showed it."""
-    from board.approvals import ApprovalError, after_decision
+    from board.approvals import PAUSED_FIRST, ApprovalError, after_decision
 
     if user_id != OWNER_ID:
         raise TeamError("In a project only the Owner approves.")
@@ -397,6 +400,8 @@ def decide_action(store: Store, user_id: int, grant_id: int, approve: bool, note
         g = next(iter(action_grants(store, "id = ?", (grant_id,), c)), None)
         d = store.get_debate(g.debate_id, c=c) if g else None
         th = thread_with(store, d, turn_of(g.source), c) if d is not None else None
+        if g is not None and g.state == "pending" and d is not None and d.status == "paused":
+            raise ApprovalError(PAUSED_FIRST)
         if g is None or g.state != "pending" or th is None or th.d.status != "waiting_approval":
             raise ApprovalError("That action isn't waiting for your approval any more.")
         problem = changed(g, _now_for(store, g, c))
@@ -448,6 +453,9 @@ def settle(store: Store, debate_id: str, c) -> None:
     """Ends what can't be used any more, gives up on a command that never reported back, and lets the session go on."""
     from board.approvals import after_decision
 
+    d = store.get_debate(debate_id, c=c)
+    if d is not None and d.status == "paused":
+        return  # A pause ends nothing: resuming looks at the approvals again.
     for g in action_grants(store, "debate_id = ? AND state = 'granted' AND command != '' AND revoked_at IS NULL AND "
                                   "finished_at IS NULL", (debate_id,), c):
         if g.used_at is None:
