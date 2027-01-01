@@ -413,6 +413,8 @@ export type Settings = {
   /** The most rounds of such a session (rounds.ts); only the user changes it. maxRounds then counts the tasks of one round.
    * Sessions opened before rounds have none and end with their last task. */
   rounds?: number;
+  /** The user lets the lead approve publishing in this session (publish.ts). Only the Owner turns it on, on the page. */
+  leadPublishes?: boolean;
   /** A session started from a project's setup: the user's texts as they were then (setup.ts). */
   setup?: { rules: string; test: string; publish: string; links: string };
 };
@@ -571,8 +573,11 @@ export const MAX_TASKS_CAP = 30;
 export const MAX_REVISIONS = 2;
 
 export const TASK_SECTIONS = ["Task", "Context", "Acceptance criteria", "Limits"];
-export const RESULT_SECTIONS = ["Result", "Evidence", "Artifacts", "Blockers", "Needs approval"];
-export const REVIEW_SECTIONS = ["Verdict", "Notes", "Task", "Context", "Acceptance criteria", "Limits"];
+// Publishing without the user (publish.ts): the lead's decision in its review, and what the worker says came of it.
+export const APPROVE = "Approve publishing";
+export const PUBLISHED = "Published";
+export const RESULT_SECTIONS = ["Result", PUBLISHED, "Evidence", "Artifacts", "Blockers", "Needs approval"];
+export const REVIEW_SECTIONS = ["Verdict", "Notes", APPROVE, "Task", "Context", "Acceptance criteria", "Limits"];
 const REVIEW_VERDICTS = ["accept", "revise", "stop"];
 const NONE_LEAD_RE = /^\s*(none|nothing|n\/a)\b(?!\s+of\b)/i;
 
@@ -623,7 +628,8 @@ export const TASK_RULES = `How task mode works:
   reports back. Each works from everything it knows in its own chat.
 - The worker never spends money, contacts anyone outside, or changes production systems on its own. It lists
   such next steps under "Needs approval", and the board asks the user. Only the user approves, on the board
-  page; the lead cannot.
+  page; the lead cannot. The one exception is publishing, in a session where the user turned on "Decide without me" on
+  the board page: there the lead approves it, and the board says so in your turn. No chat can turn that on.
 - The lead checks each result against its acceptance criteria: accept (and optionally assign the next task),
   revise (exact changes), or stop. A task can be sent back at most twice.
 - When the session has several seats that do work, the lead can give out several tasks at once. Each names its seat

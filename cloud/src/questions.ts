@@ -6,6 +6,7 @@
 // approval. Actions run only after the user approved them on the board page, whatever an answer says.
 import { FormatError, splitSections } from "./rules";
 import type { Kind, Parsed, Turn } from "./rules";
+import { ownChoice } from "./publish";
 
 /** The most questions one task may ask, so a worker can't keep asking instead of working. */
 export const MAX_QUESTIONS = 5;
@@ -93,10 +94,11 @@ export function answeredIn(text: string): { task: number; n: number } | null {
 }
 
 /** A source that is no source: the lead's own view, or nothing. */
-const NO_SOURCE = /^[^\p{L}\p{N}]*(none|nothing|nowhere|n\/a|unknown|not sure)?[^\p{L}\p{N}]*$|^[^\p{L}\p{N}]*(i (think|guess|assume|believe)|(it'?s |this is |that'?s )?(just )?(my|own) (own )?(judg|opinion|guess|view|assum|choice|decision|recommend|experience|knowledge))/iu;
+const NO_SOURCE = /^[^\p{L}\p{N}]*(none|nothing|nowhere|n\/a|unknown|not sure)?[^\p{L}\p{N}]*$|^[^\p{L}\p{N}]*(i (think|guess|assume|believe)|(it'?s |this is |that'?s )?(just )?(my|our|own) (own )?(judg|opinion|guess|view|assum|choice|decision|recommend|experience|knowledge))/iu;
 
-/** The lead's answer, or its reason to pass the question on: kind says which. */
-export function parseAnswer(text: string): Parsed & { kind: "answer" | "passed" } {
+/** The lead's answer, or its reason to pass the question on: kind says which. `mayChoose`: the user lets the chats decide
+ * how to build it, so "our own choice" is a source too (publish.ts). */
+export function parseAnswer(text: string, mayChoose = false): Parsed & { kind: "answer" | "passed" } {
   const s = splitSections(text, ANSWER_SECTIONS);
   const passes = "Pass to the user" in s;
   const problems: string[] = [];
@@ -106,7 +108,7 @@ export function parseAnswer(text: string): Parsed & { kind: "answer" | "passed" 
     if (!s["Pass to the user"]) problems.push("'Pass to the user' must say why nothing you have answers it");
   } else {
     if (!s.Answer) problems.push("the section 'Answer' is missing or empty");
-    if (!s.Source || NO_SOURCE.test(s.Source)) problems.push("'Source' must name where the answer stands: the brief, the project's rules, a document, an earlier post or the user's own words. If it stands nowhere, pass the question to the user instead");
+    if (!s.Source || (NO_SOURCE.test(s.Source) && !(mayChoose && ownChoice(s.Source)))) problems.push("'Source' must name where the answer stands: the brief, the project's rules, a document, an earlier post or the user's own words. If it stands nowhere, pass the question to the user instead");
   }
   if (problems.length) throw new FormatError(problems);
   return { kind: passes ? "passed" : "answer", sections: s, openIssues: [] };

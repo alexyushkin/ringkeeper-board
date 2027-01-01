@@ -7,7 +7,7 @@
 import { inviteEmail, signInEmail } from "./team";
 import type { PageResult } from "./result";
 import {
-  agentsCard, approvalsPage, checkKeyCard, contextsPage, debatePage, html, linkPage, listPage, messagePage, settingsPage, signInPage, teamHome, teamPage, workerKeyCard,
+  agentsCard, approvalsPage, checkKeyCard, contextsPage, debatePage, html, linkPage, listPage, messagePage, publishSettingCard, settingsPage, signInPage, teamHome, teamPage, workerKeyCard,
   projectLive, projectPage, projectsPage, runnerKeyCard, seatKeyCard, teammateList, thread,
 } from "./web";
 import type { Draft } from "./web";
@@ -17,7 +17,7 @@ type Maybe<T> = T | Promise<T>;
 /** The board methods the pages use (the Durable Object stub has them all). */
 export type BoardApi = {
   [K in "signInLocked" | "wrongPassword" | "rightPassword" | "sessionOk" | "isTeammate" | "myClients" | "listView" | "topic" | "sendTest"
-    | "contextsView" | "deleteContextAs" | "grantsViewAs" | "newCheckKey" | "checkKeyMade" | "decideWriteAs" | "revokeAs" | "debateView" | "comment"
+    | "contextsView" | "deleteContextAs" | "grantsViewAs" | "leadPublishesAs" | "newSessionsPublish" | "setNewSessionsPublish" | "newCheckKey" | "checkKeyMade" | "decideWriteAs" | "revokeAs" | "debateView" | "comment"
     | "control" | "answerAs" | "setRoundsAs" | "decideRoundAs" | "decideSteps" | "person" | "clients" | "teamView" | "addClient" | "renameClient" | "invite" | "setRole" | "remove"
     | "signInFor" | "signInLink" | "linkInfo" | "useLink" | "updatePerson" | "email" | "fileForPage" | "shareFileFromForm" | "deleteDebateAs" | "setSeatAs" | "setDirectAs" | "sendOnAs" | "undoJobAs" | "acceptAnywayAs" | "makeWorkerKeyAs" | "removeWorkerAs" | "freeSeatAs" | "sendBackAs" | "checkAs"
     | "agentsView" | "makeAgentKey" | "projectsAs" | "addProjectAs" | "projectViewAs" | "projectNowAs" | "stopAllAs" | "goOnAs" | "setListAs" | "addHandAs" | "removeActionAs" | "setProjectAs" | "addSeatAs"
@@ -145,10 +145,14 @@ export async function boardPages(request: Request, b: BoardApi, password: string
 
   // The check key and the agent keys: the Owner's only (a teammate's access is per client).
   const settings = async (notice = "", newKey = "", newSide = "", error = "", checkKey = "") => settingsPage((await b.person(uid)) ?? { email: "", notify: "all" }, owner, notice,
-    owner ? checkKeyCard(await b.checkKeyMade(), checkKey) + agentsCard(await b.agentsView(), base, newKey, newSide, error) : "", error ? 400 : 200);
+    owner ? checkKeyCard(await b.checkKeyMade(), checkKey) + publishSettingCard(await b.newSessionsPublish()) + agentsCard(await b.agentsView(), base, newKey, newSide, error) : "", error ? 400 : 200);
   if (path === "/me/check-key" && request.method === "POST") {
     if (!owner) return notFound(owner);
     return settings("", "", "", "", await b.newCheckKey());
+  }
+  if (path === "/me/publishing" && request.method === "POST") {
+    const r: PageResult = await b.setNewSessionsPublish(uid, (await formOf(request)).get("who") === "lead");
+    return r.ok ? settings("Saved. Sessions that already started stay as they are.") : notFound(owner);
   }
   if (path === "/me/agent-keys" && request.method === "POST") {
     if (!owner) return notFound(owner);
@@ -263,7 +267,7 @@ export async function boardPages(request: Request, b: BoardApi, password: string
     const view = r.kind === "invalid" ? await b.debateView(on[1], uid) : null;
     return view ? debatePage(view, (r as { message: string }).message) : failed(r, owner, `/d/${on[1]}`);
   }
-  const m = path.match(/^\/d\/(d[0-9a-f]{8})(\/live|\/stop|\/pause|\/resume|\/finalize|\/note|\/comment|\/approve|\/decline|\/answer|\/rounds?)?$/);
+  const m = path.match(/^\/d\/(d[0-9a-f]{8})(\/live|\/stop|\/pause|\/resume|\/finalize|\/note|\/comment|\/approve|\/decline|\/answer|\/rounds?|\/decide-without-me|\/ask-me-again)?$/);
   if (!m) return notFound(owner);
   const [, id, action] = m;
   if (request.method === "POST" && action && action !== "/live") {
@@ -272,6 +276,7 @@ export async function boardPages(request: Request, b: BoardApi, password: string
     if (action === "/note" || action === "/comment") r = await b.comment(uid, id, String(form.get("text") ?? ""), base);
     else if (action === "/approve" || action === "/decline") r = await b.decideSteps(uid, id, action === "/approve", String(form.get("note") ?? ""), base, Number(form.get("task")) || 0);
     else if (action === "/rounds") r = await b.setRoundsAs(uid, id, Number(form.get("rounds")) || 0, base);
+    else if (action === "/decide-without-me" || action === "/ask-me-again") r = await b.leadPublishesAs(uid, id, action === "/decide-without-me", base);
     else if (action === "/round") r = ["more", "finish"].includes(String(form.get("choice"))) ? await b.decideRoundAs(uid, id, form.get("choice") === "more", Number(form.get("round")) || 0, base)
       : { ok: false, kind: "invalid", message: "Choose one more round or finish." };
     else if (action === "/answer") r = await b.answerAs(uid, id, Number(form.get("task")) || 0, Number(form.get("question")) || 0, String(form.get("text") ?? ""), base);

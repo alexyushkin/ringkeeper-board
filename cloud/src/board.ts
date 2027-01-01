@@ -285,6 +285,9 @@ export class Board extends DurableObject<Env> {
   answerAs(userId: number, id: string, task: number, n: number, text: string, base: string) { return this.run(base, () => asResult(() => this.core.pageAnswer(userId, id, task, n, text))); }
   sendBackAs(userId: number, id: string, note: string, base: string, revision = "") { return this.run(base, () => asResult(() => this.core.pageSendBack(userId, id, note, revision))); }
   checkAs(userId: number, id: string, verdict: string, notes: string, changes: string, base: string, revision = "") { return this.run(base, () => asResult(() => this.core.pageCheckAs(userId, id, verdict, notes, changes, revision))); }
+  leadPublishesAs(userId: number, id: string, on: boolean, base: string) { return this.run(base, () => asResult(() => this.core.pageLeadPublishes(userId, id, on))); }
+  newSessionsPublish() { return this.core.newSessionsPublish(); }
+  setNewSessionsPublish(userId: number, on: boolean) { return asResult(() => this.core.pageNewSessionsPublish(userId, on)); }
   grantsViewAs(userId: number) { return this.core.grantsView(userId); }
 
   // --- team rooms ---

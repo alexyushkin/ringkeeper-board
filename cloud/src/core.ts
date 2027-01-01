@@ -46,6 +46,10 @@ import {
   ANSWER_MAX, MAX_QUESTIONS, NO_APPROVAL, QUESTION_FORMAT, answerFormat, answeredIn, asksIn, isAnswer, isAskPost, isQuestion, lastPost, openAsk, parseAnswer, parseQuestion, passFormat, postsOf,
 } from "./questions";
 import type { Ask } from "./questions";
+import {
+  APPROVE_FORMAT, ASKS_YOU, FAILED_BEFORE, LEAD_RULE, NEEDS_ONE, NEEDS_REPORT, NOT_ONLY, OWN_CHOICE, PROGRAM, PUBLISHED_FORMAT, WORKER_RULE,
+  approveIn, byLead, leadName, onlyPublishes, publishedIn,
+} from "./publish";
 import { ROUNDS_DEFAULT, ROUNDS_MOST, TEST_FORMAT, canTest, isTest, lastTest, mostTasks, parseTest, phase, roundOf, things } from "./rounds";
 import type { Phase, Test } from "./rounds";
 import { canWork, jobOf, readSetup, textsBlock, whatChanged, withSeat, withTexts } from "./setup";
@@ -94,6 +98,10 @@ export const SCHEMA_VERSION = 11;
 export const DEFAULT_MAX_SEATS = 8;
 /** The most days the board keeps what could hold Google Workspace content; a lower RETENTION_DAYS is fine. */
 export const RETENTION_DAYS_MAX = 30;
+/** Where the board keeps the Owner's choice for new task sessions: whether the lead approves publishing (publish.ts). */
+const NEW_SESSIONS = "lead_publishes";
+/** How many approvals of task steps the Approvals page lists. */
+const STEPS_SHOWN = 200;
 /** The delivery target for the phone notification. */
 export const NOTIFY = "notify";
 
@@ -105,6 +113,8 @@ export type Debate = DebateInfo & { id: string; mode: Mode; title: string; focus
 type Thread = { d: Debate; turns: Turn[]; task: Task | null;
   /** The questions its seat asked. They aren't among the turns: to the rules the task just waits for its result. */
   asks?: Ask[] };
+/** An approval of a step in a task session, for the pages: its session's title ("" for a deleted one) and whether it waits. */
+export type StepShown = { g: Grant; title: string; waits: boolean };
 /** A step somebody can take now, with the name it is handed out under (stepId). */
 type Open = { st: Step; th: Thread; id: string };
 /** What a seat was last told (session_seats.shown). `step`: the work it was handed and hasn't posted yet. `n`: the
@@ -218,6 +228,8 @@ export type DebateView = {
   /** The page its buttons come back to, when that isn't the session's own. */
   back?: string;
   project?: { id: number; name: string } | null; projects?: { id: number; name: string }[]; actions?: ActionCard[];
+  /** What the lead approved without the user (publish.ts). */
+  steps?: StepShown[];
 };
 /** One approval of an action, as the page shows it. `problem`: why it can't be approved (or used) any more. */
 export type ActionCard = ActionGrant & { problem: string; words: string; title: string; /** Its session is paused: it can't be decided or used until that goes on. */ paused?: boolean };
@@ -1018,6 +1030,7 @@ export class BoardCore {
       note: String(r.note), decidedTurns: n(r.decided_turns), revokedAt: n(r.revoked_at), revokedBy: String(r.revoked_by), usedAt: n(r.used_at),
       argsHash: String(r.args_hash ?? ""), envFrom: String(r.env_from ?? "") as Grant["envFrom"],
       grantedByUser: n(r.granted_by_user ?? null), revokedByUser: n(r.revoked_by_user ?? null), revokeReason: String(r.revoke_reason ?? ""),
+      finishedAt: n(r.finished_at ?? null), outcome: String(r.outcome ?? ""), revision: String(r.revision ?? ""),
     };
   }
 
@@ -1055,9 +1068,102 @@ export class BoardCore {
     const project = this.debate(debateId)?.projectId;
     if (project != null) return this.askForActions(debateId, project, result);
     for (const ask of result.openIssues) {
-      this.sql(`INSERT INTO grants (debate_id, action, state, source, request_text, requested_at) VALUES (?, ?, 'pending', ?, ?, ?)`,
-        debateId, ask, `turn:${result.id}`, ask, this.clock());
+      this.sql(`INSERT INTO grants (debate_id, action, state, source, request_text, requested_at, revision) VALUES (?, ?, 'pending', ?, ?, ?, ?)`,
+        debateId, ask, `turn:${result.id}`, ask, this.clock(), result.revision ?? "");
     }
+  }
+
+  // --- publishing without the user (publish.ts) ---------------------------------------------------------
+
+  /** Whether the user lets the lead approve publishing here. In a project its three lists decide instead. */
+  private leadPublishes(d: Debate): boolean {
+    return !!d.settings.leadPublishes && !!d.settings.perTask && d.projectId == null;
+  }
+
+  /** Whether a publish the lead approved didn't work, and the user hasn't approved anything here since. */
+  private publishFailed(d: Debate): boolean {
+    const steps = this.grantsOf(d.id).filter((g) => !g.connection && g.state === "granted");
+    const failed = steps.filter((g) => byLead(g) && g.outcome === "failed").map((g) => g.finishedAt ?? 0);
+    return failed.length > 0 && !steps.some((g) => !byLead(g) && (g.grantedAt ?? 0) >= Math.max(...failed));
+  }
+
+  /** Who decides on what the result under review asks for, in a session where the lead may approve publishing: "lead";
+   * "user" when it asks for more than publishing; "program" when the worker program would have to publish, which it never
+   * does; "failed" when the last publish didn't work; "" when it asks for nothing or the user never let the lead decide. */
+  private whoDecides(th: Thread): "lead" | "user" | "program" | "failed" | "" {
+    const last = th.turns[th.turns.length - 1];
+    const result = [...th.turns].reverse().find((t) => t.kind === "result");
+    if (!this.leadPublishes(th.d) || !result || !["result", "check"].includes(last.kind) || !result.openIssues.length) return "";
+    if (!onlyPublishes(result.openIssues)) return "user";
+    const seat = this.seats(th.d.id).get(result.author);
+    if (!seat || seat.kind === "worker") return "program";
+    return this.publishFailed(th.d) ? "failed" : "lead";
+  }
+
+  /** Whether new task sessions start with the lead approving publishing: the Owner's choice, on the Settings page. */
+  newSessionsPublish(): boolean {
+    return this.meta(NEW_SESSIONS) === "1";
+  }
+
+  pageNewSessionsPublish(userId: number, on: boolean): void {
+    if (userId !== OWNER_ID) throw new NotFound("There is no such page.");
+    this.setMeta(NEW_SESSIONS, on ? "1" : "");
+  }
+
+  /** Approvals of task steps for the pages. One whose task or session ended first waits for nobody. */
+  private stepsShown(rows: Grant[]): StepShown[] {
+    const sessions = new Map<string, { title: string; waits: Set<string> }>();
+    const pending = new Set(rows.filter((g) => g.state === "pending").map((g) => g.debateId));
+    for (const g of rows) {
+      if (sessions.has(g.debateId)) continue;
+      const d = this.debate(g.debateId);
+      const waits = d && pending.has(d.id) ? this.threads(d).flatMap((th) => this.approvalOf(th) ?? []).map((a) => `turn:${a.turnId}`) : [];
+      sessions.set(g.debateId, { title: d?.title ?? "", waits: new Set(waits) });
+    }
+    return rows.map((g) => ({ g, title: sessions.get(g.debateId)!.title, waits: g.state === "pending" && sessions.get(g.debateId)!.waits.has(g.source) }));
+  }
+
+  /** The lead approves this one version. The record names the lead, and never the user. */
+  private approveAsLead(th: Thread, result: Turn): void {
+    this.askForSteps(th.d.id, result);
+    this.sql("UPDATE grants SET state = 'granted', granted_by = ?, granted_by_user = NULL, granted_at = ?, decided_turns = ? WHERE debate_id = ? AND source = ? AND state = 'pending'",
+      leadName(this.name(th.d.id, th.d.origin)), this.clock(), th.turns.length, th.d.id, `turn:${result.id}`);
+  }
+
+  /** What the lead approved and the worker hasn't reported on yet: the last result's publish. */
+  private toPublish(th: Thread): Grant[] {
+    if (th.turns[th.turns.length - 1]?.kind !== "review" || !th.d.decision) return [];
+    return this.grantsOf(th.d.id).filter((g) => g.source === `turn:${th.d.decision!.resultTurnId}` && byLead(g) && g.finishedAt == null);
+  }
+
+  /** The worker reported on a publish the lead had approved. One that didn't work is the user's to know about, and the next
+   * publish waits for them. */
+  private published(d: Debate, grants: Grant[], ok: boolean, turnId: number): void {
+    const now = this.clock();
+    for (const g of grants) this.sql("UPDATE grants SET used_at = ?, finished_at = ?, outcome = ? WHERE id = ?", now, now, ok ? "ok" : "failed", g.id);
+    if (!ok) {
+      this.enqueue(d.id, `publish_failed:${d.id}:${turnId}`, `Publishing didn't work: ${d.title}`,
+        statusText("the lead approved it and it didn't go live", "The next publish waits for your approval."), this.link(d.id), true);
+    }
+  }
+
+  /** The user lets the lead approve publishing in this session, or wants to be asked again. What already waits for the user
+   * still does, and a publish the lead approved before stays approved: the worker may be at it. */
+  pageLeadPublishes(userId: number, debateId: string, on: boolean): void {
+    this.debateAccess(userId, debateId);
+    if (userId !== OWNER_ID) throw new TeamError("Only the Owner decides who approves publishing.");
+    const d = this.mustDebate(debateId);
+    if (ENDED.includes(d.status)) throw new BoardError("This session has ended.");
+    if (d.mode !== "tasks" || !d.settings.perTask) throw new BoardError("This works in task sessions opened with a newer version of the board. Open a new one to use it.");
+    if (d.projectId != null) throw new BoardError("In a project its three lists decide what goes ahead by itself. Change them on the project's page.");
+    if (on === !!d.settings.leadPublishes) return;
+    const { leadPublishes: _, ...rest } = d.settings;
+    this.run(() => {
+      this.update(d.id, { settings: on ? { ...rest, leadPublishes: true } : rest });
+      this.addNote(d.id, `${this.displayName(OWNER_ID)} ` + (on ? `turned on "Decide without me": the lead approves publishing in this session.`
+        : `turned off "Decide without me": publishing waits for the user again.`));
+    });
+    this.changed();
   }
 
   /** What this line of work waits for: its own steps, and blocked client writes when it is the only one going (Ringkeeper
@@ -2285,20 +2391,23 @@ ${details}` : ""}`,
   }
 
   /** Every approval of a write and every blocked write waiting, newest first, for the Approvals page. */
-  grantsView(userId = OWNER_ID): { grants: Grant[]; checks: Check[]; titles: Record<string, string>; owner: boolean; canApprove: number[]; actions: ActionCard[] } {
+  grantsView(userId = OWNER_ID): { grants: Grant[]; checks: Check[]; titles: Record<string, string>; owner: boolean; canApprove: number[]; actions: ActionCard[]; steps: StepShown[] } {
     if (userId === OWNER_ID) {
       const grants = this.writeGrants().reverse();
       const titles: Record<string, string> = {};
       for (const id of new Set(grants.map((g) => g.debateId).filter(Boolean))) titles[id] = this.debate(id)?.title ?? id;
-      return { grants, checks: this.checks("", 50), titles, owner: true, canApprove: grants.map((g) => g.id), actions: this.actionGrants("1 = 1").reverse().slice(0, 100).map((g) => this.actionCard(g)) };
+      return { grants, checks: this.checks("", 50), titles, owner: true, canApprove: grants.map((g) => g.id), actions: this.actionGrants("1 = 1").reverse().slice(0, 100).map((g) => this.actionCard(g)),
+        steps: this.stepsShown(this.sql("SELECT * FROM grants WHERE connection = '' AND project_id IS NULL ORDER BY id DESC LIMIT ?", STEPS_SHOWN).map((r) => this.toGrant(r))) };
     }
     // A teammate sees the approvals and checks of their clients' sessions only, and approves only as that client's Approver.
     const ds = this.visibleDebates(userId);
     const approver = new Set(this.myClients(userId).filter((c) => c.role === "Approver").map((c) => c.id));
-    const grants = ds.flatMap((d) => this.grantsOf(d.id).filter((g) => g.connection)).sort((a, b) => b.id - a.id);
+    const all = ds.flatMap((d) => this.grantsOf(d.id).map((g) => ({ g, step: !g.connection && d.projectId == null })));
+    const grants = all.map((x) => x.g).filter((g) => g.connection).sort((a, b) => b.id - a.id);
+    const steps = this.stepsShown(all.filter((x) => x.step).map((x) => x.g).sort((a, b) => b.id - a.id).slice(0, STEPS_SHOWN));
     const checks = ds.flatMap((d) => this.checks(d.id)).sort((a, b) => b.createdAt - a.createdAt).slice(0, 50);
     const canApprove = grants.filter((g) => approver.has(this.debate(g.debateId)?.clientId ?? -1)).map((g) => g.id);
-    return { grants, checks, titles: Object.fromEntries(ds.map((d) => [d.id, d.title])), owner: false, canApprove, actions: ds.flatMap((d) => this.actionGrants("debate_id = ?", d.id)).sort((a, b) => b.id - a.id).map((g) => this.actionCard(g)) };
+    return { grants, checks, titles: Object.fromEntries(ds.map((d) => [d.id, d.title])), owner: false, canApprove, actions: ds.flatMap((d) => this.actionGrants("debate_id = ?", d.id)).sort((a, b) => b.id - a.id).map((g) => this.actionCard(g)), steps };
   }
 
   private checks(debateId: string, limit = 200): Check[] {
@@ -3306,6 +3415,7 @@ ${details}` : ""}`,
       parts.push(`Answer it if the brief, its documents, the project's rules, an earlier post or the user's own words have the answer, and say where it stands. ` +
         `If they don't, pass it to the user: don't guess, and don't answer from your own judgment. The board then asks them on their phone. Only this task waits; the others go on. ` +
         `You can't approve anything: if it asks for permission to publish, spend, contact someone or change production, answer that it goes under Needs approval in the result.\n\n` +
+        (this.leadPublishes(d) ? `${OWN_CHOICE}\n\n` : "") +
         `To answer:\n\n\`\`\`markdown\n${answerFormat(n, ask.n)}${replies}\`\`\`\n\nOr to pass it on:\n\n\`\`\`markdown\n${passFormat(n, ask.n)}${replies}\`\`\``);
     } else if (st.kind === "task" && stuck(tasks).length) {
       const wait = stuck(tasks);
@@ -3321,6 +3431,8 @@ ${details}` : ""}`,
     } else if (st.kind === "task") {
       parts.push(`You lead this collaboration. Write task 1 of at most ${d.settings.maxRounds} for the ${them} chat, toward the goal in the brief. Keep it concrete and checkable.\n\n\`\`\`markdown\n${TASK_FORMAT}${replies}\`\`\``);
     } else if (st.kind === "result") {
+      const live = this.toPublish(th).length > 0;
+      const mayAsk = this.leadPublishes(d) && this.seats(d.id).get(me)?.kind !== "worker";
       const answered = lastPost(th)?.kind === "answer" ? th.asks![th.asks!.length - 1] : undefined;
       if (answered) parts.push(`Your question was answered; go on with the task from where you stopped.\n\nYou asked:\n\n${answered.question.sections.Question}\n\n${this.answerWords(d, answered)}\n\n${NO_APPROVAL}`);
       const earlier = this.askedText(th, answered?.n);
@@ -3342,12 +3454,17 @@ ${details}` : ""}`,
       if (last?.kind === "review" && approvalState(d, turns, turns.length - 1) === "approved") {
         const res = turns.find((t) => t.id === d.decision?.resultTurnId);
         if (d.projectId != null) parts.push(this.decidedText(d, turns, me));
-        else parts.push(`The ${them} chat accepted your result and the user APPROVED these actions on the board page. Do them now, then report what you did:\n` + (res?.openIssues ?? []).map((x) => `- ${x}`).join("\n"));
+        else if (live) {
+          parts.push(`The ${them} chat checked your result and APPROVED publishing it. The user lets the lead decide that in this session: they turned it on themselves on the board page, and this message is from the board's own record. ` +
+            `Publish exactly this, once, as it is in version ${shortRev(res?.revision ?? "")}:\n${(res?.openIssues ?? []).map((x) => `- ${x}`).join("\n")}\n\n` +
+            `Then look at the live version yourself and report. If it doesn't work, or only works by doing something else, don't try another way: say so, and the next publish waits for the user.`);
+        } else parts.push(`The ${them} chat accepted your result and the user APPROVED these actions on the board page. Do them now, then report what you did:\n` + (res?.openIssues ?? []).map((x) => `- ${x}`).join("\n"));
       }
       const writes = this.writeNote(d, d.settings.perTask ? all.filter((t) => t.author === me) : turns);
       if (writes) parts.push(writes);
       if (d.projectId != null) parts.push(this.projectText(d, me));
-      parts.push(`Do the work now in this chat, with your own tools and access. Never spend money, contact anyone outside, or change production systems unless the user approved it on the board; list such steps under Needs approval instead. The lead reviews your result first, then the board asks the user about anything the lead accepts.\n\nReport in exactly this format:\n\n\`\`\`markdown\n${RESULT_FORMAT}${replies}\`\`\``);
+      if (mayAsk) parts.push(WORKER_RULE);
+      parts.push(`Do the work now in this chat, with your own tools and access. Never spend money, contact anyone outside, or change production systems unless the user approved it on the board; list such steps under Needs approval instead. The lead reviews your result first, then the board asks the user about anything the lead accepts.\n\nReport in exactly this format:\n\n\`\`\`markdown\n${live ? RESULT_FORMAT.replace("## Evidence", `${PUBLISHED_FORMAT}## Evidence`) : RESULT_FORMAT}${replies}\`\`\``);
       const left = MAX_QUESTIONS - (th.asks?.length ?? 0);
       if (d.settings.perTask) {
         parts.push(left > 0 ? `If you can't go on without an answer that neither the task nor your files have, post a question instead of the result. The lead or the user answers, and you go on from where you stopped. ` +
@@ -3357,7 +3474,9 @@ ${details}` : ""}`,
     } else {
       const result = [...turns].reverse().find((t) => t.kind === "result")!;
       const left = (tasks.length ? this.mostIn(d, tasks) : d.settings.maxRounds) - given;
-      const fmt = d.settings.perTask ? reviewFormat(currentResult(turns)?.revision ?? "", several) : REVIEW_FORMAT;
+      const decides = this.whoDecides(th);
+      const why = { user: NOT_ONLY, failed: FAILED_BEFORE, program: PROGRAM, lead: "", "": "" }[decides];
+      const fmt = d.settings.perTask ? reviewFormat(currentResult(turns)?.revision ?? "", several, decides === "lead" ? APPROVE_FORMAT : "") : REVIEW_FORMAT;
       const after = tasks.filter((t) => t.state === "open" && t.waits.includes(n));
       const others = tasks.filter((t) => isOpen(t) && t.n !== n);
       const more = [
@@ -3384,8 +3503,8 @@ ${details}` : ""}`,
             : `It was checked and passed by ${passers.join(" and ")}. Version ${shortRev(rev)} (${rev}): ${states.map((s) => this.stateWords(d, s, rev)).join("; ")}.\n` +
               checks.map((c) => `- ${this.name(d.id, c.author)}: ${(c.sections.Notes ?? "").trim()}`).join("\n"));
         }
-        const ask = !result.openIssues.length ? "" : d.settings.perTask
-          ? `\n\nIt lists actions that need the user's approval. If you accept, the board asks the user about exactly those. A task you give out now starts without waiting for that unless its "Waits for" names task ${n}${several ? "" : " (a line \"## Waits for\" with \"task " + n + "\")"}. Revise or stop if they shouldn't be asked.`
+        const ask = !result.openIssues.length ? "" : decides === "lead" ? `\n\n${ASKS_YOU} ${LEAD_RULE}` : d.settings.perTask
+          ? `\n\nIt lists actions that need the user's approval. If you accept, the board asks the user about exactly those. A task you give out now starts without waiting for that unless its "Waits for" names task ${n}${several ? "" : " (a line \"## Waits for\" with \"task " + n + "\")"}. Revise or stop if they shouldn't be asked.${why && `\n\n${why}`}`
           : "\n\nIt lists actions that need the user's approval. If you accept, the board asks the user about exactly those; leave out a next task in that review (you can assign it once the user has decided). Revise or stop if they shouldn't be asked.";
         parts.push(`Check it against the task's acceptance criteria:\n\n${currentTask(turns)}\n\nThen accept (and, if more work toward the goal is worth doing, assign the next task; ${left} more task(s) allowed), revise (${MAX_REVISIONS - revisions(turns)} send-back(s) left for this task), or stop.${ask}\n\n\`\`\`markdown\n${fmt}${replies}\`\`\``);
       }
@@ -3523,7 +3642,9 @@ ${details}` : ""}`,
     const otherChat = (a.otherChat ?? "").trim();
     const otherLink = (a.otherChatLink ?? "").trim();
     const handle = this.run(() => {
-      const settings: Settings = { maxRounds: rounds, timeLimitHours: mode === "live" ? DEBATE_HOURS : null, restartAtTurn: 0, restartedAt: null, ...(mode === "tasks" ? { perTask: true, rounds: ROUNDS_DEFAULT } : {}) };
+      const settings: Settings = { maxRounds: rounds, timeLimitHours: mode === "live" ? DEBATE_HOURS : null, restartAtTurn: 0, restartedAt: null, ...(mode === "tasks" ? { perTask: true, rounds: ROUNDS_DEFAULT } : {}),
+        // Who approves publishing starts as the user set it on the Settings page; no chat can ask for it.
+        ...(mode === "tasks" && this.newSessionsPublish() ? { leadPublishes: true } : {}) };
       this.sql(
         "INSERT INTO debates (id, title, status, mode, origin, partner, brief_json, focus, settings_json, wait_reason, created_at, updated_at, client_id) VALUES (?, ?, 'open', ?, ?, ?, ?, ?, ?, '', ?, ?, ?)",
         id, a.title.trim().slice(0, 200), mode, caller, partner, JSON.stringify(brief), (a.focus ?? "").trim(), JSON.stringify(settings), now, now,
@@ -3552,6 +3673,8 @@ ${details}` : ""}`,
     if (mode === "tasks") {
       return `Task session ${id} started: ${a.title.trim()}. Up to ${rounds} task(s) a round and ${ROUNDS_DEFAULT} rounds; only the user can change the number of rounds, on the board page.\n\n${extra}This chat leads task session ${id}: it assigns tasks to ${partnerLabel} and reviews the results.\n\n` +
         `Tell the user: open${how}, the one that should do the work, and say "join the board debate ${id}".\n\n${TASK_RULES}\n` +
+        (d.settings.leadPublishes ? "The user lets you approve publishing in this session: they set that for new sessions on the board.\n"
+          : `If the user wants this to go live without waiting for their approval, tell them to press "Decide without me" on the session's board page. You can't turn that on.\n`) +
         `Now call wait_for_turn with debate_id "${id}" and handle "${handle}", and write the first task.\n\nBoard page: ${this.link(id)}` + this.handleLine(d, seat);
     }
     return `Live debate ${id} started: ${a.title.trim()}. Up to ${rounds} round(s); it stops sooner if both sides agree.\n\n${extra}` +
@@ -3833,13 +3956,14 @@ ${details}` : ""}`,
         parsed = got;
         overLimit &&= plan.tasks.length > 0;
         if (got.sections.Verdict === "revise" && revisions(th.turns) >= MAX_REVISIONS) throw new FormatError([`this task was already sent back ${MAX_REVISIONS} times; accept it or stop`]);
+        if (got.sections.Verdict === "accept" && approveIn(content) === null && this.whoDecides(th) === "lead") throw new FormatError([NEEDS_ONE]);
       } else if (st.kind === "test") {
         const f = this.planFor(d, d.partner);
         const got = parseTest(content, f, this.isLastRound(d, f.all));
         ({ plan } = got);
         parsed = got;
       } else if (st.kind === "answer") {
-        const got = parseAnswer(content);
+        const got = parseAnswer(content, this.leadPublishes(d));
         parsed = got;
         st = { ...st, kind: got.kind };
       } else if (isQuestion(content)) {
@@ -3853,6 +3977,7 @@ ${details}` : ""}`,
           if (problems.length) throw new FormatError(problems);
           parsed.openIssues = asks;
         }
+        if (publishedIn(content) === null && this.toPublish(th).length) throw new FormatError([NEEDS_REPORT]);
       }
       // A question is no answer to the team: their messages come again with the task, and need their reply in the result.
       const missing = st.kind === "question" ? [] : checkReplies(content, visibleTo(d, me, this.comments(d.id)).filter((c) => c.shown[me] != null && needsReplyFrom(c, me)));
@@ -3863,6 +3988,9 @@ ${details}` : ""}`,
     }
     const message = this.run(() => {
       if (d.status === "open") this.transition(d.id, "start_turn");
+      // Read before the post is stored: whether the lead may approve is about the result as it is now.
+      const approves = st.kind === "review" && parsed.sections.Verdict === "accept" && this.whoDecides(th) === "lead" && !!approveIn(content);
+      const goesLive = st.kind === "result" ? this.toPublish(th) : [];
       const files = st.kind === "result" ? this.resultFiles(d.id, me, parsed, content, th.turns) : [];
       // The task's number is part of what is hashed, so two tasks never share a version id.
       const hash = st.kind === "result" ? revisionHash(content.trim() + (st.round > 1 ? `\n[task ${st.round}]` : ""), files) : "";
@@ -3884,6 +4012,7 @@ ${details}` : ""}`,
       const after = this.threads(this.mustDebate(d.id)).find((x) => x.task && x.task.id === th.task?.id);
       if (st.kind === "result") {
         if (d.projectId != null) this.handsUsed(after!);
+        if (goesLive.length) this.published(d, goesLive, !!publishedIn(content), turnId);
         return this.afterResult(after!, parsed);
       }
       if (st.kind === "answer") return `Posted. ${this.name(d.id, th.task!.seat)} goes on with task ${st.round}. Now call wait_for_turn again.`;
@@ -3892,7 +4021,7 @@ ${details}` : ""}`,
         this.enqueue(d.id, `question:${d.id}:${turnId}`, `Question for you: ${d.title}`, statusText(`task ${st.round} waits for your answer`, "Answer it on the board page."), this.link(d.id), true);
         return `Posted. The board asked the user, who answers on the board page. Only task ${st.round} waits for that. Now call wait_for_turn again.`;
       }
-      return this.afterLead(d, after ?? null, parsed, overLimit ? { tasks: [], drop: [], start: [] } : plan, turnId, overLimit);
+      return this.afterLead(d, after ?? null, parsed, overLimit ? { tasks: [], drop: [], start: [] } : plan, turnId, overLimit, approves);
     });
     this.changed();
     const after = this.mustDebate(d.id);
@@ -3916,13 +4045,13 @@ ${details}` : ""}`,
     const source = `turn:${asked.id}`;
     const actions = this.actionGrants("debate_id = ? AND source = ?", th.d.id, source);
     if (actions.length) return actions.every((g) => g.state === "granted" && g.outcome === "ok");
-    const steps = this.sql("SELECT state FROM grants WHERE debate_id = ? AND source = ?", th.d.id, source);
-    return steps.length > 0 && steps.every((g) => g.state === "granted");
+    const steps = this.sql("SELECT state, outcome FROM grants WHERE debate_id = ? AND source = ?", th.d.id, source);
+    return steps.length > 0 && steps.every((g) => g.state === "granted" && g.outcome !== "failed");
   }
 
   /** After the lead's post: the reviewed task ends or waits for the user, tasks are given out and dropped, and the
-   * session ends once no task is left. */
-  private afterLead(d: Debate, th: Thread | null, parsed: Parsed, plan: Plan, turnId: number, overLimit: boolean): string {
+   * session ends once no task is left. `approves`: the lead approved publishing, and the user lets it. */
+  private afterLead(d: Debate, th: Thread | null, parsed: Parsed, plan: Plan, turnId: number, overLimit: boolean, approves = false): string {
     const said: string[] = [];
     const verdict = parsed.sections.Verdict ?? "";
     // Before anything ends below: a task given out while its round still goes on belongs to that round.
@@ -3930,7 +4059,13 @@ ${details}` : ""}`,
     const starts = round > 1 && !this.tasksOf(d.id).some((t) => t.round === round);
     if (th && verdict === "accept") {
       const pending = waitingForApproval({ ...th.d, status: "running" }, th.turns);
-      if (pending) {
+      if (pending && approves) {
+        // Nothing waits: the task stays where it is, and its worker publishes next.
+        this.approveAsLead(th, pending);
+        this.enqueue(d.id, `lead_approved:${d.id}:${turnId}`, `Approved without you: ${d.title}`,
+          statusText("the lead approved publishing", "Nothing to do. See it on the board page."), this.link(d.id));
+        said.push(`You approved publishing ${shortRev(pending.revision ?? "")}, so ${this.name(d.id, pending.author)} publishes it now and reports back.`);
+      } else if (pending) {
         this.askForSteps(d.id, pending);
         this.move(th, "needs_approval", this.waitReasonFor(th));
         this.enqueue(d.id, `approval:${d.id}:${turnId}`, `Approval needed: ${d.title}`,
@@ -3960,6 +4095,10 @@ ${details}` : ""}`,
     const tasks = threads.map((x) => x.task!);
     if (!tasks.some(isOpen) && d.settings.rounds && canTest(tasks)) return this.afterRound(d, tasks, turnId);
     if (!tasks.some(isOpen)) return this.endTasks(d, overLimit ? "task_limit" : verdict === "stop" || !tasks.some((t) => t.outcome === "accepted" || t.outcome === "not_done") ? "stopped" : "accepted", turnId);
+    if (th && verdict === "stop" && this.leadPublishes(d)) {
+      // Without the user's approvals nobody else would notice that the two didn't agree.
+      this.enqueue(d.id, `stopped:${d.id}:${turnId}`, `A task was stopped: ${d.title}`, statusText(`the lead stopped task ${th.task!.n}`, "See why on the board page."), this.link(d.id), true);
+    }
     if (starts) said.push(`Round ${round} starts.`);
     if (tasks.filter(isOpen).length > 1 || this.workSeats(d).length > 1) {
       if (plan.drop.length) said.push(`Dropped ${taskList(plan.drop.map((n) => ({ n })))}.`);
@@ -4530,7 +4669,8 @@ ${details}` : ""}`,
     // What the page needs about the one result people look at: the task that waits for them, or the newest one.
     const at = threads.find((th) => !openAsk(th) && ["flagged", "waiting_approval", "in_review"].includes(th.d.status)) ?? threads.filter((th) => !th.task || isStarted(th.task)).pop() ?? threads[threads.length - 1];
     const live = turns.filter((t) => !t.superseded);
-    const writes = this.grantsOf(d.id).filter((g) => g.connection);
+    const all = this.grantsOf(d.id);
+    const writes = all.filter((g) => g.connection);
     const current = at ? currentResult(at.turns)?.revision ?? "" : "";
     const said = this.commentsWithStatus(d, turns, a);
     return {
@@ -4546,6 +4686,7 @@ ${details}` : ""}`,
       project: d.projectId != null ? { id: d.projectId, name: this.project(d.projectId)?.name ?? "" } : null,
       projects: userId === OWNER_ID && d.mode === "tasks" ? this.allProjects().map((p) => ({ id: p.id, name: p.name })) : [],
       actions: this.actionGrants("debate_id = ?", d.id).map((g) => this.actionCard(g)),
+      steps: all.filter((g) => !g.connection && byLead(g)).map((g) => ({ g, title: "", waits: false })),
       workers: Object.fromEntries([...this.seats(d.id).values()].filter((x) => x.kind === "worker").map((x) => [x.key, this.workerLine(d.id, x.key)])),
       directWords: Object.fromEntries([...this.seats(d.id).values()].filter((x) => x.kind !== "person").map((x) => [x.key, this.directWordsOf(d, x.direct)])),
       heldCount: said.filter((c) => c.notSent?.length).length, team: userId === OWNER_ID ? this.directTeam(d) : [],

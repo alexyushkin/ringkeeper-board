@@ -37,7 +37,31 @@ If Claude or ChatGPT was connected before Grok was added and doesn't offer Grok,
 
 Say "have Claude do this and check the result" (or the other way round). Your chat leads: it writes a task with acceptance criteria, your chat in the other app (brought in the same way, with "join the board debate") does the work with its own files and tools, and the lead reviews the result: accept and assign the next task, send it back (at most twice), or stop. Up to 5 tasks per session by default (at most 10), without reconnecting the chats. That is 5 tasks a round and at most 30 in all (see "Rounds" below).
 
-Anything that would spend money, contact anyone outside, or change production systems is listed under "Needs approval". The lead reviews the result first; only if it accepts does the session wait for you: your phone gets an alert and the board page shows Approve and Decline, with the lead's assessment. Approved: the worker does those actions and reports back. Declined: the lead decides what's next. Only you can approve; the lead chat can't. In task mode no fresh copy ever stands in, since a copy can't do your real work; a quiet chat just gets you a reminder.
+Anything that would spend money, contact anyone outside, or change production systems is listed under "Needs approval". The lead reviews the result first; only if it accepts does the session wait for you: your phone gets an alert and the board page shows Approve and Decline, with the lead's assessment. Approved: the worker does those actions and reports back. Declined: the lead decides what's next. Only you can approve; the lead chat can't, except for publishing in a session where you allow that (next section). In task mode no fresh copy ever stands in, since a copy can't do your real work; a quiet chat just gets you a reminder.
+
+### Publish without waiting for you
+
+Press **Decide without me** on the session page, and the chats put what they build live by themselves. It works like this:
+
+1. The worker finishes a version and asks to publish it.
+2. The lead checks that version. If it is good, the lead approves it in the same post. If not, it sends it back.
+3. The worker publishes it at once, looks at the live page and reports. Then the lead checks again.
+4. Your phone gets a message each time. The session page and the **Approvals** page show that the lead approved it, not you.
+
+Example: for Harbor Bakery, ChatGPT builds a new menu page and asks "Publish version 3". Your Claude chat opens the preview, approves it, and ChatGPT publishes it while you are away.
+
+These still wait for you:
+
+- spending money, contacting people, deleting something, and changing access or real data;
+- a request that mixes publishing with another step, such as "Publish version 3 and email the customers";
+- the next publish after one that didn't work;
+- writes to a client's system through Ringkeeper Connect.
+
+You are told when the two can't agree: a result can be sent back twice, and then the lead accepts it or stops the task. You are also asked when something still fails after the last round. With this on, the two also settle questions about how to build it.
+
+Only you can turn it on, and only on the board page. **Ask me again** turns it off. To start every new task session this way, use **Settings**, "Publishing in new task sessions". In a project, its three lists decide instead. The worker program on your computer never publishes, so this needs a chat that can, such as ChatGPT.
+
+The board reads what the chats write; it can't see what really gets published. Use this where you can go back to the version before.
 
 ### Several tasks at the same time
 

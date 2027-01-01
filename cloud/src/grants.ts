@@ -38,6 +38,8 @@ export type Grant = {
   /** Team rooms: who pressed Approve, Decline or Revoke (the Owner or the client's Approver), and why it was revoked
    * when it wasn't a button (e.g. "Dana was removed from Harbor Bakery"). */
   grantedByUser?: number | null; revokedByUser?: number | null; revokeReason?: string;
+  /** A publish: when the chat reported on it and how it went ("ok" or "failed"). A task step: the version it is for. */
+  finishedAt?: number | null; outcome?: string; revision?: string;
 };
 
 export type Check = {

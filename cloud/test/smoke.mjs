@@ -249,6 +249,26 @@ All three priced; the spend is the user's call.
   check((await page(`/contexts/${ctxId}/delete`, { method: "POST" })).status === 303, "a saved context can be deleted from the page");
   check(!(await (await page("/contexts")).text()).includes("Website numbers"), "and it is gone");
 
+  // "Decide without me": the lead approves publishing, and nothing waits for the user.
+  const pb = await call(claude, "open_debate", { title: "New menu page", brief: BRIEF, mode: "tasks", other_app: "chatgpt" });
+  const pid = pb.text.match(/Task session (d[0-9a-f]{8})/)?.[1];
+  const [pl, pw] = [pb.text.match(/h-[0-9a-f]+/)[0], (await call(gpt, "join_debate", { debate_id: pid })).text.match(/h-[0-9a-f]+/)[0]];
+  const press = (path, body = "") => page(path, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body });
+  check((await (await page(`/d/${pid}`)).text()).includes("<button>Decide without me</button>"), "the session page has the button");
+  check((await press(`/d/${pid}/decide-without-me`)).status === 303, "Decide without me works from the page");
+  await call(claude, "post_turn", { debate_id: pid, handle: pl, content: "## Task\nBuild the new menu page on the existing site.\n\n## Acceptance criteria\n- It lists the menu\n" });
+  check((await call(gpt, "wait_for_turn", { debate_id: pid, handle: pw })).text.includes('starts with "Publish"'), "the worker reads how to ask for it");
+  await call(gpt, "post_turn", { debate_id: pid, handle: pw, content: "## Result\nVersion 3 has the menu page, tested on a phone.\n\n## Needs approval\n- Publish version 3, keeping sending off\n" });
+  const todo = (await call(claude, "wait_for_turn", { debate_id: pid, handle: pl })).text;
+  check(todo.includes("the user lets you decide"), "the lead is asked to decide");
+  const yes = await call(claude, "post_turn", { debate_id: pid, handle: pl, content: `## Reviewed\n${todo.match(/v1-[0-9a-f]{12}/)[0]}\n\n## Verdict\naccept\n\n## Notes\nOpened it, all good.\n\n## Approve publishing\nyes, version 2 is there to go back to\n` });
+  check(yes.text.includes("You approved publishing") && !yes.text.includes("asked the user"), "the lead approves it and nobody waits");
+  check((await call(gpt, "wait_for_turn", { debate_id: pid, handle: pw })).text.includes("APPROVED publishing it"), "the worker publishes at once");
+  check(!(await call(gpt, "post_turn", { debate_id: pid, handle: pw, content: "## Result\nPublished version 3 as approved.\n\n## Published\nyes, the live page shows the menu\n\n## Needs approval\n- none\n" })).error, "and reports that it is live");
+  const apps = await (await page("/approvals")).text();
+  check(apps.includes("Publish version 3, keeping sending off") && apps.includes("Claude, the lead") && apps.includes("It went live") && apps.includes("Pay $200 for the page speed work"), "the Approvals page lists what was approved in sessions");
+  check((await (await press("/me/publishing", "who=me")).text()).includes("Publishing in new task sessions"), "Settings has the choice for new sessions");
+
   // Several tasks at once: two seats worked by the worker program, side by side, and a task that waits for another.
   const several = await call(claude, "open_debate", { title: "Menu export", brief: BRIEF, mode: "tasks", other_app: "claude", other_label: "Export" });
   const sid = several.text.match(/Task session (d[0-9a-f]{8})/)?.[1];
