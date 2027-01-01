@@ -13,6 +13,7 @@ import re
 from dataclasses import dataclass
 
 from board.models import Turn
+from board.publish import own_choice
 from board.several import PLAN_HEAD
 from board.turnfmt import FormatError, Parsed, split_sections
 
@@ -136,12 +137,13 @@ def answered_in(text: str) -> tuple[int, int] | None:
 # A source that is no source: the lead's own view, or nothing.
 _NO_SOURCE = re.compile(
     r"^[\W_]*(none|nothing|nowhere|n/a|unknown|not sure)?[\W_]*$|^[\W_]*(i (think|guess|assume|believe)|"
-    r"(it'?s |this is |that'?s )?(just )?(my|own) (own )?"
+    r"(it'?s |this is |that'?s )?(just )?(my|our|own) (own )?"
     r"(judg|opinion|guess|view|assum|choice|decision|recommend|experience|knowledge))", re.I)
 
 
-def parse_answer(text: str) -> tuple[str, Parsed]:
-    """The lead's answer, or its reason to pass the question on: ("answer" or "passed", what it wrote)."""
+def parse_answer(text: str, may_choose: bool = False) -> tuple[str, Parsed]:
+    """The lead's answer, or its reason to pass the question on: ("answer" or "passed", what it wrote). `may_choose`: the
+    user lets the chats decide how to build it, so "our own choice" is a source too (publish.py)."""
     s = split_sections(text, _ANSWER_SECTIONS)
     passes = "Pass to the user" in s
     problems = []
@@ -155,7 +157,7 @@ def parse_answer(text: str) -> tuple[str, Parsed]:
     else:
         if not s.get("Answer"):
             problems.append("the section 'Answer' is missing or empty")
-        if _NO_SOURCE.search(s.get("Source", "")):
+        if _NO_SOURCE.search(s.get("Source", "")) and not (may_choose and own_choice(s.get("Source", ""))):
             problems.append("'Source' must name where the answer stands: the brief, the project's rules, a document, an "
                             "earlier post or the user's own words. If it stands nowhere, pass the question to the user "
                             "instead")

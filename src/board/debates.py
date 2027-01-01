@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from board import approvals
 from board.brief import Brief, validate
 from board.config import Settings
 from board.engine import current, debate_turns, finished_debating, latest
@@ -40,6 +41,8 @@ def start_debate(store: Store, settings: Settings, *, title: str, brief: Brief |
         rounds = min(max_rounds or settings.max_rounds, settings.rounds_cap)
     if not 1 <= rounds <= (MAX_TASKS_CAP if mode == "tasks" else 20):
         raise DebateError(f"max rounds must be between 1 and {MAX_TASKS_CAP if mode == 'tasks' else 20}.")
+    # Who approves publishing starts as the user set it on the Settings page; no chat can ask for it.
+    lead = mode == "tasks" and project is None and c is None and approvals.new_sessions_publish(store)
     debate = Debate(
         id=new_id(), title=title.strip(), status="open", origin=origin, mode=mode, brief=b.to_dict(),
         focus=focus.strip(), client=(client or None),
@@ -48,7 +51,8 @@ def start_debate(store: Store, settings: Settings, *, title: str, brief: Brief |
             turn_interval=settings.turn_interval if turn_interval is None else turn_interval,
             turn_timeout=turn_timeout or settings.turn_timeout,
             claude_effort=claude_effort, codex_effort=codex_effort, setup=setup,
-            **({"per_task": True, "rounds": ROUNDS_DEFAULT} if mode == "tasks" else {})),
+            **({"per_task": True, "rounds": ROUNDS_DEFAULT} if mode == "tasks" else {}),
+            **({"lead_publishes": True} if lead else {})),
         next_run_at=store.clock(), partner=partner or other(origin),
         client_id=project.client_id if project else None, project_id=project.id if project else None,
     )

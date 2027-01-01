@@ -141,8 +141,11 @@ def parse_signoff(text: str) -> Parsed:
 # --- task mode: one chat assigns and reviews, the other does the work -----------------------------
 
 TASK_SECTIONS = ["Task", "Context", "Acceptance criteria", "Limits"]
-RESULT_SECTIONS = ["Result", "Evidence", "Artifacts", "Blockers", "Needs approval"]
-REVIEW_SECTIONS = ["Verdict", "Notes", "Task", "Context", "Acceptance criteria", "Limits"]
+# Publishing without the user (publish.py): the lead's decision in its review, and what the worker says came of it.
+APPROVE = "Approve publishing"
+PUBLISHED = "Published"
+RESULT_SECTIONS = ["Result", PUBLISHED, "Evidence", "Artifacts", "Blockers", "Needs approval"]
+REVIEW_SECTIONS = ["Verdict", "Notes", APPROVE, "Task", "Context", "Acceptance criteria", "Limits"]
 REVIEW_VERDICTS = ("accept", "revise", "stop")
 
 

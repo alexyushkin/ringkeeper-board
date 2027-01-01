@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 
 from board.models import Turn
 from board.revision import REVISION_RE
-from board.turnfmt import FormatError, Parsed, parse_review, parse_task, split_sections
+from board.turnfmt import APPROVE, FormatError, Parsed, parse_review, parse_task, split_sections
 
 # open: given out, not started. The states in between are the same words as a session's status.
 STATES = ("open", "running", "in_review", "flagged", "waiting_approval", "done")
@@ -111,7 +111,7 @@ def task_list(ns: list) -> str:
 
 # --- what the lead writes ----------------------------------------------------------------------------
 
-PLAN_SECTIONS = ["Task", "For", "Waits for", "Context", "Acceptance criteria", "Limits", "Drop", "Start anyway"]
+PLAN_SECTIONS = ["Task", "For", "Waits for", "Context", "Acceptance criteria", "Limits", "Drop", "Start anyway", APPROVE]
 OWN_SECTIONS = ["Task", "Context", "Acceptance criteria", "Limits"]
 _TASK_HEAD = re.compile(r"^\s*#{1,4}\s+\**\s*task(?:\s+#?(\d+))?\**\s*:?\s*$", re.I)
 PLAN_HEAD = re.compile(r"^\s*#{1,4}\s+\**\s*(?:task(?:\s+#?\d+)?|drop|start anyway)\**\s*:?\s*$", re.I)
@@ -142,8 +142,9 @@ PLAN_FORMAT = """\
 """
 
 
-def review_format(revision: str, several: bool) -> str:
-    """The lead's review of one version, in a session with several tasks."""
+def review_format(revision: str, several: bool, approve: str = "") -> str:
+    """The lead's review of one version, in a session with several tasks. `approve`: the part about publishing, when the
+    user lets the lead decide on it."""
     head = f"## Reviewed\n{revision}\n\n" if revision else ""
     return head + f"""\
 ## Verdict
@@ -152,7 +153,7 @@ accept, revise or stop
 ## Notes
 (for accept: a short assessment; for revise: exactly what to change; for stop: why)
 
-## Task
+{approve}## Task
 (only if more work toward the goal is worth giving out now: the next task, then its {'For, Waits for, ' if several else ''}Context,
 Acceptance criteria and Limits sections as in the task format{'. Repeat them all for each further task' if several else ''}. Leave them out otherwise.)
 """
