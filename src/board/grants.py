@@ -53,6 +53,9 @@ class Grant:
     granted_by_user: int | None = None  # the person who pressed Approve or Decline: the Owner or the client's Approver
     revoked_by_user: int | None = None
     revoke_reason: str = ""  # e.g. "Dana was removed from Harbor Bakery"
+    finished_at: float | None = None  # a publish: when the chat reported on it, and how it went (ok | failed)
+    outcome: str = ""
+    revision: str = ""  # a task step: the result version it is for
 
 
 @dataclass

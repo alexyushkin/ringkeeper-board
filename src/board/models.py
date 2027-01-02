@@ -75,6 +75,8 @@ class DebateSettings:
     # The most rounds of such a session (rounds.py); only the user changes it. max_rounds then counts the tasks of one
     # round.
     rounds: int | None = None
+    # The user lets the lead approve publishing in this session (publish.py). Only the Owner turns it on, on the page.
+    lead_publishes: bool | None = None
     # The project's saved texts (setup.py) as they were when the session started from them.
     setup: dict[str, str] | None = None
 

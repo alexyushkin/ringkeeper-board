@@ -1665,7 +1665,8 @@ class Store:
                      decided_turns=r["decided_turns"], revoked_at=r["revoked_at"], revoked_by=r["revoked_by"],
                      used_at=r["used_at"], args_hash=r["args_hash"], env_from=r["env_from"],
                      granted_by_user=r["granted_by_user"], revoked_by_user=r["revoked_by_user"],
-                     revoke_reason=r["revoke_reason"])
+                     revoke_reason=r["revoke_reason"], finished_at=r["finished_at"], outcome=r["outcome"],
+                     revision=r["revision"])
 
     def add_grant(self, c: sqlite3.Connection | None = None, **f) -> int:
         f.setdefault("requested_at", self.clock())
@@ -1680,14 +1681,18 @@ class Store:
             row = c.execute("SELECT * FROM grants WHERE id = ?" + where, (grant_id, *args)).fetchone()
         return self._grant(row) if row else None
 
-    def grants(self, debate_id: str | None = None, writes: bool = False, c: sqlite3.Connection | None = None) -> list[Grant]:
-        """This user's grants, oldest first: one debate's, or all; writes only (a task step has no connection)."""
+    def grants(self, debate_id: str | None = None, writes: bool = False, c: sqlite3.Connection | None = None, *,
+               steps: bool = False) -> list[Grant]:
+        """This user's grants, oldest first: one debate's, or all; writes only (a task step has no connection), or only
+        the steps of sessions outside a project."""
         where, args = self._mine()
         q = "SELECT * FROM grants WHERE 1" + where
         if debate_id is not None:
             q, args = q + " AND debate_id = ?", (*args, debate_id)
         if writes:
             q += " AND connection != ''"
+        if steps:
+            q += " AND connection = '' AND project_id IS NULL"
         with self._use(c) as c:
             return [self._grant(r) for r in c.execute(q + " ORDER BY id", args).fetchall()]
 
@@ -1696,7 +1701,8 @@ class Store:
             c.execute(f"UPDATE grants SET {', '.join(f'{k} = ?' for k in f)} WHERE id = ?", (*f.values(), grant_id))
 
     def decide_steps(self, debate_id: str, result_turn_id: int, approve: bool, note: str, turns: int,
-                     c: sqlite3.Connection | None = None, by: int = OWNER_ID, by_name: str = "") -> None:
+                     c: sqlite3.Connection | None = None, by: int | None = OWNER_ID, by_name: str = "") -> None:
+        """`by` None: no person decided, but the lead the user lets approve publishing (publish.py)."""
         with self._use(c) as c:
             name = by_name or self.display_name(by, c=c)
             c.execute("""UPDATE grants SET state = ?, granted_by = ?, granted_by_user = ?, granted_at = ?, note = ?,

@@ -50,6 +50,7 @@ from board.checklist import CHECKLIST
 from board.auth import AGENT_SIDES, BoardOAuth, Sessions, agent_side, check_password, signed_in_app, user_of
 from board.config import Settings
 from board.direct import direct_words
+from board.publish import by_lead
 from board.runner import Runner
 from board.setup import TEXTS
 from board.store import OWNER_ID, NotYours, Store
@@ -72,7 +73,8 @@ INSTRUCTIONS = (
     "the other app's chat work to do rather than debate (\"have Claude do X and check the result\"), use mode "
     "\"tasks\": this chat leads, writing each task, reviewing each result and assigning the next, while the other "
     "chat does the work; anything that spends money, contacts anyone outside or changes production systems waits "
-    "for the user's approval on the board page. Each version of a result has an id like v2-1a2b3c4d5e6f: a seat "
+    "for the user's approval on the board page (publishing doesn't, once the user presses \"Decide without me\" there). "
+    "Each version of a result has an id like v2-1a2b3c4d5e6f: a seat "
     "that must pass results keeps the \"Checked\" line the board gives it, so its verdict counts only for that "
     "version, and when you report a result, say which version it is and who passed it. "
     "Each seat takes messages only from the people the user allows: set_my_job and set_seat_job can make that "
@@ -885,7 +887,9 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
                                             project=project_board.project(store, d.project_id),
                                             projects=(project_board.all_projects(store) if a.user_id == OWNER_ID
                                                       and d.mode == "tasks" else []),
-                                            actions=project_board.cards(st, d.id)),
+                                            actions=project_board.cards(st, d.id),
+                                            steps=approvals.steps_shown(st, [g for g in st.grants(d.id, steps=True)
+                                                                             if by_lead(g)])),
                             status_code=code, headers={"Content-Security-Policy": web.PAGE_CSP,
                                                         **({"Cache-Control": "no-store"} if top else {})})
 
@@ -1424,6 +1428,8 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
                                       str(form.get("text", "")))
             elif action == "rounds":
                 task_flow.page_set_rounds(a, debate_id, number(form.get("rounds")))
+            elif action in ("decide-without-me", "ask-me-again"):
+                task_flow.page_lead_publishes(a, debate_id, action == "decide-without-me")
             elif action == "round":
                 choice = str(form.get("choice", ""))
                 if choice not in ("more", "finish"):
@@ -1472,7 +1478,8 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
                 d = st.get_debate(debate_id)
                 titles[debate_id] = d.title if d else debate_id
             actions = project_board.cards_for(store) if team.is_owner(uid) else []
-            return HTMLResponse(web.approvals_page(grants, st.checks(limit=50), titles, error, actions=actions),
+            steps = approvals.steps_shown(st, st.grants(steps=True)[-200:][::-1])
+            return HTMLResponse(web.approvals_page(grants, st.checks(limit=50), titles, error, actions=actions, steps=steps),
                                 status_code=400 if error else 200)
         # A teammate sees the approvals and checks of their clients' sessions only, and approves only where they are
         # that client's Approver.
@@ -1480,10 +1487,12 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         mine = set(team.approver_clients(store, uid))
         can = {d.id for d in ds if d.client_id in mine}
         grants = sorted((g for d in ds for g in store.grants(d.id, writes=True)), key=lambda g: g.id, reverse=True)
+        steps = sorted((g for d in ds for g in store.grants(d.id, steps=True)), key=lambda g: g.id, reverse=True)[:200]
         checks = sorted((x for d in ds for x in store.checks(d.id)), key=lambda x: x.created_at, reverse=True)[:50]
         return HTMLResponse(web.approvals_page(grants, checks, {d.id: d.title for d in ds}, error=error,
                                                owner=False, can_approve=lambda g: g.debate_id in can,
-                                               actions=project_board.cards_for(store, [d.id for d in ds])),
+                                               actions=project_board.cards_for(store, [d.id for d in ds]),
+                                               steps=approvals.steps_shown(store, steps)),
                             status_code=400 if error else 200)
 
     @mcp.custom_route("/approvals", methods=["GET"])
@@ -1781,6 +1790,7 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
     def settings_view(uid: int, notice: str = "", new_key: str = "", new_side: str = "", error: str = "",
                       check_key: str = "") -> HTMLResponse:
         keys = (web.check_key_card(store.scoped(uid).check_key_made(), check_key)
+                + (web.publish_setting_card(approvals.new_sessions_publish(store)) if team.is_owner(uid) else "")
                 + web.agent_keys_card(oauth.agent_keys(uid), s.public_url, new_key, new_side, error)
                 if team.is_account(store, uid) else "")
         return HTMLResponse(web.settings_page(store.user(uid) or {}, team.is_owner(uid), notice, keys),
@@ -1794,6 +1804,16 @@ def add_web_routes(mcp: MCPServer, store: Store, s: Settings, oauth: BoardOAuth,
         if not team.is_account(store, uid):
             return not_found(uid)
         return settings_view(uid, check_key=approvals.new_check_key(store.scoped(uid)))
+
+    @mcp.custom_route("/me/publishing", methods=["POST"])
+    async def publishing_default(request: Request) -> Response:
+        uid, stop = owner_only(request)
+        if stop:
+            return stop
+        form = await request.form()
+        on = str(form.get("who", "")) == "lead"
+        store.set_meta_value(approvals.NEW_SESSIONS, "1" if on else "")
+        return settings_view(uid, "Saved. Sessions that already started stay as they are.")
 
     @mcp.custom_route("/me/agent-keys", methods=["POST"])
     async def agent_key_new(request: Request) -> Response:

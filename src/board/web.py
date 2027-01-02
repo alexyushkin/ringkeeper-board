@@ -316,13 +316,17 @@ def _check_card(x) -> str:
 
 
 def approvals_page(grants, checks, titles, error: str = "", owner: bool = True, can_approve=lambda g: True,
-                   actions=()) -> str:
+                   actions=(), steps=()) -> str:
+    """`steps`: approvals given in task sessions, such as publishing (approvals.steps_shown)."""
     e = html.escape
     waiting = [g for g in grants if g.state == "pending"]
     rest = [g for g in grants if g.state != "pending"]
     rows = ("<ul>" + "".join(grant_row(g, "/approvals", titles.get(g.debate_id, ""), can_approve(g)) for g in rest)
-            + "</ul>" if rest else '<p class="muted">None yet.</p>')
-    recent = "".join(_check_card(x) for x in checks) or '<p class="muted">No writes checked yet.</p>'
+            + "</ul>" if rest else '<p class="muted">None yet. These come from Ringkeeper Connect.</p>')
+    recent = ("".join(_check_card(x) for x in checks)
+              or '<p class="muted">None yet. Only writes that go through Ringkeeper Connect are checked and listed here.</p>')
+    done = "".join(step_row(x, True, owner) for x in steps if not x["waits"])
+    done = f'<ul class="list">{done}</ul>' if done else '<p class="muted">None yet.</p>'
     err = f'<p class="error">{e(error)}</p>' if error else ""
     asked = "".join(action_card(x, "/approvals", owner) for x in actions if x["g"].state == "pending")
     decided = "".join(action_row(x, "/approvals", x["title"], owner) for x in actions if x["g"].state != "pending")
@@ -330,11 +334,81 @@ def approvals_page(grants, checks, titles, error: str = "", owner: bool = True, 
         decided = f'<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Project actions</h2><ul>{decided}</ul></div>'
     where = ' The check key for Ringkeeper Connect is in <a href="/me">Settings</a>.' if owner else ""
     return page("Approvals", f"""<h1>Approvals</h1>{err}
-<p class="muted">Every write to a client's system needs an approval from this page or a session page. Ringkeeper Connect
-asks the board right before each write, and nothing a chat or a comment says counts as approval. Revoke stops an approval
-for every write that hasn't run yet.{where}</p>{asked}{"".join(request_card(g, "/approvals", can_approve(g)) for g in waiting)}
-<div class="card"><h2 style="font-size:1.1rem;margin-top:0">All approvals</h2>{rows}</div>{decided}
+<p class="muted">What waits for you, and what was approved before. Nothing a chat or a comment says counts as your
+approval.</p>{steps_waiting(steps)}{asked}{"".join(request_card(g, "/approvals", can_approve(g)) for g in waiting)}
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">In your sessions</h2><p class="muted">Publishing and other steps
+the chats asked for.</p>{done}</div>{decided}
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Writes to clients' systems</h2><p class="muted">Every write needs an
+approval from this page or a session page. Ringkeeper Connect asks the board right before each one. Revoke stops an approval for
+every write that hasn't run yet.{where}</p>{rows}</div>
 <div class="card"><h2 style="font-size:1.1rem;margin-top:0">Recent checks</h2>{recent}</div>""", owner=owner)
+
+
+def steps_waiting(steps) -> str:
+    """One card for each result that waits. It is decided on the session's page, next to the full report."""
+    e, by = html.escape, {}
+    for x in steps:
+        if x["waits"]:
+            by.setdefault((x["g"].debate_id, x["g"].source), []).append(x)
+    return "".join(
+        '<div class="card" style="border-color:var(--accent)"><strong>Waiting for approval</strong>'
+        f'<p>In <a href="/d/{e(xs[0]["g"].debate_id)}">{e(xs[0]["title"])}</a>:</p><ul style="overflow-wrap:anywhere">'
+        + "".join(f'<li>{e(x["g"].action)}</li>' for x in reversed(xs))
+        + f'</ul><p><a href="/d/{e(xs[0]["g"].debate_id)}">Read the report and decide</a></p></div>' for xs in by.values())
+
+
+def step_row(x: dict, where: bool, owner: bool = True) -> str:
+    """One step of a task session: what was approved, by whom and when, and for a publish how it went."""
+    from board.publish import by_lead
+    from board.revision import short_rev
+
+    e, g = html.escape, x["g"]
+    lead = by_lead(g)
+    pill = {"granted": "Approved", "declined": "Declined"}.get(g.state, "Not decided")
+    because = f", because {'you' if owner else 'the Owner'} turned on “Decide without me”" if lead else ""
+    how = (f"{pill} by {person(g.granted_by)}{because}, "
+           f"{stamp(g.granted_at or g.requested_at)}" if g.state != "pending" else
+           f"Asked {stamp(g.requested_at)}. Its task or session ended first")
+    went = {"ok": " It went live.", "failed": " It didn't go live."}.get(g.outcome, " No report on it yet." if lead else "")
+    link = (f' · <a href="/d/{e(g.debate_id)}">{e(x["title"])}</a>' if x["title"] else " · a deleted session") if where else ""
+    which = f' · result {e(short_rev(g.revision))}' if g.revision else ""
+    note = f'<div class="muted">Note: {e(g.note)}</div>' if g.note else ""
+    return (f'<li style="overflow-wrap:anywhere"><span class="pill">{pill}</span> {e(g.action)}<div class="muted">{e(how)}.{went}'
+            f'{which}{link}</div>{note}</li>')
+
+
+def publish_card(d, owner: bool, project) -> str:
+    """Who approves publishing in this session. Only the Owner changes it, with one button."""
+    if d.mode != "tasks" or not d.settings.per_task or project is not None or d.status in ("done", "stopped", "failed"):
+        return ""
+    on, lead = bool(d.settings.lead_publishes), html.escape(d.name(d.origin))
+    if not owner:
+        return (f'<div class="card"><strong>{lead} approves publishing here</strong><p class="muted" style="margin-bottom:0">The '
+                'Owner turned that on.</p></div>') if on else ""
+    if on:
+        return (f'<div class="card"><strong>Publishing goes ahead without you</strong><p>The chats discuss it. {lead} checks each '
+                'version and approves it, and it is published at once. You get a message each time.</p><p class="muted">They still '
+                "ask you before they spend money, contact people, delete something, or change access or real data, and after a "
+                f'publish that didn\'t work. What waits for you now still needs your answer.</p><form method="post" '
+                f'action="/d/{d.id}/ask-me-again"><button class="secondary">Ask me again</button></form></div>')
+    return (f'<div class="card"><strong>Publishing waits for you</strong><p>Each time a version is ready to go live, the chats stop '
+            f'until you approve it. Or let {lead} check and approve it, so they publish and go on by themselves.</p>'
+            f'<form method="post" action="/d/{d.id}/decide-without-me"><button>Decide without me</button></form><p class="muted" '
+            'style="font-size:.85rem;margin-bottom:0">Only for publishing what they build here. Money, messages to people, '
+            "deleting, access and real data still wait for you. You can change it at any time.</p></div>")
+
+
+def publish_setting_card(on: bool) -> str:
+    """Who approves publishing in new task sessions, on the Settings page."""
+    def pick(value: str, words: str, now: bool) -> str:
+        return (f'<p style="margin:.25rem 0"><label><input type="radio" name="who" value="{value}"{" checked" if now else ""}> '
+                f'{words}</label></p>')
+
+    return ('<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Publishing in new task sessions</h2><form method="post" '
+            'action="/me/publishing">' + pick("me", "Ask me each time", not on)
+            + pick("lead", "Decide without me: the chat that leads checks each version and approves it", on)
+            + '<p class="muted">You can change it for one session on its page. Everything else that needs your approval still '
+              'waits for you. In a project, its three lists decide.</p><p><button>Save</button></p></form></div>')
 
 
 # --- projects: approvals of single actions, the three lists, the runner -------------------------------------------
@@ -795,7 +869,7 @@ def thread_page(d, transcript: str, status_line: str, rounds_cap: int = 4, reque
                 grants=(), role: str = "Owner", files=(), image_mb: float = 5, error: str = "", seats=(),
                 viewer_id: int | None = None, headless_reason: str = "", views=(), rounds=None, may_answer=(),
                 top: str = "", workers: dict | None = None, direct: dict | None = None,
-                crew=(), project=None, projects=(), actions=()) -> str:
+                crew=(), project=None, projects=(), actions=(), steps=()) -> str:
     """`views`: a task session's lines of work (threads.view_of); `may_answer`: the seats whose questions this person may
     answer."""
     from board.team import CAN, COMMENT_HINT
@@ -831,6 +905,10 @@ def thread_page(d, transcript: str, status_line: str, rounds_cap: int = 4, reque
 <button class="secondary" formaction="/d/{d.id}/decline">Decline</button></div></form>
 <p class="muted">Only the Owner or this client's Approver can approve these. The chats cannot, and a comment
 saying "approved" doesn't count.</p></div>"""
+    controls += publish_card(d, owner, project)
+    if steps:
+        controls += (f'<div class="card"><strong>{"Approved without you" if owner else "Approved by the lead"}</strong><ul class="list">'
+                     + "".join(step_row(x, False, owner) for x in reversed(steps)) + "</ul></div>")
     if grants:
         controls += ('<div class="card"><strong>Approved writes in this session</strong><ul>'
                      + "".join(grant_row(g, back, "", can_approve) for g in grants) + "</ul></div>")

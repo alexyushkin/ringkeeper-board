@@ -16,9 +16,10 @@ from board.config import Settings
 from board.engine import Step, pending_checkers, result_version, revisions, waiting_for_approval
 from board.models import USER_KEY, Debate, Seat, Turn, partner_of
 from board.notify import queue_webhook, status_text
+from board.publish import NEEDS_ONE, NEEDS_REPORT, approve_in, published_in
 from board.questions import (ANSWER_MAX, MAX_QUESTIONS, answered_in, is_answer, is_question, parse_answer,
                              parse_question)
-from board.revision import revision_hash, revision_id
+from board.revision import revision_hash, revision_id, short_rev
 from board.rounds import ROUNDS_MOST, Phase, can_test, is_test, last_test, parse_test, round_of, things
 from board.several import (PLAN_SECTIONS, Plan, PlanFor, Task, failed_waits, is_open, is_plan, parse_lead_review,
                            parse_plan, reviewed_in, stuck, task_list)
@@ -135,11 +136,14 @@ def read_post(store: Store, d: Debate, me: str, step: Open, content: str, c=None
         out.over_limit = over and bool(out.plan.tasks)
         if out.parsed.verdict == "revise" and revisions(th.turns) >= MAX_REVISIONS:
             raise FormatError([f"this task was already sent back {MAX_REVISIONS} times; accept it or stop"])
+        if (out.parsed.verdict == "accept" and approve_in(content) is None
+                and approvals.who_decides(store, th, c) == "lead"):
+            raise FormatError([NEEDS_ONE])
     elif st.kind == "test":
         f = plan_for(store, d, partner_of(d), c)
         out.parsed, out.plan = parse_test(content, f, is_last_round(d, f.all))
     elif st.kind == "answer":
-        kind, out.parsed = parse_answer(content)
+        kind, out.parsed = parse_answer(content, may_choose=approvals.lead_publishes(d))
         out.st = replace(st, kind=kind)
     elif is_question(content):
         if len(th.asks) >= MAX_QUESTIONS:
@@ -157,6 +161,8 @@ def read_post(store: Store, d: Debate, me: str, step: Open, content: str, c=None
             if problems:
                 raise FormatError(problems)
             out.parsed.open_issues = asks
+        if published_in(content) is None and approvals.to_publish(store, th, c):
+            raise FormatError([NEEDS_REPORT])
     # A question is no answer to the team: their messages come again with the task, and need their reply in the result.
     if out.st.kind != "question":
         shown = [x for x in visible_to(d, me, store.comments(d.id, c=c)) if x.shown.get(me) is not None]
@@ -195,8 +201,11 @@ def _post(store: Store, s: Settings, d: Debate, seat: Seat, content: str, handed
     st, th, parsed = said.st, step.th, said.parsed
     if d.status == "open":
         store.transition(d.id, "start_turn", c=c)
-    files, revision = [], ""
+    files, revision, goes_live = [], "", []
+    # Read before the post is stored: whether the lead may approve is about the result as it is now.
+    decides = approvals.who_decides(store, th, c) if st.kind == "review" and parsed.verdict == "accept" else ""
     if st.kind == "result":
+        goes_live = approvals.to_publish(store, th, c)
         files = tasks.result_files(store, d.id, me, content, th.turns, c)
         # The task's number is part of what is hashed, so two tasks never share a version id.
         text = content.strip() + (f"\n[task {st.round}]" if st.round > 1 else "")
@@ -221,6 +230,8 @@ def _post(store: Store, s: Settings, d: Debate, seat: Seat, content: str, handed
             from board.project_board import hands_used
 
             hands_used(store, after, c)
+        if goes_live:
+            _published(store, s, after, goes_live, bool(published_in(content)), turn.id, c)
         return _after_result(store, after, parsed, c)
     if st.kind == "answer":
         return f"Posted. {d.name(th.task.seat)} goes on with task {st.round}. Now call wait_for_turn again."
@@ -231,7 +242,18 @@ def _post(store: Store, s: Settings, d: Debate, seat: Seat, content: str, handed
                       link=f"{s.public_url}/d/{d.id}", urgent=True, c=c)
         return (f"Posted. The board asked the user, who answers on the board page. Only task {st.round} waits for that. Now "
                 "call wait_for_turn again.")
-    return _after_lead(store, s, d, after, parsed, Plan() if said.over_limit else said.plan, turn.id, said.over_limit, c)
+    return _after_lead(store, s, d, after, parsed, Plan() if said.over_limit else said.plan, turn.id, said.over_limit, c,
+                       decides == "lead" and bool(approve_in(content)))
+
+
+def _published(store: Store, s: Settings, th: Thread, grants: list, ok: bool, turn_id: int, c) -> None:
+    """The worker reported on a publish the lead had approved. One that didn't work is the user's to know about, and the
+    next publish waits for them."""
+    approvals.published(store, grants, ok, c)
+    if not ok:
+        store.enqueue(th.d.id, f"publish_failed:{th.d.id}:{turn_id}", f"Publishing didn't work: {th.d.title}",
+                      status_text("the lead approved it and it didn't go live", "The next publish waits for your approval."),
+                      link=f"{s.public_url}/d/{th.d.id}", urgent=True, c=c)
 
 
 def _after_result(store: Store, th: Thread, parsed: Parsed, c) -> str:
@@ -259,24 +281,32 @@ def _went_well(store: Store, th: Thread, c) -> bool:
     if actions:
         return all(g.state == "granted" and g.outcome == "ok" for g in actions)
     steps = [g for g in store.grants(th.d.id, c=c) if g.source == source]
-    return bool(steps) and all(g.state == "granted" for g in steps)
+    return bool(steps) and all(g.state == "granted" and g.outcome != "failed" for g in steps)
 
 
 def _after_lead(store: Store, s: Settings, d: Debate, th: Thread | None, parsed: Parsed, plan: Plan, turn_id: int,
-                over_limit: bool, c) -> str:
+                over_limit: bool, c, approves: bool = False) -> str:
     """After the lead's post: the reviewed task ends or waits for the user, tasks are given out and dropped, and the
-    session ends once no task is left."""
+    session ends once no task is left. `approves`: the lead approved publishing, and the user lets it."""
     from board.project_board import end_unused
 
     said: list[str] = []
-    asked, verdict = False, parsed.verdict
+    asked, verdict, unsaid = False, parsed.verdict, None
     # Before anything ends below: a task given out while its round still goes on belongs to that round.
     before = store.tasks_of(d.id, c=c)
     round_ = round_now(store, d, before, c) if plan.tasks else 1
     starts = round_ > 1 and not any(t.round == round_ for t in before)
     if th is not None and verdict == "accept":
         pending = waiting_for_approval(replace(th.d, status="running"), th.turns)
-        if pending is not None:
+        if pending is not None and approves:
+            # Nothing waits: the task stays where it is, and its worker publishes next.
+            approvals.approve_as_lead(store, th, pending, c)
+            store.enqueue(d.id, f"lead_approved:{d.id}:{turn_id}", f"Approved without you: {d.title}",
+                          status_text("the lead approved publishing", "Nothing to do. See it on the board page."),
+                          link=f"{s.public_url}/d/{d.id}", c=c)
+            said.append(f"You approved publishing {short_rev(pending.revision)}, so {d.name(pending.author)} publishes it now "
+                        "and reports back.")
+        elif pending is not None:
             asked = True
             approvals.ask_for_steps(store, d.id, pending, c)
             move(store, th, "needs_approval", c, approvals.wait_reason_for(store, th, c))
@@ -293,6 +323,7 @@ def _after_lead(store: Store, s: Settings, d: Debate, th: Thread | None, parsed:
             end_task(store, th, "accepted" if _went_well(store, th, c) else "not_done", c)
     elif th is not None and verdict == "stop":
         end_task(store, th, "stopped", c)
+        unsaid = th if approvals.lead_publishes(d) else None
     for n in plan.drop:
         gone = next(x for x in threads(store, d, c=c) if x.task.n == n)
         for t in gone.turns:
@@ -317,6 +348,11 @@ def _after_lead(store: Store, s: Settings, d: Debate, th: Thread | None, parsed:
     if not still:
         return _end_tasks(store, s, d, "task_limit" if over_limit else
                           "stopped" if verdict == "stop" or not can_test(now) else "accepted", turn_id, c)
+    if unsaid is not None:
+        # Without the user's approvals nobody else would notice that the two didn't agree.
+        store.enqueue(d.id, f"stopped:{d.id}:{turn_id}", f"A task was stopped: {d.title}",
+                      status_text(f"the lead stopped task {unsaid.task.n}", "See why on the board page."),
+                      link=f"{s.public_url}/d/{d.id}", urgent=True, c=c)
     if starts:
         said.append(f"Round {round_} starts.")
     if len(still) > 1 or len(work_seats(store, d, c)) > 1:
@@ -443,6 +479,31 @@ def page_set_rounds(a: Access, debate_id: str, rounds: int) -> None:
             _set_rounds(a.store, d, rounds, f"set the most rounds to {rounds}.", c)
 
 
+def page_lead_publishes(a: Access, debate_id: str, on: bool) -> None:
+    """The user lets the lead approve publishing in this session, or wants to be asked again. What already waits for the
+    user still does, and a publish the lead approved before stays approved: the worker may be at it."""
+    if a.user_id != OWNER_ID:
+        raise TeamError("Only the Owner decides who approves publishing.")
+    st = a.store
+    with st.tx() as c:
+        d = st.get_debate(debate_id, c=c)
+        if d is None:
+            raise NotFound("There is no such debate.")
+        if d.status in ENDED:
+            raise BoardError("This session has ended.")
+        if d.mode != "tasks" or not d.settings.per_task:
+            raise BoardError("This works in task sessions opened with a newer version of the board. Open a new one to use it.")
+        if d.project_id is not None:
+            raise BoardError("In a project its three lists decide what goes ahead by itself. Change them on the project's page.")
+        if on == bool(d.settings.lead_publishes):
+            return
+        st.update_debate(d.id, c=c, settings=replace(d.settings, lead_publishes=on or None))
+        owner = st.owner_name(c=c)
+        st.add_comment(d.id, f"{owner[0].upper()}{owner[1:]} " + (
+            "turned on \"Decide without me\": the lead approves publishing in this session." if on else
+            "turned off \"Decide without me\": publishing waits for the user again."), c=c)
+
+
 def page_decide_round(s: Settings, a: Access, debate_id: str, more: bool, round_: int) -> None:
     """The user's choice after the last round. `round_`: the one the button was pressed on, so an old page decides
     nothing."""
@@ -463,5 +524,5 @@ def page_decide_round(s: Settings, a: Access, debate_id: str, more: bool, round_
         _end_tasks(st, s, st.get_debate(d.id, c=c), "not_passed", last_test(st.turns(d.id, c=c)).turn_id, c)
 
 
-__all__ = ["Said", "step_for", "read_post", "post_task", "plan_for", "page_answer", "page_set_rounds",
+__all__ = ["Said", "step_for", "read_post", "post_task", "plan_for", "page_answer", "page_set_rounds", "page_lead_publishes",
            "page_decide_round"]

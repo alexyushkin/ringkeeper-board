@@ -205,6 +205,10 @@ def open_seats(store: Store, s: Settings, d: Debate, other_chat: str = "", other
         return (f"This chat leads task session {d.id}: it assigns tasks to {label if app == me else f'your {label} chat'}"
                 f" and reviews the results.\n\nTell the user: open{how}, the one that should do the work, and say "
                 f"\"join the board debate {d.id}\".\n\n{tasks.TASK_RULES}\n"
+                + ("The user lets you approve publishing in this session: they set that for new sessions on the board.\n"
+                   if d.settings.lead_publishes else
+                   "If the user wants this to go live without waiting for their approval, tell them to press \"Decide without "
+                   "me\" on the session's board page. You can't turn that on.\n") +
                 f"Now call wait_for_turn with debate_id \"{d.id}\" and handle \"{handle}\", and write the first task."
                 + handle_line(d, seat))
     fallback = ("" if not can_stand_in(s, app) else f" If it doesn't join within {s.live_wait // 60} minutes, a fresh "

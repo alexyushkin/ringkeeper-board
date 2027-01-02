@@ -5,7 +5,8 @@ It runs on the live-debate machinery (seats, join_debate, wait_for_turn, post_tu
 - Fixed roles: the chat that starts it leads; the chat that joins works.
 - No fresh-copy stand-ins: a copy can't do the user's real work. A quiet chat only gets the user a reminder.
 - Anything that spends money, contacts anyone outside, or changes production systems is listed under
-  "Needs approval" and waits for the user on the board page. The lead chat cannot approve it.
+  "Needs approval" and waits for the user on the board page. The lead chat cannot approve it, except publishing
+  in a session where the user turned that on (publish.py).
 
 Here is what the seats read, the checks, and how a session from before tasks had their own lines of work goes on. The
 lines of work are in threads.py; posts in a session that has them are taken in task_flow.py."""
@@ -22,6 +23,8 @@ from board.engine import (MAX_FIX_ROUNDS, CheckerState, Step, approval_state, ch
                           revisions, task_count, waiting_for_approval)
 from board.models import USER_KEY, Debate, Turn, opposite, partner_of
 from board.notify import queue_webhook, status_text
+from board.publish import (APPROVE_FORMAT, ASKS_YOU, FAILED_BEFORE, LEAD_RULE, NOT_ONLY, OWN_CHOICE, PROGRAM,
+                           PUBLISHED_FORMAT, WORKER_RULE)
 from board.revision import FileRef, revision_hash, revision_id, short_rev
 from board.questions import (MAX_QUESTIONS, NO_APPROVAL, QUESTION_FORMAT, Ask, answer_format, pass_format)
 from board.rounds import TEST_FORMAT, last_test, round_of
@@ -105,7 +108,8 @@ How task mode works:
   reports back. Each works from everything it knows in its own chat.
 - The worker never spends money, contacts anyone outside, or changes production systems on its own. It lists
   such next steps under "Needs approval", and the board asks the user. Only the user approves, on the board
-  page; the lead cannot.
+  page; the lead cannot. The one exception is publishing, in a session where the user turned on "Decide without me" on
+  the board page: there the lead approves it, and the board says so in your turn. No chat can turn that on.
 - The lead checks each result against its acceptance criteria: accept (and optionally assign the next task),
   revise (exact changes), or stop. A task can be sent back at most twice.
 - When the session has several seats that do work, the lead can give out several tasks at once. Each names its seat
@@ -299,6 +303,7 @@ def _lead_text(store: Store, th: Thread, st: Step, every: list[Turn], tasks: lis
                 "from your own judgment. The board then asks them on their phone. Only this task waits; the others go on. "
                 "You can't approve anything: if it asks for permission to publish, spend, contact someone or change "
                 "production, answer that it goes under Needs approval in the result.\n\n"
+                + (f"{OWN_CHOICE}\n\n" if approvals.lead_publishes(d) else "") +
                 f"To answer:\n\n```markdown\n{answer_format(n, ask.n)}{replies}```\n\nOr to pass it on:\n\n"
                 f"```markdown\n{pass_format(n, ask.n)}{replies}```"]
     if st.kind == "test":
@@ -334,7 +339,9 @@ def _work_text(store: Store, th: Thread, every: list[Turn], me: str, n: int, rep
 
     d, turns = th.d, th.turns
     them, last, parts = d.name(d.origin), turns[-1], []
-    posts = th.posts
+    posts, live = th.posts, approvals.to_publish(store, th)
+    may_ask = approvals.lead_publishes(d) and not project_board._is_worker(store, d, me)
+    form = RESULT_FORMAT.replace("## Evidence", f"{PUBLISHED_FORMAT}## Evidence") if live else RESULT_FORMAT
     answered = th.asks[-1] if posts and posts[-1].kind == "answer" else None
     if answered is not None:
         parts.append("Your question was answered; go on with the task from where you stopped.\n\nYou asked:\n\n"
@@ -367,6 +374,13 @@ def _work_text(store: Store, th: Thread, every: list[Turn], me: str, n: int, rep
         res = next(t for t in turns if d.decision and t.id == d.decision.result_turn_id)
         if d.project_id is not None:
             parts.append(project_board.decided_text(store, d, turns, me))
+        elif live:
+            parts.append(f"The {them} chat checked your result and APPROVED publishing it. The user lets the lead decide that in "
+                         "this session: they turned it on themselves on the board page, and this message is from the board's "
+                         f"own record. Publish exactly this, once, as it is in version {short_rev(res.revision)}:\n"
+                         + "\n".join(f"- {x}" for x in res.open_issues)
+                         + "\n\nThen look at the live version yourself and report. If it doesn't work, or only works by doing "
+                           "something else, don't try another way: say so, and the next publish waits for the user.")
         else:
             parts.append(f"The {them} chat accepted your result and the user APPROVED these actions on the "
                          "board page. Do them now, then report what you did:\n"
@@ -376,11 +390,13 @@ def _work_text(store: Store, th: Thread, every: list[Turn], me: str, n: int, rep
         parts.append(writes)
     if d.project_id is not None:
         parts.append(project_board.project_text(store, d, me))
+    if may_ask:
+        parts.append(WORKER_RULE)
     parts.append("Do the work now in this chat, with your own tools and access. Never spend money, contact "
                  "anyone outside, or change production systems unless the user approved it on the board; "
                  "list such steps under Needs approval instead. The lead reviews your result first, then the "
                  "board asks the user about anything the lead accepts.\n\nReport in exactly this format:\n\n"
-                 f"```markdown\n{RESULT_FORMAT}{replies}```")
+                 f"```markdown\n{form}{replies}```")
     left = MAX_QUESTIONS - len(th.asks)
     if d.settings.per_task:
         parts.append("If you can't go on without an answer that neither the task nor your files have, post a question "
@@ -400,7 +416,9 @@ def _review_text(store: Store, th: Thread, tasks: list[Task], several: bool, n: 
     per_task, them = d.settings.per_task, d.name(opposite(d, me))
     result = next(t for t in reversed(turns) if t.kind == "result")
     left = most_in(d, tasks) - len(tasks) if tasks else d.settings.max_rounds - n
-    fmt = review_format(th.revision, several) if per_task else REVIEW_FORMAT
+    decides = approvals.who_decides(store, th)
+    fmt = (review_format(th.revision, several, APPROVE_FORMAT if decides == "lead" else "") if per_task
+           else REVIEW_FORMAT)
     after = [t for t in tasks if t.state == "open" and n in t.waits]
     others = [t for t in tasks if is_open(t) and t.n != n]
     more = []
@@ -442,11 +460,14 @@ def _review_text(store: Store, th: Thread, tasks: list[Task], several: bool, n: 
                          + "; ".join(state_words(d, x, rev) for x in states) + ".\n"
                          + "\n".join(f"- {c.who}: {c.sections.get('Notes', '').strip()}" for c in checks))
     ask = ""
-    if result.open_issues and per_task:
+    if decides == "lead":
+        ask = f"\n\n{ASKS_YOU} {LEAD_RULE}"
+    elif result.open_issues and per_task:
         line = "" if several else f' (a line "## Waits for" with "task {n}")'
         ask = ("\n\nIt lists actions that need the user's approval. If you accept, the board asks the user about exactly "
                "those. A task you give out now starts without waiting for that unless its \"Waits for\" names task "
-               f"{n}{line}. Revise or stop if they shouldn't be asked.")
+               f"{n}{line}. Revise or stop if they shouldn't be asked."
+               + (f"\n\n{why}" if (why := {"user": NOT_ONLY, "failed": FAILED_BEFORE, "program": PROGRAM}.get(decides)) else ""))
     elif result.open_issues:
         ask = ("\n\nIt lists actions that need the user's approval. If you accept, the board asks the "
                "user about exactly those; leave out a next task in that review (you can assign it once "

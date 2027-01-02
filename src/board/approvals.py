@@ -12,9 +12,10 @@ from board.grants import (Check, Grant, allow_message, block_message, env_change
                           matching, scope_of)
 from board.models import Debate, Turn
 from board.notify import status_text
+from board.publish import by_lead, lead_name, only_publishes
 from board.several import is_started
 from board.store import OWNER_ID, Store
-from board.threads import Thread, move, say, threads, turn_of
+from board.threads import Thread, approval_of, move, say, threads, turn_of
 
 
 class ApprovalError(ValueError):
@@ -56,7 +57,80 @@ def ask_for_steps(store: Store, debate_id: str, result: Turn, c) -> None:
         return
     for ask in result.open_issues:
         store.add_grant(c=c, debate_id=debate_id, action=ask, state="pending", source=f"turn:{result.id}",
-                        request_text=ask)
+                        request_text=ask, revision=result.revision)
+
+
+# --- publishing without the user (publish.py) -------------------------------------------------------------
+
+
+def lead_publishes(d: Debate) -> bool:
+    """Whether the user lets the lead approve publishing here. In a project its three lists decide instead."""
+    return bool(d.settings.lead_publishes and d.settings.per_task) and d.project_id is None
+
+
+def publish_failed(store: Store, d: Debate, c=None) -> bool:
+    """Whether a publish the lead approved didn't work, and the user hasn't approved anything here since."""
+    steps = [g for g in store.grants(d.id, c=c) if not g.connection and g.state == "granted"]
+    failed = max((g.finished_at or 0 for g in steps if by_lead(g) and g.outcome == "failed"), default=None)
+    return failed is not None and not any(not by_lead(g) and (g.granted_at or 0) >= failed for g in steps)
+
+
+def who_decides(store: Store, th: Thread, c=None) -> str:
+    """Who decides on what the result under review asks for, in a session where the lead may approve publishing: "lead";
+    "user" when it asks for more than publishing; "program" when the worker program would have to publish, which it never
+    does; "failed" when the last publish didn't work; "" when it asks for nothing or the user never let the lead decide."""
+    last = th.turns[-1] if th.turns else None
+    result = next((t for t in reversed(th.turns) if t.kind == "result"), None)
+    if not lead_publishes(th.d) or result is None or last.kind not in ("result", "check") or not result.open_issues:
+        return ""
+    if not only_publishes(result.open_issues):
+        return "user"
+    seat = store.seats(th.d.id, c=c).get(result.author)
+    if seat is None or seat.kind == "worker":
+        return "program"
+    return "failed" if publish_failed(store, th.d, c) else "lead"
+
+
+NEW_SESSIONS = "lead_publishes"  # the Owner's choice for new task sessions, on the Settings page
+
+
+def new_sessions_publish(store: Store) -> bool:
+    """Whether new task sessions start with the lead approving publishing. Only the Owner has this choice."""
+    return store.owner_id == OWNER_ID and store.meta_value(NEW_SESSIONS) == "1"
+
+
+def steps_shown(store: Store, grants: list[Grant]) -> list[dict]:
+    """Approvals of task steps for the Approvals page: each with its session's title ("" for a deleted one) and whether
+    it still waits. One whose task or session ended first waits for nobody."""
+    sessions: dict[str, tuple[str, set[str]]] = {}
+    for g in grants:
+        if g.debate_id not in sessions:
+            d, waits = store.get_debate(g.debate_id), set()
+            if d is not None and any(x.state == "pending" and x.debate_id == d.id for x in grants):
+                waits = {f"turn:{a.turn_id}" for th in threads(store, d) if (a := approval_of(th)) is not None}
+            sessions[g.debate_id] = (d.title if d is not None else "", waits)
+    return [{"g": g, "title": sessions[g.debate_id][0],
+             "waits": g.state == "pending" and g.source in sessions[g.debate_id][1]} for g in grants]
+
+
+def approve_as_lead(store: Store, th: Thread, result: Turn, c) -> None:
+    """The lead approves this one version. The record names the lead, and never the user."""
+    ask_for_steps(store, th.d.id, result, c)
+    store.decide_steps(th.d.id, result.id, True, "", len(th.turns), c=c, by=None, by_name=lead_name(th.d.name(th.d.origin)))
+
+
+def to_publish(store: Store, th: Thread, c=None) -> list[Grant]:
+    """What the lead approved and the worker hasn't reported on yet: the last result's publish."""
+    if not th.turns or th.turns[-1].kind != "review" or th.d.decision is None:
+        return []
+    source = f"turn:{th.d.decision.result_turn_id}"
+    return [g for g in store.grants(th.d.id, c=c) if g.source == source and by_lead(g) and g.finished_at is None]
+
+
+def published(store: Store, grants: list[Grant], ok: bool, c) -> None:
+    now = store.clock()
+    for g in grants:
+        store.update_grant(g.id, c=c, used_at=now, finished_at=now, outcome="ok" if ok else "failed")
 
 
 def waits_for(store: Store, th: Thread, c) -> tuple[list, list]:
