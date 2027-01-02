@@ -23,7 +23,8 @@ export const INSTRUCTIONS =
   'debate", call wait_for_turn again. When the user wants this chat to give the other app\'s chat work to do rather than debate ("have ' +
   'Claude do X and check the result"), use mode "tasks": this chat leads, writing each task, reviewing each result and assigning the ' +
   "next, while the other chat does the work; anything that spends money, contacts anyone outside or changes production systems waits " +
-  "for the user's approval on the board page. Each version of a result has an id like v2-1a2b3c4d5e6f: a seat that must pass results " +
+  "for the user's approval on the board page (publishing doesn't, once the user presses \"Decide without me\" there). " +
+  "Each version of a result has an id like v2-1a2b3c4d5e6f: a seat that must pass results " +
   "keeps the \"Checked\" line the board gives it, so its verdict counts only for that version, and when you report a result, say which " +
   "version it is and who passed it. Each seat takes messages only from the people the user allows: set_my_job and set_seat_job can " +
   "make that stricter with who_can_direct, and only the board page can let more people in, so give the user that link; never say a " +

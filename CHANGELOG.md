@@ -1,5 +1,14 @@
 # Changelog
 
+## Publish without waiting for you (January 2027)
+
+All boards.
+
+- **Decide without me**, a button on the session page: the chat that leads checks each version and approves publishing it, so the chats put it live and go on by themselves. You get a message each time, and the record says the lead approved it. **Ask me again** turns it off. Settings has the same choice for new task sessions.
+- Money, messages to people, deleting, access, real data and writes to clients' systems still wait for you. So do a request that mixes publishing with something else, and the next publish after one that didn't work. You are told when the lead stops a task.
+- **The Approvals page shows what you approved in your sessions**, such as publishing, and what waits there. Before, it listed only writes through Ringkeeper Connect and project actions, so it looked empty.
+- No board version change. Sessions that already run stay as they are until you press the button.
+
 ## Choose who can direct each seat (December 2026)
 
 All boards.

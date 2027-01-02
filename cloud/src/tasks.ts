@@ -7,7 +7,7 @@
 // didn't end well never starts by itself: the lead decides.
 //
 // Sessions opened before this change have no tasks of their own and go on in one line, as before.
-import { FormatError, parseReview, parseTask, splitSections } from "./rules";
+import { APPROVE, FormatError, parseReview, parseTask, splitSections } from "./rules";
 import type { Parsed, SeatKey, Status, Turn } from "./rules";
 import { REVISION_RE } from "./revision";
 
@@ -69,7 +69,7 @@ export const taskList = (ts: { n: number }[]) => {
 
 // --- what the lead writes ----------------------------------------------------------------------------
 
-export const PLAN_SECTIONS = ["Task", "For", "Waits for", "Context", "Acceptance criteria", "Limits", "Drop", "Start anyway"];
+export const PLAN_SECTIONS = ["Task", "For", "Waits for", "Context", "Acceptance criteria", "Limits", "Drop", "Start anyway", APPROVE];
 const TASK_HEAD = /^\s*#{1,4}\s+\**\s*task(?:\s+#?(\d+))?\**\s*:?\s*$/i;
 const PLAN_HEAD = /^\s*#{1,4}\s+\**\s*(?:task(?:\s+#?\d+)?|drop|start anyway)\**\s*:?\s*$/i;
 // Letters of any alphabet count as words, so nothing written in another language is taken for "none".
@@ -96,14 +96,15 @@ export const PLAN_FORMAT = `## Task
 - (what not to do; spend, outreach and production changes always need the user's approval)
 `;
 
-/** The lead's review of one version, in a session with several tasks. */
-export const reviewFormat = (revision: string, several: boolean) => `${revision ? `## Reviewed\n${revision}\n\n` : ""}## Verdict
+/** The lead's review of one version, in a session with several tasks. `approve`: the part about publishing, when the user
+ * lets the lead decide on it. */
+export const reviewFormat = (revision: string, several: boolean, approve = "") => `${revision ? `## Reviewed\n${revision}\n\n` : ""}## Verdict
 accept, revise or stop
 
 ## Notes
 (for accept: a short assessment; for revise: exactly what to change; for stop: why)
 
-## Task
+${approve}## Task
 (only if more work toward the goal is worth giving out now: the next task, then its ${several ? "For, Waits for, " : ""}Context,
 Acceptance criteria and Limits sections as in the task format${several ? ". Repeat them all for each further task" : ""}. Leave them out otherwise.)
 `;

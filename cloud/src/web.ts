@@ -2,7 +2,8 @@ import { DISPLAY, isApp } from "./rules";
 import { shortRev } from "./revision";
 import { ENDED, STATUS_WORDS, offered } from "./transitions";
 import type { DebateView, SavedContext } from "./board";
-import type { ActionCard, ProjectNow, ProjectView, SharedFile, TaskView } from "./core";
+import type { ActionCard, ProjectNow, ProjectView, SharedFile, StepShown, TaskView } from "./core";
+import { byLead } from "./publish";
 import { STATE_WORDS } from "./now";
 import { LIST_WORDS, PLACE_WORDS, listsFor } from "./projects";
 import type { Listed } from "./projects";
@@ -336,6 +337,7 @@ export function thread(v: DebateView): string {
   }).join("");
   const ended = ENDED.includes(d.status);
   const reason = d.status === "failed" ? d.waitReason : ended ? "" : (v.tasks?.filter((t) => t.status !== "done").length ?? 0) > 1 ? "Where each task stands is below." : v.now;
+  const withoutYou = v.steps?.length ? `<div class="card"><strong>${v.role === "Owner" ? "Approved without you" : "Approved by the lead"}</strong><ul class="list">${[...v.steps].reverse().map((x) => stepRow(x, false, v.role === "Owner")).join("")}</ul></div>` : "";
   const inProject = !!v.project || !!v.actions?.length;
   // Actions of a project have their own cards, each for one exact action.
   const approval = v.project ? "" : cards.filter((p) => p.approval).map(({ approval: a, title, n }) => `<div class="card" style="border-color:var(--accent)"><h2 style="font-size:1.1rem;margin-top:0">${title}${canApprove ? "Your approval is needed" : "Waiting for approval"}</h2>
@@ -355,7 +357,7 @@ ${canApprove ? `<form method="post" action="/d/${escape(d.id)}/approve">${n ? `<
   const actions = (v.actions ?? []).filter((g) => g.state === "pending").map((g) => [g, cards.find((p) => p.approval && `turn:${p.approval.turnId}` === g.source)] as const).map(([g, p]) => actionCard(g, back, v.role === "Owner", p?.approval?.result ?? "", p?.title)).join("");
   const done = (v.actions ?? []).filter((g) => g.state !== "pending");
   const history = inProject && done.length ? `<div class="card"><h2 style="font-size:1.05rem;margin-top:0">Actions you decided on</h2><ul class="list">${done.map((g) => actionRow(g, back, "", v.role === "Owner")).join("")}</ul></div>` : "";
-  return `${roundCard(v)}${requests}${questions}${review}${actions}${approval}${grants}${history}<div class="card"><p style="margin-top:0"><span class="pill">${escape(word)}</span> ${escape(reason)}</p>
+  return `${roundCard(v)}${requests}${questions}${review}${actions}${approval}${publishCard(v, name(d.origin))}${withoutYou}${grants}${history}<div class="card"><p style="margin-top:0"><span class="pill">${escape(word)}</span> ${escape(reason)}</p>
 ${v.outcome && d.status === "done" ? `<p><strong>${escape(v.outcome)}</strong></p>` : ""}
 <ul>${seats}</ul><p class="muted">${d.mode === "tasks" ? `Task session, up to ${d.settings.maxRounds} task(s)${v.rounds ? ` a round. Round ${v.rounds.now} of at most ${v.rounds.most}` : ""}` : `Up to ${d.settings.maxRounds} round(s)`}. Started ${time(d.createdAt)} from ${escape(name(d.origin))}.</p>
 ${v.heldCount ? `<p><strong>${v.heldCount} message${v.heldCount === 1 ? "" : "s"} held</strong> <span class="muted">See below which seat didn't get it, and why.</span></p>` : ""}
@@ -375,18 +377,63 @@ function buttons(d: DebateView["debate"]): string {
   return `<p class="row" style="margin:0">${shown.map(([, action, label, cls]) => `<form method="post" action="/d/${escape(d.id)}/${action}" style="margin:0"><button class="${cls}">${label}</button></form>`).join("")}<span class="muted">Stop ends it for good; both chats are told.</span></p>`;
 }
 
-export function approvalsPage(v: { grants: Grant[]; checks: Check[]; titles: Record<string, string>; owner?: boolean; canApprove?: number[]; actions?: ActionCard[] }, notice = "", error = ""): Response {
+export function approvalsPage(v: { grants: Grant[]; checks: Check[]; titles: Record<string, string>; owner?: boolean; canApprove?: number[]; actions?: ActionCard[]; steps?: StepShown[] }, notice = "", error = ""): Response {
   const owner = v.owner !== false;
   const may = (g: Grant) => owner || (v.canApprove ?? []).includes(g.id);
   const waiting = v.grants.filter((g) => g.state === "pending");
   const rest = v.grants.filter((g) => g.state !== "pending");
+  const done = (v.steps ?? []).filter((x) => !x.waits);
   return html("Approvals", `<h1 style="font-size:1.4rem">Approvals</h1>${notice ? `<p class="pill">${escape(notice)}</p>` : ""}${error ? `<p class="error">${escape(error)}</p>` : ""}
-<p class="muted">Every write to a client's system needs an approval from this page or a session page. Ringkeeper Connect asks the board right before each write, and nothing a chat says counts as approval. Revoke stops an approval for every write that hasn't run yet.${owner ? ` The check key for Ringkeeper Connect is in <a href="/me">Settings</a>.` : ""}</p>
+<p class="muted">What waits for you, and what was approved before. Nothing a chat or a comment says counts as your approval.</p>
+${stepsWaiting(v.steps ?? [])}
 ${(v.actions ?? []).filter((g) => g.state === "pending").map((g) => actionCard(g, "/approvals", owner)).join("")}
 ${waiting.map((g) => requestCard(g, "/approvals", may(g))).join("")}
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">In your sessions</h2><p class="muted">Publishing and other steps the chats asked for.</p>${done.length ? `<ul class="list">${done.map((x) => stepRow(x, true, owner)).join("")}</ul>` : `<p class="muted">None yet.</p>`}</div>
 ${(v.actions ?? []).some((g) => g.state !== "pending") ? `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Project actions</h2><ul class="list">${(v.actions ?? []).filter((g) => g.state !== "pending").map((g) => actionRow(g, "/approvals", g.title, owner)).join("")}</ul></div>` : ""}
-<div class="card"><h2 style="font-size:1.1rem;margin-top:0">All approvals</h2>${rest.length ? `<ul class="list">${rest.map((g) => grantRow(g, "/approvals", v.titles[g.debateId] ?? "", may(g))).join("")}</ul>` : `<p class="muted">None yet.</p>`}</div>
-<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Recent checks</h2>${v.checks.length ? v.checks.map((c) => checkEvent(c).html).join("") : `<p class="muted">No writes checked yet.</p>`}</div>`, { signedIn: true, owner });
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Writes to clients' systems</h2><p class="muted">Every write needs an approval from this page or a session page. Ringkeeper Connect asks the board right before each one. Revoke stops an approval for every write that hasn't run yet.${owner ? ` The check key for Ringkeeper Connect is in <a href="/me">Settings</a>.` : ""}</p>${rest.length ? `<ul class="list">${rest.map((g) => grantRow(g, "/approvals", v.titles[g.debateId] ?? "", may(g))).join("")}</ul>` : `<p class="muted">None yet. These come from Ringkeeper Connect.</p>`}</div>
+<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Recent checks</h2>${v.checks.length ? v.checks.map((c) => checkEvent(c).html).join("") : `<p class="muted">None yet. Only writes that go through Ringkeeper Connect are checked and listed here.</p>`}</div>`, { signedIn: true, owner });
+}
+
+/** One card for each result that waits. It is decided on the session's page, next to the full report. */
+function stepsWaiting(steps: StepShown[]): string {
+  const by = new Map<string, StepShown[]>();
+  for (const x of steps) if (x.waits) by.set(`${x.g.debateId} ${x.g.source}`, [...(by.get(`${x.g.debateId} ${x.g.source}`) ?? []), x]);
+  return [...by.values()].map((xs) => `<div class="card" style="border-color:var(--accent)"><strong>Waiting for approval</strong><p>In <a href="/d/${escape(xs[0].g.debateId)}">${escape(xs[0].title)}</a>:</p>
+<ul style="overflow-wrap:anywhere">${[...xs].reverse().map((x) => `<li>${escape(x.g.action)}</li>`).join("")}</ul><p><a href="/d/${escape(xs[0].g.debateId)}">Read the report and decide</a></p></div>`).join("");
+}
+
+/** One step of a task session: what was approved, by whom and when, and for a publish how it went. */
+function stepRow({ g, title }: StepShown, where: boolean, owner: boolean): string {
+  const lead = byLead(g);
+  const pill = g.state === "granted" ? "Approved" : g.state === "declined" ? "Declined" : "Not decided";
+  const how = g.state === "pending" ? `Asked ${time(g.requestedAt)}. Its task or session ended first`
+    : `${pill} by ${escape(person(g.grantedBy))}${lead ? `, because ${owner ? "you" : "the Owner"} turned on “Decide without me”` : ""}, ${time(g.grantedAt ?? g.requestedAt)}`;
+  const went = g.outcome === "ok" ? " It went live." : g.outcome === "failed" ? " It didn't go live." : lead ? " No report on it yet." : "";
+  const link = !where ? "" : title ? ` · <a href="/d/${escape(g.debateId)}">${escape(title)}</a>` : " · a deleted session";
+  return `<li style="overflow-wrap:anywhere"><span class="pill">${pill}</span> ${escape(g.action)}<div class="muted">${how}.${went}${g.revision ? ` · result ${escape(shortRev(g.revision))}` : ""}${link}</div>` +
+    `${g.note ? `<div class="muted">Note: ${escape(g.note)}</div>` : ""}</li>`;
+}
+
+/** Who approves publishing in this session. Only the Owner changes it, with one button. */
+function publishCard(v: DebateView, lead: string): string {
+  const d = v.debate;
+  if (d.mode !== "tasks" || !d.settings.perTask || v.project || ENDED.includes(d.status)) return "";
+  const on = !!d.settings.leadPublishes;
+  const who = escape(lead);
+  if (v.role !== "Owner") return on ? `<div class="card"><strong>${who} approves publishing here</strong><p class="muted" style="margin-bottom:0">The Owner turned that on.</p></div>` : "";
+  return on ? `<div class="card"><strong>Publishing goes ahead without you</strong><p>The chats discuss it. ${who} checks each version and approves it, and it is published at once. You get a message each time.</p>
+<p class="muted">They still ask you before they spend money, contact people, delete something, or change access or real data, and after a publish that didn't work. What waits for you now still needs your answer.</p>
+<form method="post" action="/d/${escape(d.id)}/ask-me-again"><button class="secondary">Ask me again</button></form></div>`
+    : `<div class="card"><strong>Publishing waits for you</strong><p>Each time a version is ready to go live, the chats stop until you approve it. Or let ${who} check and approve it, so they publish and go on by themselves.</p>
+<form method="post" action="/d/${escape(d.id)}/decide-without-me"><button>Decide without me</button></form>
+<p class="muted" style="font-size:.85rem;margin-bottom:0">Only for publishing what they build here. Money, messages to people, deleting, access and real data still wait for you. You can change it at any time.</p></div>`;
+}
+
+/** Who approves publishing in new task sessions, on the Settings page. */
+export function publishSettingCard(on: boolean): string {
+  const pick = (value: string, words: string, now: boolean) => `<p style="margin:.25rem 0"><label><input type="radio" name="who" value="${value}"${now ? " checked" : ""}> ${words}</label></p>`;
+  return `<div class="card"><h2 style="font-size:1.1rem;margin-top:0">Publishing in new task sessions</h2><form method="post" action="/me/publishing">${pick("me", "Ask me each time", !on)}${pick("lead", "Decide without me: the chat that leads checks each version and approves it", on)}
+<p class="muted">You can change it for one session on its page. Everything else that needs your approval still waits for you. In a project, its three lists decide.</p><p><button>Save</button></p></form></div>`;
 }
 
 /** What exactly an approval of one action covers. */
